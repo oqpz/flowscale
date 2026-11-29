@@ -63,6 +63,6 @@ Project skills in `.claude/skills/` load by path: `flowscale-engine-gpu` (core/c
 
 ## Multi-Agent Network Rules
 
-- Only Claude Code may modify files or run `cargo` / `tsc` builds inside `D:\flowscale`.
-- Codex and Antigravity are strictly read-only reviewers and planners unless the user explicitly reassigns them.
+- Claude Code and Codex (gpt-6.2-sol) may edit files and run builds inside `D:\flowscale` on dedicated `fix/*` or `feat/*` branches or in isolated Git worktrees. Never work concurrently on the same working tree.
+- Antigravity remains a read-only orchestrator and reviewer.
 - At most 1 external review round-trip per task (`request -> review -> final fix`); never loop.

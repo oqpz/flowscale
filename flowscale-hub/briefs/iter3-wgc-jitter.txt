@@ -1,8 +1,0 @@
-FlowScale (D:\flowscale, Rust, Windows). Follow AGENTS.md: smallest root-cause diff, zero clippy warnings, no unrequested abstractions.
-
-PROBLEM: With WGC capture at 71 FPS fixed 2x (142 FPS out, slot 7.04 ms), ~3-5 output intervals per 30 s run are 10.6-13.6 ms (task4 "hitches"); DXGI has 0. 0 superseded frames, 0 FG gap skips (already fixed via `shift_streak` in crates/flowscale-config/src/pacer.rs FrametimeTracker::pacing_frametime_sec). WGC capture timestamps are vblank-quantized (144 Hz: 6.94/13.89/20.83 ms deltas).
-DATA: D:\flowscale\flowscale-hub\bench\raw-20261121-194103\task4\*\71-wgc-1\flow-trace.txt (+trial.json: begin_qpc/end_qpc/hz define the scored window; trace lines: capture/wait/fg/present/drop with qpc-seconds). Digest: flowscale-hub\task4-benchmark\digest.py. Pacing code: crates/flowscale-core/src/lib.rs render loop (prepare_output, OutputTimeline::schedule in crates/flowscale-config/src/pacer.rs, `SupersededExpiredSource` drop, sched.plan_interval).
-
-TASK: For each >10.56 ms present-to-present interval in the scored window, find what preceded it (late source arrival vs timeline re-anchor vs drop vs wait timeout) and identify the single root cause. Then fix it with the smallest diff + one focused unit test. If the cause is the source genuinely arriving late (nothing to present), say so and produce NO patch.
-
-CONSTRAINTS: Do NOT modify the working tree. Write ONLY a git-apply-compatible unified diff (paths relative to D:\flowscale, preserve CRLF) to D:\flowscale\flowscale-hub\patches\iter3-wgc-jitter.diff. Do not run cargo. End with <=10 lines: per-spike cause tally, fix, risk.

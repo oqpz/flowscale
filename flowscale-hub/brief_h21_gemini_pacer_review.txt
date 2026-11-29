@@ -1,5 +1,0 @@
-READ-ONLY adversarial review (h21, Gemini). Write ONLY D:\flowscale\flowscale-hub\research\h21-gemini-pacer-review.md (<=50 lines). No other edits; no cargo, benches or programs.
-
-Codex's patch flowscale-hub/patches/h17-pacer-late-reanchor.patch is now APPLIED in crates/flowscale-config/src/pacer.rs (note: flowscale-hub/research/h17-codex-pacer-late.md). It re-anchors a frame that is >= 1 slot late at its availability time (min spacing 0.75T from the last submission) instead of ceil-rounding to the next grid slot, and caps the late-interpolant phase push.
-
-Find concrete failure cases (with pacer.rs line refs and a numeric timeline) where the new behaviour is WORSE for the user's priority (even pacing, tight p99, no catch-up bursts, low latency): e.g. two short intervals in a row (0.75T then grid), oscillation when frames are repeatedly ~1 slot late, fractional ratios (60->144/165, 48->120), interaction with VSync divisors or with core's SupersededExpiredSource drop, phase drift over many late frames, judder from re-anchoring vs holding. For each: severity, and the minimal tweak. If you find nothing serious, say so plainly.

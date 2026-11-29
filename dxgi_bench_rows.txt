@@ -1,1 +1,0 @@
-keep60         b100   a90  cap   61.2 out   87.5 1%low   36.7 ft p50 11.12 p99  20.00 spread  8.89 | gen avg  1.78 p99  5.64 ms | drops/s  0.18 | guard -

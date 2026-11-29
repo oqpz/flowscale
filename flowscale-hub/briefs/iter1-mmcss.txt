@@ -1,5 +1,0 @@
-FlowScale (D:\flowscale, Rust, Windows). Read AGENTS.md rules: smallest root-cause diff, zero clippy warnings, no unrequested abstractions.
-
-TASK: Register the FlowScale render loop and capture-producer threads with MMCSS "Games" (AvSetMmThreadCharacteristicsW, task "Games"; AvRevertMmThreadCharacteristics on drop) inside the existing `ThreadPriorityGuard` in crates/flowscale-core/src/lib.rs. Keep the current SetThreadPriority(ABOVE_NORMAL) as the fallback if MMCSS registration fails. Add the needed `windows` crate feature (Win32_System_Threading likely already present; AvSet* lives in Win32_Media / Win32_System_Threading depending on windows-rs version - check Cargo.lock version and the root Cargo.toml features). Add/extend one focused unit test if practical (guard constructs and drops without panic).
-
-CONSTRAINTS: Do NOT modify files in the working tree. A benchmark is currently compiling this tree. Write your change ONLY as a unified diff (paths relative to D:\flowscale, `git apply`-compatible, CRLF preserved as in source) to D:\flowscale\flowscale-hub\patches\iter1-mmcss.diff. Do not run cargo. Finish with <=8 lines: what changed, risk.

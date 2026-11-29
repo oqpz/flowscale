@@ -1,9 +1,0 @@
-PATCH task (h17, Codex). Write ONLY flowscale-hub/patches/h17-pacer-late-reanchor.patch (unified diff vs current D:\flowscale) and a <=40-line note flowscale-hub/research/h17-codex-pacer-late.md. No other edits; no cargo or GPU programs (Claude builds/tests).
-
-Fix your confirmed h16 #5 (flowscale-hub/research/h16-codex-pacing-verify.md), pacer side only (crates/flowscale-config/src/pacer.rs):
-(a) multi-slot-late branch: when `earliest >= target + interval`, the deadline is ceil-rounded to the next grid slot, holding an already-late frame up to ~1 slot extra. Re-anchor at `earliest` (keep the existing minimum spacing from the last submission, keep the grid phase for the following slots so cadence recovers), instead of waiting for the next grid slot.
-(b) late interpolant phase push (`phase = available + 0.25*interval`) must not stretch the next slot beyond its deadline grid; cap so the following slot is <= 1.0 interval + minimum spacing slack.
-Do NOT change core admission/backpressure (that is a separate step) and do not change queue depth defaults.
-
-Tests (same patch, in pacer.rs's existing test module, matching its style): 60 fps source / 120 Hz output and 60->165 (fractional): (1) a frame arriving 2.1 slots late is scheduled at earliest (+min spacing), not the next slot; (2) after one late frame, the next 4 output intervals are each within [0.75T, 1.25T] and the cadence returns to the grid; (3) existing tests keep passing (update only tests that encode the old ceil-hold, and say which in the note).
-Note: explain the before/after timeline numerically for one example.

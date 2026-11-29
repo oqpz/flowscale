@@ -1,9 +1,0 @@
-READ-ONLY design (h25, Gemini). Write ONLY D:\flowscale\flowscale-hub\research\h25-gemini-stillness.md (<=60 lines). No other edits; no cargo/benches/programs.
-
-Context: C22 (in main) fixed Roblox menu hover tearing in crates/flowscale-gpu/shaders/frame_interp.hlsl (tint block: `shapedToggle` / `flatToggle`, gated by `1 < layer.x < 1.25` "mostly still frame" and `!layerFront`). Your own h13 review (flowscale-hub/research/h13-gemini-hover-review.md #5) found the gate misses real cases, and Claude confirmed one in a test: on a 512x384 frame with a near-flat backdrop, one toggled 24 px highlight row made layer.x = 1.35 (>= 1.25, gate off) AND global_motion fitted the 1-row jump as a vertical scroll (layer = (1.35, 0, 22, 3.35) -> scrollActive / layerFront), so the hover fix did not run.
-
-Design the minimal fix in crates/flowscale-gpu/shaders/global_motion.hlsl (StillCount/ChangedCount ~102-120, scroll fit ~233 and ~900-913) so that:
-1. The stillness share counts flat unchanged strata as still (a menu over a flat/blurred pause screen is mostly still), without making a real pan/scroll over flat content look still (flat strata carry no motion evidence either way — think about what share should mean).
-2. A tint toggle of 1-2 rows (pixels change in place, the "scroll" fit only matches because rows look alike: same widgets/labels) is not accepted as a scroll layer: e.g. require the scroll fit to beat standing still on changed TEXTURED pixels whose change is not explained by an in-place tint, or require text/edge displacement evidence. Point to the exact existing costs (scroll match/still costs, textured sample counts in votes texels 8,9,12) and propose thresholds.
-3. Must not regress fg_menu scroll cases (scroll8..scroll200, wheel, start24/60: body/bars/vgrad/cursor), real fast scroll (C19 sparse whole-list fits), or orbit/quality/spikes.
-Give exact line refs, the proposed code changes, and the risks per bench.

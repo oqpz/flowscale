@@ -31,8 +31,6 @@ Live user settings: `%LOCALAPPDATA%\FlowScale\settings.json`
   - Path: `.\flowscale-hub\graph.ps1 path "<NodeA>" "<NodeB>"`
   - Explain: `.\flowscale-hub\graph.ps1 explain "<Node>"`
   - Refresh after edits: `.\flowscale-hub\graph.ps1 update . --force`
-- **Decision Model (OpenRouter `perplexity/pplx-decider-flash-v1.3:free` + local `jevk5-9b` fallback):**
-  - `.\flowscale-hub\decide.ps1 -Prompt "<context>" [-QuestionsJson '<json>']`
 - **Verification & Benchmarks:**
   - `.\flowscale-hub\verify.ps1 -Mode test` (runs workspace unit tests)
   - `.\flowscale-hub\verify.ps1 -Mode gpu` (runs release `balanced_1080p_motion_interp_timing` + GPU suite)

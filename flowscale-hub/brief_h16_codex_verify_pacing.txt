@@ -1,8 +1,0 @@
-READ-ONLY verification (h16, Codex). Write ONLY flowscale-hub/research/h16-codex-pacing-verify.md (<=60 lines) and, optionally, ONE patch per CONFIRMED finding as flowscale-hub/patches/h16-<n>-<slug>.patch (unified diff vs current D:\flowscale). No other edits; no cargo, no GPU programs.
-
-Gemini audited pacing/latency: flowscale-hub/research/h15-gemini-pacing-audit.md. Status of its items:
-- #1 (DXGI ReleaseFrame held across probe Flush + 12 ms Map spin): CONFIRMED and already fixed by Claude in crates/flowscale-capture/src/lib.rs (finish_probe now runs after ReleaseFrame). Review that change for correctness (pending_probe/result paths, recoverable ReleaseFrame errors).
-- #2 (1 ms thread::sleep = 15.6 ms): FALSE — rustc 1.96 std sleep uses a high-resolution waitable timer.
-
-Verify #3-#7 independently against the code (file:line). For each: CONFIRMED / FALSE / PARTIAL, the exact mechanism, whether it can produce a visible hitch (held/skipped frame, catch-up burst, >1 refresh latency) in normal play (borderless game, 60 fps source, 120-165 Hz display, DXGI or WGC capture), and the smallest safe fix. Be skeptical: several claims may misread intent (e.g. WDA_EXCLUDEFROMCAPTURE exists so FlowScale does not capture its own overlay; GPU priority choices may be deliberate — check comments/STATE.md/reports in flowscale-hub before calling them bugs).
-Rank the confirmed ones by expected visible stutter. Patches only for confirmed + low-risk fixes.

@@ -88,14 +88,18 @@ const GLOBAL_MOTION_SCROLL_COARSE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT
 const GLOBAL_MOTION_SCROLL_FINE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_scroll_fine.cso"));
 const GLOBAL_MOTION_PLANE_PYRAMID8_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_pyramid8.cso"));
 const GLOBAL_MOTION_PLANE_PYRAMID16_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_pyramid16.cso"));
+const GLOBAL_MOTION_PLANE_PYRAMID32_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_pyramid32.cso"));
 const GLOBAL_MOTION_PLANE_FIT_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_fit.cso"));
+const GLOBAL_MOTION_PLANE_FIT_PYR32_DXBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_fit_pyr32.cso"));
 const GLOBAL_MOTION_PLANE_FIT_NEAR_DXBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_fit_near.cso"));
 /// Starts of the plane-model fit (global_motion.hlsl `PLANE_STARTS`), one thread group each: the first
-/// `PLANE_PYRAMID_STARTS` descend from 1/16 resolution (`plane_fit`), the rest refine at 1/4 (`plane_fit_near`);
-/// the last 3 refine the best of `PLANE_HISTORY_SCALES` rescalings of the last pair's map (`plane_history`,
-/// `plane_history_scan`), whose rows follow: the last map, then one per scale.
-const PLANE_STARTS: u32 = 30;
+/// `PLANE_PYRAMID_STARTS` descend from 1/16 resolution (`plane_fit`), the next 21 refine at 1/4 (`plane_fit_near`),
+/// of which the last 3 refine the best of `PLANE_HISTORY_SCALES` rescalings of the last pair's map (`plane_history`,
+/// `plane_history_scan`); the last one descends from 1/32 (`plane_fit_pyr32`). The history rows follow: the last
+/// map, then one per scale.
+const PLANE_STARTS: u32 = 31;
 const PLANE_HISTORY_SCALES: u32 = 128;
 const PLANE_PYRAMID_STARTS: u32 = 9;
 const GLOBAL_MOTION_PLANE_HISTORY_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_history.cso"));
@@ -1729,19 +1733,24 @@ struct GlobalMotion {
     votes_uav: ID3D11UnorderedAccessView,
     model_srv: ID3D11ShaderResourceView,
     model_uav: ID3D11UnorderedAccessView,
-    /// History-free plane (homography) model: 1/8 and 1/16 luma pairs, then one fit per start.
+    /// History-free plane (homography) model: 1/8, 1/16 and 1/32 luma pairs, then one fit per start.
     plane_pyramid8: ID3D11ComputeShader,
     plane_pyramid16: ID3D11ComputeShader,
+    plane_pyramid32: ID3D11ComputeShader,
     plane_fit: ID3D11ComputeShader,
+    plane_fit_pyr32: ID3D11ComputeShader,
     plane_fit_near: ID3D11ComputeShader,
     plane_history: ID3D11ComputeShader,
     plane_history_scan: ID3D11ComputeShader,
     plane_size8: [u32; 2],
     plane_size16: [u32; 2],
+    plane_size32: [u32; 2],
     plane_luma8_srv: ID3D11ShaderResourceView,
     plane_luma8_uav: ID3D11UnorderedAccessView,
     plane_luma16_srv: ID3D11ShaderResourceView,
     plane_luma16_uav: ID3D11UnorderedAccessView,
+    plane_luma32_srv: ID3D11ShaderResourceView,
+    plane_luma32_uav: ID3D11UnorderedAccessView,
     plane_candidates_uav: ID3D11UnorderedAccessView,
 }
 
@@ -1853,25 +1862,33 @@ impl ComputePipeline {
         }
         let plane_size8 = [luma_width.div_ceil(2), luma_height.div_ceil(2)];
         let plane_size16 = plane_size8.map(|size| size.div_ceil(2));
+        let plane_size32 = plane_size16.map(|size| size.div_ceil(2));
         let (_, plane_luma8_srv, plane_luma8_uav) =
             ctx.create_rw_texture(plane_size8[0], plane_size8[1], DXGI_FORMAT_R32G32_FLOAT)?;
         let (_, plane_luma16_srv, plane_luma16_uav) =
             ctx.create_rw_texture(plane_size16[0], plane_size16[1], DXGI_FORMAT_R32G32_FLOAT)?;
+        let (_, plane_luma32_srv, plane_luma32_uav) =
+            ctx.create_rw_texture(plane_size32[0], plane_size32[1], DXGI_FORMAT_R32G32_FLOAT)?;
         let (_, _, plane_candidates_uav) =
             ctx.create_rw_texture(3, PLANE_STARTS + 1 + PLANE_HISTORY_SCALES, DXGI_FORMAT_R32G32B32A32_FLOAT)?;
         let global_motion = GlobalMotion {
             plane_pyramid8: ctx.create_compute_shader(GLOBAL_MOTION_PLANE_PYRAMID8_DXBC)?,
             plane_pyramid16: ctx.create_compute_shader(GLOBAL_MOTION_PLANE_PYRAMID16_DXBC)?,
+            plane_pyramid32: ctx.create_compute_shader(GLOBAL_MOTION_PLANE_PYRAMID32_DXBC)?,
             plane_fit: ctx.create_compute_shader(GLOBAL_MOTION_PLANE_FIT_DXBC)?,
+            plane_fit_pyr32: ctx.create_compute_shader(GLOBAL_MOTION_PLANE_FIT_PYR32_DXBC)?,
             plane_fit_near: ctx.create_compute_shader(GLOBAL_MOTION_PLANE_FIT_NEAR_DXBC)?,
             plane_history: ctx.create_compute_shader(GLOBAL_MOTION_PLANE_HISTORY_DXBC)?,
             plane_history_scan: ctx.create_compute_shader(GLOBAL_MOTION_PLANE_HISTORY_SCAN_DXBC)?,
             plane_size8,
             plane_size16,
+            plane_size32,
             plane_luma8_srv,
             plane_luma8_uav,
             plane_luma16_srv,
             plane_luma16_uav,
+            plane_luma32_srv,
+            plane_luma32_uav,
             plane_candidates_uav,
             coarse: ctx.create_compute_shader(GLOBAL_MOTION_COARSE_DXBC)?,
             fine: ctx.create_compute_shader(GLOBAL_MOTION_FINE_DXBC)?,
@@ -2222,7 +2239,7 @@ impl ComputePipeline {
                     ]),
                 );
                 ctx.context.CSSetSamplers(0, Some(&[Some(self.linear_clamp.clone())]));
-                // Plane model (history-free): 1/8 and 1/16 luma pairs from the quarter-res pair, then the fit.
+                // Plane model (history-free): 1/8, 1/16 and 1/32 luma pairs from the quarter-res pair, then the fit.
                 let uavs = [None, None, Some(gm.plane_luma8_uav.clone())];
                 ctx.context.CSSetUnorderedAccessViews(0, 3, Some(uavs.as_ptr()), None);
                 ctx.context.CSSetShader(&gm.plane_pyramid8, None);
@@ -2232,20 +2249,29 @@ impl ComputePipeline {
                 ctx.context.CSSetShaderResources(4, Some(&[Some(gm.plane_luma8_srv.clone())]));
                 ctx.context.CSSetShader(&gm.plane_pyramid16, None);
                 self.dispatch_fg(ctx, gm.plane_size16[0].div_ceil(8), gm.plane_size16[1].div_ceil(8));
+                let uavs = [None, None, None, None, None, Some(gm.plane_luma32_uav.clone())];
+                ctx.context.CSSetUnorderedAccessViews(0, 6, Some(uavs.as_ptr()), None);
+                ctx.context.CSSetShaderResources(5, Some(&[Some(gm.plane_luma16_srv.clone())]));
+                ctx.context.CSSetShader(&gm.plane_pyramid32, None);
+                self.dispatch_fg(ctx, gm.plane_size32[0].div_ceil(8), gm.plane_size32[1].div_ceil(8));
                 let uavs = [
                     Some(gm.votes_uav.clone()),
                     Some(gm.model_uav.clone()),
                     None,
                     None,
                     Some(gm.plane_candidates_uav.clone()),
+                    None,
                 ];
-                ctx.context.CSSetUnorderedAccessViews(0, 5, Some(uavs.as_ptr()), None);
+                ctx.context.CSSetUnorderedAccessViews(0, 6, Some(uavs.as_ptr()), None);
                 ctx.context.CSSetShaderResources(
-                    5,
-                    Some(&[Some(gm.plane_luma16_srv.clone()), Some(self.coarse_motion_srv.clone())]),
+                    6,
+                    Some(&[Some(self.coarse_motion_srv.clone()), Some(gm.plane_luma32_srv.clone())]),
                 );
                 ctx.context.CSSetShader(&gm.plane_fit, None);
                 self.dispatch_fg(ctx, PLANE_PYRAMID_STARTS, 1);
+                ctx.context.CSSetShader(&gm.plane_fit_pyr32, None);
+                self.dispatch_fg(ctx, 1, 1);
+                ctx.context.CSSetShaderResources(7, Some(&[None]));
                 // History starts: the last pair's map (plane_history), rescaled and briefly refined per scale
                 // (plane_history_scan); the best three refine in full with the coarse-field starts.
                 ctx.context.CSSetShader(&gm.plane_history, None);
@@ -2253,7 +2279,7 @@ impl ComputePipeline {
                 ctx.context.CSSetShader(&gm.plane_history_scan, None);
                 self.dispatch_fg(ctx, PLANE_HISTORY_SCALES, 1);
                 ctx.context.CSSetShader(&gm.plane_fit_near, None);
-                self.dispatch_fg(ctx, PLANE_STARTS - PLANE_PYRAMID_STARTS, 1);
+                self.dispatch_fg(ctx, PLANE_STARTS - PLANE_PYRAMID_STARTS - 1, 1);
                 if use_global {
                     ctx.context.CSSetShader(&gm.coarse, None);
                     // 8 lanes per hypothesis: 72x13x13 coarse grid, then 891 fine + 2 reference hypotheses.

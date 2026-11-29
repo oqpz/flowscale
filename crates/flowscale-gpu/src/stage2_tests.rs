@@ -832,6 +832,65 @@ fn stage2_replay_f9_burst() {
     }
 }
 
+#[test]
+fn stage2_large_pitch_locks_onto_the_stud_floor_homography() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (960u32, 544u32);
+    let pipe = ComputePipeline::new_with_flow_scale(&ctx, w, h, 100).unwrap();
+    let k = w as f32 / 2.0;
+    let cy = h as f32 / 2.0;
+
+    // A pitch/zoom step: q = (x, 1.13*y - 0.14) / (1 + 0.12*y) in shader coordinates.
+    let frame = |warped: bool| {
+        let pixels: Vec<_> = (0..w * h).map(|i| {
+            let x = (i % w) as f32 + 0.5;
+            let y = (i / w) as f32 + 0.5;
+            let (x, y) = if warped {
+                let qy = (y - cy) / k;
+                let py = (qy + 0.14) / (1.13 - 0.12 * qy);
+                ((x - k) * (1.0 + 0.12 * py) + k, py * k + cy)
+            } else {
+                (x, y)
+            };
+            let horizon = 134.0;
+            let luma = if y < horizon {
+                205.0 + 18.0 * (x / 51.0).sin() * (y / 32.0).cos()
+            } else {
+                let stud_x = ((x / 24.0).fract() - 0.5).abs();
+                let stud_y = ((y / 21.0).fract() - 0.5).abs();
+                let studs = if stud_x.max(stud_y) < 0.30 { 30.0 } else { -8.0 };
+                112.0 + 24.0 * (x / 72.0).sin() * (y / 57.0).cos() + studs
+            };
+            0xff00_0000 | (luma.round() as u32 * 0x0001_0101)
+        }).collect();
+        upload(&ctx, w, h, &pixels)
+    };
+
+    let (prev, curr) = (frame(false), frame(true));
+    let radius = search_radius_for_fg_size(FrameGenerationSize::Performance);
+    pipe.dispatch_motion_est(&ctx, &prev, &curr, w, h, radius).unwrap();
+    let model: ID3D11Texture2D =
+        unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
+    let model: Vec<[f32; 4]> = read(&ctx, &model);
+    assert_eq!(model[4][0], 1.0, "expected an active plane: {model:?}");
+
+    let [h0, h1, h2, h3] = model[2];
+    let [h4, h5, h6, h7] = model[3];
+    for py in [134.0, 250.0, 450.0] {
+        let y = (py - cy) / k;
+        for px in [160.0, 480.0, 800.0] {
+            let x = (px - k) / k;
+            let denom = 1.0 + h6 * x + h7 * y;
+            let qx = ((1.0 + h0) * x + h1 * y + h2) / denom;
+            let qy = (h3 * x + (1.0 + h4) * y + h5) / denom;
+            let expected_x = x / (1.0 + 0.12 * y);
+            let expected_y = (1.13 * y - 0.14) / (1.0 + 0.12 * y);
+            let error = (qx - expected_x).hypot(qy - expected_y) * k;
+            assert!(error < 5.0, "plane error at ({px}, {py}): {error:.2} px, {model:?}");
+        }
+    }
+}
+
 /// CS2-style static HUD text (1 px white strokes + dark shadow) over scenery panning 2-6 px:
 /// slight camera motion must not drag the glyphs with the background.
 #[test]

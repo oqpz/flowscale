@@ -27,7 +27,7 @@ RWTexture2D<uint> Votes : register(u0);
 // else 1 (tight), 2 (loose), or 3 (tight with sparse texture), plus the changed share.
 // (2, 0), (3, 0): plane model h0..h7; (4, 0): (active, cost, standing-still cost, 0).
 RWTexture2D<float4> Model : register(u1);
-// Plane model: (prev, curr) luma at 1/8 and 1/16 resolution, and per-start candidates (h0..3, h4..7, cost);
+// Plane model: (prev, curr) luma at 1/8, 1/16 and 1/32 resolution, and per-start candidates (h0..3, h4..7, cost);
 // after the PLANE_STARTS rows: the last pair's map (HIST_LAST), then the scanned scales (HIST_SCAN).
 Texture2D<float2> PlaneLuma8 : register(t4);
 Texture2D<float2> PlaneLuma16 : register(t5);
@@ -35,6 +35,8 @@ RWTexture2D<float2> PlaneOut8 : register(u2);
 RWTexture2D<float2> PlaneOut16 : register(u3);
 RWTexture2D<float4> PlaneCandidates : register(u4);
 Texture2D<float4> CoarseMotion : register(t6); // motion_est coarse pass: xy = best vector, zw = wide seed (px)
+Texture2D<float2> PlaneLuma32 : register(t7);
+RWTexture2D<float2> PlaneOut32 : register(u5);
 
 #define SAMPLE_W 32u
 #define SAMPLE_H 16u
@@ -317,17 +319,19 @@ void scroll_fine(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupIndex) { F
 // block matching even at moderate speeds; one perspective map of the whole ground plane does not.
 // Parameters are in normalised coordinates n = (p - centre) / (width / 2):
 // X = (1 + h0) n.x + h1 n.y + h2, Y = h3 n.x + (1 + h4) n.y + h5, Z = h6 n.x + h7 n.y + 1.
-#define PLANE_STARTS 30u    // 3x3 translations (+-24 px), the coarse field's near and wide vectors on a 3x3 grid, 3 history starts
+#define PLANE_STARTS 31u    // 3x3 translations (+-24 px), the coarse field's near and wide vectors on a 3x3 grid, 3 history starts, 1 from 1/32
 #define HIST_FIRST 27u     // PlaneCandidates rows of the history starts (plane_history)
-#define HIST_LAST 30u      // row of the last pair's map (plane_history)
-#define HIST_SCAN 31u      // rows of the scanned scales (plane_history_scan), one per lane of a group
+#define PLANE_PYR32 30u    // row of the standing-still start that descends from 1/32 (plane_fit_pyr32)
+#define HIST_LAST 31u      // row of the last pair's map (plane_history)
+#define HIST_SCAN 32u      // rows of the scanned scales (plane_history_scan), one per lane of a group
 #define PLANE_DELTA 0.06f   // Huber threshold (luma)
 #define PLANE_THREADS 128u  // per start: 45 accumulators + the 8x8 solve need the register room of 128 lanes
 groupshared float PlaneH[8];
 groupshared float PlaneRed[9 * PLANE_THREADS];
 groupshared float PlaneSum[45];
 
-float2 PlaneSample(uint level, float2 fullPos)
+// `pyr32` (compile-time): level 3 exists (1/32); without it PlaneLuma32 stays unbound.
+float2 PlaneSample(uint level, float2 fullPos, bool pyr32)
 {
     uint2 size;
     float2 value;
@@ -341,23 +345,30 @@ float2 PlaneSample(uint level, float2 fullPos)
         PlaneLuma8.GetDimensions(size.x, size.y);
         value = PlaneLuma8.SampleLevel(LinearClamp, fullPos / (8.0f * float2(size)), 0);
     }
-    else
+    else if (!pyr32 || level == 2u)
     {
         PlaneLuma16.GetDimensions(size.x, size.y);
         value = PlaneLuma16.SampleLevel(LinearClamp, fullPos / (16.0f * float2(size)), 0);
     }
+    else
+    {
+        PlaneLuma32.GetDimensions(size.x, size.y);
+        value = PlaneLuma32.SampleLevel(LinearClamp, fullPos / (32.0f * float2(size)), 0);
+    }
     return value;
 }
 
-uint2 PlaneLevelSize(uint level)
+uint2 PlaneLevelSize(uint level, bool pyr32)
 {
     uint2 size;
     if (level == 0u)
         LumaPair.GetDimensions(size.x, size.y);
     else if (level == 1u)
         PlaneLuma8.GetDimensions(size.x, size.y);
-    else
+    else if (!pyr32 || level == 2u)
         PlaneLuma16.GetDimensions(size.x, size.y);
+    else
+        PlaneLuma32.GetDimensions(size.x, size.y);
     return size;
 }
 
@@ -382,6 +393,16 @@ void plane_pyramid16(uint3 tid : SV_DispatchThreadID)
         PlaneOut16[tid.xy] = PlaneLuma8.SampleLevel(LinearClamp, (float2(tid.xy) * 2.0f + 1.0f) / float2(fine), 0);
 }
 
+[numthreads(8, 8, 1)]
+void plane_pyramid32(uint3 tid : SV_DispatchThreadID)
+{
+    uint2 size, fine;
+    PlaneOut32.GetDimensions(size.x, size.y);
+    PlaneLuma16.GetDimensions(fine.x, fine.y);
+    if (all(tid.xy < size))
+        PlaneOut32[tid.xy] = PlaneLuma16.SampleLevel(LinearClamp, (float2(tid.xy) * 2.0f + 1.0f) / float2(fine), 0);
+}
+
 float3 PlaneWarp(float h[8], float2 n)
 {
     return float3((1.0f + h[0]) * n.x + h[1] * n.y + h[2], h[3] * n.x + (1.0f + h[4]) * n.y + h[5], h[6] * n.x + h[7] * n.y + 1.0f);
@@ -390,7 +411,7 @@ float3 PlaneWarp(float h[8], float2 n)
 // Mean absolute luma error of H on the 1/4 level (every 4th texel), over samples landing inside the frame.
 float PlaneCost(float h[8], uint lane, float k, float2 centre)
 {
-    uint2 size = PlaneLevelSize(0u);
+    uint2 size = PlaneLevelSize(0u, false);
     uint2 grid = (size + 3u) / 4u;
     float2 limit = float2(FrameSize) - 2.0f;
     float sum = 0.0f;
@@ -403,7 +424,7 @@ float PlaneCost(float h[8], uint lane, float k, float2 centre)
         float2 q = w.xy / w.z * k + centre;
         if (s < grid.x * grid.y && w.z > 0.0f && all(q > 2.0f) && all(q < limit))
         {
-            sum += abs(PlaneSample(0u, q).y - PlaneSample(0u, p).x);
+            sum += abs(PlaneSample(0u, q, false).y - PlaneSample(0u, p, false).x);
             count += 1.0f;
         }
     }
@@ -527,8 +548,10 @@ float HistScale(uint lane)
 // ~13 px studs, aliases at 1/8 and 1/16 and would drag it off).
 // `scan`: group gid scans one scale of the last pair's map (plane_history_scan): six sparse steps at 1/4,
 // cost only, into row HIST_SCAN + gid.
+// `pyr32`: the standing-still start (gid 4) descends from 1/32 instead, into row PLANE_PYR32 (a steep pitch
+// moves the floor's far edge further than 1/16 can lock onto).
 groupshared uint HistPick;
-void PlaneFit(uint3 gid, uint lane, bool near, bool scan)
+void PlaneFit(uint3 gid, uint lane, bool near, bool scan, bool pyr32)
 {
     float k = 0.5f * float(FrameSize.x);
     float2 centre = 0.5f * float2(FrameSize);
@@ -550,7 +573,7 @@ void PlaneFit(uint3 gid, uint lane, bool near, bool scan)
     // History starts: the last pair's map rescaled (scan), or the r-th best scanned scale refined in full.
     // Without a last map they fit standing still and are not used.
     bool unused = PlaneCandidates[uint2(2, HIST_LAST)].w < 0.5f;
-    uint row = scan ? HIST_SCAN + gid.x : gid.x;
+    uint row = scan ? HIST_SCAN + gid.x : pyr32 ? PLANE_PYR32 : gid.x;
     if (scan)
     {
         float4 lastA = PlaneCandidates[uint2(0, HIST_LAST)];
@@ -589,13 +612,13 @@ void PlaneFit(uint3 gid, uint lane, bool near, bool scan)
     GroupMemoryBarrierWithGroupSync();
 
     // The first level stays a run-time value (FrameSize is never 0): fxc rejects a constant one-pass [loop].
-    int firstLevel = near ? int(FrameSize.x == 0u) : 2;
+    int firstLevel = near ? int(FrameSize.x == 0u) : pyr32 && all(PlaneLevelSize(3u, true) >= 8u) ? 3 : 2;
     [loop] for (int level = firstLevel; level >= 0; --level)
     {
-        float f = level == 0 ? 4.0f : level == 1 ? 8.0f : 16.0f;
+        float f = level == 0 ? 4.0f : level == 1 ? 8.0f : level == 2 ? 16.0f : 32.0f;
         uint pitch = level == 0 ? (scan ? 8u : 2u) : level == 1 ? 2u : 1u;
-        uint iterations = level == 0 ? (scan ? 6u : 10u) : level == 1 ? 8u : 10u;
-        uint2 grid = (PlaneLevelSize(uint(level)) + pitch - 1u) / pitch;
+        uint iterations = level == 0 ? (scan ? 6u : 10u) : level == 1 ? 8u : level == 2 ? 10u : 12u;
+        uint2 grid = (PlaneLevelSize(uint(level), pyr32) + pitch - 1u) / pitch;
         [loop] for (uint it = 0u; it < iterations; ++it)
         {
             float h[8];
@@ -612,9 +635,9 @@ void PlaneFit(uint3 gid, uint lane, bool near, bool scan)
                 float3 w = PlaneWarp(h, n);
                 float2 q = w.xy / w.z * k + centre;
                 bool inside = s < grid.x * grid.y && w.z > 0.0f && all(q > 2.0f) && all(q < limit);
-                float r = PlaneSample(uint(level), q).y - PlaneSample(uint(level), p).x;
-                float gx = (PlaneSample(uint(level), q + float2(f, 0.0f)).y - PlaneSample(uint(level), q - float2(f, 0.0f)).y) / (2.0f * f);
-                float gy = (PlaneSample(uint(level), q + float2(0.0f, f)).y - PlaneSample(uint(level), q - float2(0.0f, f)).y) / (2.0f * f);
+                float r = PlaneSample(uint(level), q, pyr32).y - PlaneSample(uint(level), p, pyr32).x;
+                float gx = (PlaneSample(uint(level), q + float2(f, 0.0f), pyr32).y - PlaneSample(uint(level), q - float2(f, 0.0f), pyr32).y) / (2.0f * f);
+                float gy = (PlaneSample(uint(level), q + float2(0.0f, f), pyr32).y - PlaneSample(uint(level), q - float2(0.0f, f), pyr32).y) / (2.0f * f);
                 float weight = !inside ? 0.0f : abs(r) < PLANE_DELTA ? 1.0f : PLANE_DELTA / abs(r);
                 r = inside ? r : 0.0f;
                 gx = inside ? gx : 0.0f;
@@ -679,11 +702,15 @@ void PlaneFit(uint3 gid, uint lane, bool near, bool scan)
 }
 
 [numthreads(PLANE_THREADS, 1, 1)]
-void plane_fit(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) { PlaneFit(gid, lane, false, false); }
+void plane_fit(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) { PlaneFit(gid, lane, false, false, false); }
+
+// One group: the standing-still start (gid 4 of the 3x3 translations) from 1/32, into row PLANE_PYR32.
+[numthreads(PLANE_THREADS, 1, 1)]
+void plane_fit_pyr32(uint lane : SV_GroupIndex) { PlaneFit(uint3(4, 0, 0), lane, false, false, true); }
 
 // Coarse-field starts: groups 9.. of the candidate list.
 [numthreads(PLANE_THREADS, 1, 1)]
-void plane_fit_near(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) { PlaneFit(gid + uint3(9, 0, 0), lane, true, false); }
+void plane_fit_near(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) { PlaneFit(gid + uint3(9, 0, 0), lane, true, false, false); }
 
 // History starts: one homography fitted to the last pair's motion field (4-point RANSAC, then least
 // squares on its inliers), rescaled. A flick reaches its peak within a frame or two: the turn part of the
@@ -872,7 +899,7 @@ void plane_history(uint lane : SV_GroupIndex)
 // One group per scale (HistScale): a short sparse descent from the rescaled last map. Start costs alone
 // cannot tell the true scale (its basin is a narrow dip in a noise floor); after the descent it stands out.
 [numthreads(PLANE_THREADS, 1, 1)]
-void plane_history_scan(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) { PlaneFit(gid, lane, true, true); }
+void plane_history_scan(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) { PlaneFit(gid, lane, true, true, false); }
 
 [numthreads(1, 1, 1)]
 void resolve()

@@ -1,0 +1,10 @@
+DESIGN ROUND 2 - critical review. Do NOT edit any source file. Write D:\flowscale\flowscale-hub\research\d2-gemini-critique.md (<= 70 lines).
+
+Read: D:\flowscale\flowscale-hub\research\d1-gpt-design.md (GPT 6.1's proposed fix), r2-gemini-orbit.md (YOUR measured analysis), r3-claude-evidence.md, r1-gpt-audit.md, r0-external.md. Source for reference: D:\flowscale\crates\flowscale-gpu\shaders\*.hlsl and src\lib.rs.
+
+You are one of three engineers (Claude, GPT 6.1, you) who must AGREE on the fix before it is implemented. Be concrete and critical:
+1. For each of D1's five parts: AGREE / AGREE-WITH-CHANGES / DISAGREE, and why, citing your own measurements (e.g. 84.7% of wrong vectors are exact stud-lattice shifts; 92% of mush blocks have mixed 3x3 neighbour vectors; anti-phase interference of warp_a/warp_b; near-camera studs fine; failure concentrated where projected period < ~25 px).
+2. Does D1's pyramid actually solve lattice aliasing where the projected period is 8-25 px? At 1/8..1/32 the studs average away: is there enough low-frequency structure in the Roblox baseplate (fog gradient, lighting, avatar, seams) to anchor coarse motion, or will the coarse levels be blind and propagate garbage? What does the affine/medoid support add in that case?
+3. What is the SMALLEST first step that should produce a large measurable gain on fg_orbit slow (now 32.95 dB, crossfade 38.97) without breaking other benches? Rank D1 steps by expected gain per risk.
+4. Anything D1 misses (e.g. anti-phase guard in synthesis: when neighbouring vectors differ by about one period, sample one consistent vector instead of bilinear MV interpolation; a vertical-period issue; fog; temporal consistency).
+5. Final: your recommended implementation order (max 5 steps) with a measurable gate per step on fgbench (fg_orbit slow/medium/fast b100+perf25, fg_ship, fg_spikes, fg_quality, fg_real, fg_breakdown).

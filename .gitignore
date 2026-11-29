@@ -1,0 +1,26 @@
+/target/
+**/*.rs.bk
+*.pdb
+*.user
+*.suo
+.vscode/
+.idea/
+
+# Heavy build / capture artifacts
+target/
+**/target/
+node_modules/
+dist/
+.env
+*.exe
+*.dll
+*.lib
+*.exp
+*.dmp
+*.bin
+*.raw
+
+# Bench raw output / caches (keep summary .json, compare.txt, meta.txt)
+flowscale-hub/bench/raw-*/
+flowscale-hub/fgbench/*/*.log
+graphify-out/

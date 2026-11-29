@@ -1,0 +1,23 @@
+READ-ONLY adversarial review (h13, Gemini). Do NOT edit any file except writing your report to
+D:\flowscale\flowscale-hub\research\h13-gemini-hover-review.md. Do not run cargo, benches or any GPU program.
+
+Context: FlowScale frame generation (Rust + HLSL). User priority: never harm HUD/text/cursor/crosshair; on ambiguous
+evidence prefer a clean crossfade over a wrong warp.
+
+Bug: Roblox Settings menu, cursor moves between rows, the translucent highlight bar jumps one row. Generated frame shows
+scrambled backdrop + white speckles + ghost row text inside the two toggled rows, and the cursor streaks vertically.
+Synthetic repro: fg_menu "hover" case. Before: body PSNR b100 29.48 (crossfade 32.44).
+
+Candidate fix (experiment tree, not yet in main): compare
+  D:\flowscale\crates\flowscale-gpu\shaders\frame_interp.hlsl   (main)
+  D:\flowscale-ab\exp44\crates\flowscale-gpu\shaders\frame_interp.hlsl   (candidate)
+around the "Tint toggle" block (search "Tint toggle"). Change: on a mostly-still frame (1 < layer.x < 1.25), a pixel whose
+change is tint-consistent (StructureError(uv,uv).x < 0.25*tint) now takes the in-place crossfade unless the warp matches
+its neighbourhood clearly better (weak-shape pixels, still.y < 0.06), while strong-shape pixels keep the old rule
+(in-place must be clearly better). The old `diff > 0.04` precondition was removed.
+Results so far: the variant without the shape split gave body 31.43 but cursor -0.2..-1.2 dB.
+
+Find concrete failure cases for the candidate: which real content on a mostly-still frame (cursor over flat panels,
+fading tooltips, small animated icons, video thumbnails, CS2/Valorant HUD over a paused scene, crosshair) would now be
+crossfaded in place when it should be warped, or vice versa. For each: the exact condition path in the shader, why it
+breaks, and a minimal guard. Rank by likelihood x visibility. <=60 lines.

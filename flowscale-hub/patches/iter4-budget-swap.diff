@@ -1,0 +1,94 @@
+--- a/crates/flowscale-core/src/lib.rs
++++ b/crates/flowscale-core/src/lib.rs
+@@ -2242,7 +2242,6 @@
+         upscale_ms: 0.5,
+     };
+     let mut budget = FgBudgetGuard::new(budget_max_level(ctx.caps.dedicated_vram_mb));
+-    let mut budget_rebuild = false;
+     let mut timeline = {
+         let t = reporter.telemetry.lock().unwrap();
+         OutputTimeline::continuing_from(t.output_id,t.expired_output_slots)
+@@ -2320,19 +2319,6 @@
+                 profile = next_profile;
+                 config = next_config;
+                 back_buffer_needs_frame = true;
+-            }
+-        }
+-        if std::mem::take(&mut budget_rebuild) {
+-            // Swap only the flow-sized pipeline: frame history, tracker and timeline stay valid,
+-            // so a budget level change doesn't drop FG frames or re-anchor pacing mid-game.
+-            if let Some((pipeline, _)) = resources.as_mut() {
+-                *pipeline = ComputePipeline::new_with_flow_scale(
+-                    &ctx,
+-                    input_size.0,
+-                    input_size.1,
+-                    budget_flow_pct(flow_scale_pct, budget.level()),
+-                )
+-                .map_err(|e| e.to_string())?;
+             }
+         }
+         display_changed |= overlay.take_display_change();
+@@ -2717,14 +2703,11 @@
+             let internal_format = if profile.hdr_support { DXGI_FORMAT_R16G16B16A16_FLOAT } else { source_format };
+             let size = (captured_frame.width, captured_frame.height);
+             if size != input_size || resources.is_none() {
+-                let pipeline =
+-                    ComputePipeline::new_with_flow_scale(&ctx, size.0, size.1, budget_flow_pct(flow_scale_pct, budget.level()))
+-                        .map_err(|e| e.to_string())?;
+                 let interpolation = fg_requested
+                     .then(|| ctx.create_rw_texture(size.0, size.1, internal_format))
+                     .transpose()
+                     .map_err(|e| e.to_string())?;
+-                resources = Some((pipeline, interpolation));
++                resources = Some((Vec::new(), interpolation));
+                 input_size = size;
+                 if let Some(old_tex) = previous.take().and_then(|(_, tex, _)| scrgb_pool.reclaim(tex)) {
+                     producer.recycle_texture(old_tex);
+@@ -2733,6 +2716,20 @@
+                 tracker.break_capture_sequence();
+                 profiler.break_sequence();
+                 timeline.reset();
++            }
++            // Slot zero is active, including on held-frame redraws. Motion is rebuilt per frame pair.
++            let (pipelines, _) = resources.as_mut().unwrap();
++            let pct = budget_flow_pct(flow_scale_pct, budget.level());
++            match pipelines.iter().position(|(cached_pct, _)| *cached_pct == pct) {
++                Some(0) => {}
++                Some(index) => pipelines.swap(0, index),
++                None => {
++                    let pipeline = ComputePipeline::new_with_flow_scale(&ctx, size.0, size.1, pct)
++                        .map_err(|e| e.to_string())?;
++                    let index = pipelines.len();
++                    pipelines.push((pct, pipeline));
++                    pipelines.swap(0, index);
++                }
+             }
+             let prev_captured_at = tracker.last_timestamp_sec();
+             let tracked_dt = tracker.average_frametime_sec();
+@@ -2758,7 +2755,7 @@
+             if profile.hdr_support && source_format != DXGI_FORMAT_R16G16B16A16_FLOAT {
+                 let input = ctx.create_srv(&tex, source_format).map_err(|e| e.to_string())?;
+                 let (linear, linear_uav) = scrgb_pool.take(&ctx, size, internal_format).map_err(|e| e.to_string())?;
+-                resources.as_ref().unwrap().0.dispatch_sdr_to_scrgb(&ctx, &input, &linear_uav, size.0, size.1, sdr_white_scale).map_err(|e| e.to_string())?;
++                pipelines[0].1.dispatch_sdr_to_scrgb(&ctx, &input, &linear_uav, size.0, size.1, sdr_white_scale).map_err(|e| e.to_string())?;
+                 producer.recycle_texture(tex);
+                 tex = linear;
+             }
+@@ -2776,7 +2773,8 @@
+             thread::sleep(Duration::from_millis(1));
+             continue;
+         };
+-        let Some((pipeline, interpolation)) = resources.as_ref() else { continue; };
++        let Some((pipelines, interpolation)) = resources.as_ref() else { continue; };
++        let pipeline = &pipelines[0].1;
+         let (in_w, in_h) = input_size;
+         let dst = compute_dst_rect(
+             in_w,
+@@ -2858,7 +2856,6 @@
+                     let reason = budget_reason(level);
+                     eprintln!("{reason}");
+                     reporter.telemetry.lock().unwrap().fg_budget_reason = reason.into();
+-                    budget_rebuild = budget_flow_pct(flow_scale_pct, level) != budget_flow_pct(flow_scale_pct, prev_level);
+                 }
+                 let measured = profiler.average_fps();
+                 presented_fps = if measured > 0.0 {

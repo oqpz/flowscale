@@ -1,0 +1,1 @@
+﻿label=C1 coherence l=0.02 source=D:\flowscale-ab\exp interp_hash=A77AD3021A7C stamp=20261122-151808

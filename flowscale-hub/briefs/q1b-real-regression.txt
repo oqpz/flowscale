@@ -1,0 +1,17 @@
+Follow-up to your q1 change (patches\q1-midpoint-flow.diff, currently applied in D:\flowscale). Follow D:\flowscale\AGENTS.md (root cause, smallest diff, zero clippy warnings, fxc /WX). Work only in D:\flowscale\crates\flowscale-gpu. Stop flowscale.exe before cargo test/build.
+
+PROBLEM (Claude measured): q1 wins big on the synthetic bench (fg_quality b50 scene 19.23 -> 22.84 dB, verified) but REGRESSES on real CS2 footage:
+- New bench bin `fg_real` (bench crate C:\Users\garvana\.gemini\antigravity\brain\43b60308-de5a-4932-877d-d00c49b52dd0\scratch\flowscale-bench, `cargo run --release --bin fg_real`): skip-frame interpolation on real CS2 frames D:\flowscale-wgc-20261118\dumps\dump3_{0..3}_1920x1080.bgra ((0,2)->1 and (1,3)->2 vs the real middle frame).
+  Pre-q1: b100 37.24, b50 37.12, b25 36.44, perf25 36.54, low25 35.01. With q1: b100 37.03, b50 37.00 (b25/perf/low unchanged).
+- Error localisation (b50, (0,2)->1, 64 px tiles, old vs new PSNR): static white kill-feed HUD text over moving terrain at y=896 x=192..320 (31.9->30.8, 29.6->28.7): new adds white speckles at glyph edges. Near-static wall at y=768 x=256 (46.8->39.8): a new small blocky patch of wrong motion where the old output was clean. Also y=448 x=960, y=512 x=1024, y=640 x=768. Crops: D:\flowscale-ab\real-diff\worst.png and tile768.png (columns: truth | old | new | |new-truth|x4 [| |old-truth|x4]). Old/new outputs: D:\flowscale-ab\real-diff\old_1.bgra / new_1.bgra (BGRA 1920x1080). You can regenerate with the bench bin `eval_pair <prev> <curr> <out> 1920 1080 50`.
+
+TASK: find which part of q1 causes these (projection collisions/holes, endpoint visibility, or the wider axial search) and fix the root cause so real content is at least as good as before while keeping the synthetic gains. Do not special-case the bench.
+
+ACCEPTANCE (report all measured):
+1. fg_real: b100 >= 37.24, b50 >= 37.12, b25/perf25/low25 not below pre-q1.
+2. fg_quality overall b50 scene >= 22.5, b100 scene >= 22.3; every b50 region >= its current q1 value - 0.1 (hud_box 99.00, hud_panel 22.98, crosshair 23.11, hud_slight 32.44).
+3. `cargo test --workspace --no-fail-fast -- --skip stage2_dark_pill_midpoint` (run the live-capture test separately if the workspace run hangs, as before) green; clippy -D warnings clean; no weakened assertions.
+4. GPU `balanced_1080p_motion_interp_timing` median <= 1.70 ms.
+If 1 and 2 conflict, prefer real content (1) and report the best trade-off with exact numbers.
+
+OUTPUT: update D:\flowscale\flowscale-hub\patches\q1-midpoint-flow.diff to the full combined diff vs the pre-q1 source (pristine copy: D:\flowscale-snapshots\pre-goal-20261122\crates), leave applied, end with <=12 lines: root cause, fix, before/after tables (fg_real + fg_quality overall), gpu, tests.

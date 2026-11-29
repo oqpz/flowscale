@@ -1,0 +1,14 @@
+Root-cause a pacing regression that appears when FlowScale's GPU work gets faster. Follow D:\flowscale\AGENTS.md (root cause, smallest complete diff, zero clippy warnings, focused unit test). Do not change crates/flowscale-gpu quality code. Pacing code: crates/flowscale-core/src/lib.rs (render loop, prepare_output, FgWorkEstimate, hint = GPU work estimate added to `ready`), crates/flowscale-config/src/pacer.rs (OutputTimeline::schedule, present_deadline, FrametimeTracker). The tree D:\flowscale currently contains q5 (100% flow costs 1.70 ms instead of ~3.7 ms); snapshot D:\flowscale-snapshots\q5-candidate. Previous accepted state without q5: D:\flowscale-snapshots\accepted-4-q4.
+
+EVIDENCE (Claude, interleaved A/B, same session, fixture 71 FPS on a 144 Hz display, x2 fixed, 100% flow, sync Default, 3 runs each):
+- Traces: D:\flowscale-task4-evidence\abq5-061142\q4{1,2,3}\ and q5{1,2,3}\  (each has 71-wgc-1\ and 71-dxgi-1\ with flow-trace.txt, trial.json (begin_qpc/end_qpc/hz = scored window), frames.csv (fixture's own presents)).
+- Analyzers: D:\flowscale\flowscale-hub\task4-benchmark\digest.py <dir> (hitch = present-to-present interval > 1.5 x 1/(2*fps) = 10.56 ms) and anim.py <dir> (animation error vs the fixture's true frame times).
+- Result: WGC hitches q4 1+2+0 vs q5 7+7+2; DXGI q4 3+0+0 vs q5 1+4+2; q5 max interval up to 13.1 ms (q4 ~11.5) although q5's p99 is better (DXGI 7.6-7.9 vs 8.1-8.9 ms). 60 FPS: 0 hitches for both.
+- The pacing interval distribution is IDENTICAL in q4 and q5 (dominant 6.94 ms = half of the 13.89 ms WGC/vblank-quantized source delta, plus 7.18). The only measured difference: the mid-frame 'ready - start' (= the GPU work hint) p50 4.74 ms (q4) vs 3.65 ms (q5).
+So output timing that should depend only on source timing gets worse when GPU work is faster. A faster GPU must never produce more hitches.
+
+TASK: using the traces, explain exactly how a ~1.1 ms smaller hint turns into more >10.56 ms present intervals (follow OutputTimeline::schedule's re-anchor / present_deadline logic and the 6.94 ms interval around each q5 hitch). Fix the root cause in pacing so q5 timing is at least as smooth as q4 while keeping q5's lower latency where possible. Add a focused pacer unit test that reproduces the trace pattern (WGC 13.89/20.83 ms source deltas at 71 FPS, two hint values) and fails before the fix.
+
+CONSTRAINTS: You cannot reliably run the foreground task4 benchmark (Windows focus lock) - Claude will run the A/B after your change. Build the release exe (`cargo build --release -p flowscale-app`) so it is ready. `cargo test --workspace --no-fail-fast -- --skip stage2_dark_pill_midpoint` green (live-capture test separately if it stalls); clippy -D warnings clean; no weakened assertions.
+
+OUTPUT: unified diff vs q5-candidate to D:\flowscale\flowscale-hub\patches\q5c-pacing.diff (leave applied) and <=12 lines: mechanism (with trace line references), fix, test, expected effect.

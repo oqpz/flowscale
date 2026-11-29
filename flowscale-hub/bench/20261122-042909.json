@@ -1,0 +1,23 @@
+﻿{
+    "stamp":  "20261122-042909",
+    "fail":  [
+
+             ],
+    "gpu_ms":  1.702,
+    "bench_src_fps":  56.5,
+    "probe":  {
+                  "Default-lat1-wait(16)":  3259.1,
+                  "Default-lat2-wait(16)":  3956.8,
+                  "Default-lat1-no_wait":  3954.4,
+                  "Off-lat1-wait(16)":  3286.4,
+                  "Off-lat2-wait(16)":  3792.6,
+                  "Off-lat1-no_wait":  3883.6
+              },
+    "psnr":  {
+                 "scene":  24.92,
+                 "hud_box":  99,
+                 "hud_panel":  22.93,
+                 "crosshair":  23.59,
+                 "hud_slight":  32.4
+             }
+}

@@ -1,0 +1,217 @@
+diff --git a/crates/flowscale-gpu/shaders/frame_interp.hlsl b/crates/flowscale-gpu/shaders/frame_interp.hlsl
+--- a/crates/flowscale-gpu/shaders/frame_interp.hlsl
++++ b/crates/flowscale-gpu/shaders/frame_interp.hlsl
+@@ -107,14 +107,14 @@
+     float residual = length(p - q) + 0.10f * (1.0f - OcclusionMask.Load(int3(cell, 0)));
+     float2 target = float2(cell) + Alpha * motion * float2(flowSize) / float2(FrameSize);
+     int2 dest = int2(round(target));
++    // Both projections rank competing sources by photometric residual.
++    uint score = uint(254.0f * saturate(residual));
++    uint packed = (score << 24) | (cell.y << 12) | cell.x;
+     if (all(dest >= 0) && all(dest < int2(flowSize)))
+-    {
+-        // Twelve bits per coordinate cover a quarter-resolution D3D11 texture.
+-        // Putting the residual first resolves overlapping projections in one atomic.
+-        uint score = uint(254.0f * saturate(residual));
+-        uint packed = (score << 24) | (cell.y << 12) | cell.x;
+         InterlockedMin(Projection[dest], packed);
+-    }
++    int2 endCell = int2(round(float2(cell) + motion * float2(flowSize) / float2(FrameSize)));
++    if (all(endCell >= 0) && all(endCell < int2(flowSize)))
++        InterlockedMin(Projection[endCell + int2(0, flowSize.y)], packed);
+ }
+ 
+ [numthreads(8, 8, 1)]
+@@ -339,6 +339,9 @@
+     // moving scenery. Pin a pixel when its 3x3 neighbourhood holds stationary high-contrast
+     // structure and the unwarped blend explains it better than the warp.
+     float mvLen2 = dot(mvPx, mvPx);
++    // A nearly exact match with coherent source flow is stronger evidence than a shared hue.
++    bool coherentWarp = diff < 0.003f && mvLen2 >= 144.0f && supportError < 1.0f
++        && occConf > 0.7f && gridVariation < 1.0f;
+     [branch] if (UiThreshold > 0.0f && mvLen2 > 0.25f && mvLen2 <= 64.0f && staticMask < 1.0f
+         && diff > staticDiff && staticDiff < 0.3f)
+     {
+@@ -432,9 +435,9 @@
+         bool currCovered = false;
+         bool prevCovered = false;
+         if (SourceFlowError(uvCurr - (1.0f - Alpha) * alt, alternateMotion, invFrame, flowSize) < 2.0f)
+-            currCovered = length(PrevFrame.SampleLevel(LinearClamp, prevMatchAt, 0).rgb - currSample.rgb) < 0.012f;
++            currCovered = length(PrevFrame.SampleLevel(LinearClamp, prevMatchAt, 0).rgb - currSample.rgb) < 0.008f;
+         if (SourceFlowError(uvPrev + Alpha * alt, alternateMotion, invFrame, flowSize) < 2.0f)
+-            prevCovered = length(CurrFrame.SampleLevel(LinearClamp, currMatchAt, 0).rgb - prevSample.rgb) < 0.012f;
++            prevCovered = length(CurrFrame.SampleLevel(LinearClamp, currMatchAt, 0).rgb - prevSample.rgb) < 0.008f;
+         if (currCovered != prevCovered && (!currCovered || SourceFlowError(uv, mvPx, invFrame, flowSize) < 2.0f))
+             warped = currCovered ? prevSample : currSample;
+     }
+@@ -465,7 +468,57 @@
+         }
+     }
+ 
+-    if (UiThreshold > 0.0f)
++    // A tap explained by another trajectory belongs to the occluder. Use the other tap.
++    [branch] if (projectedSize.x > 0 && diff > 0.08f && mvLen2 >= 144.0f && prevValid * currValid > 0.0f)
++    {
++        int2 prevCell = clamp(int2(uvPrev * float2(flowSize)), int2(0, 0), maxFlow);
++        int2 currCell = clamp(int2(uvCurr * float2(flowSize)), int2(0, 0), maxFlow);
++        float2 prevMotion = MotionVectors.Load(int3(prevCell, 0));
++        float2 prevDelta = prevMotion - mvPx;
++        uint packed = ProjectedFlow.Load(int3(currCell + int2(0, flowSize.y), 0));
++        float2 currMotion = mvPx;
++        if (packed != 0xffffffffu)
++            currMotion = MotionVectors.Load(int3(packed & 0xfffu, (packed >> 12) & 0xfffu, 0));
++        float2 currDelta = currMotion - mvPx;
++        bool prevCovered = false;
++        bool currCovered = false;
++        if (dot(prevDelta, prevDelta) > 100.0f)
++        {
++            float2 at = uvPrev + prevMotion * invFrame;
++            prevCovered = all(at >= 0.5f * invFrame) && all(at <= 1.0f - 0.5f * invFrame)
++                && length(CurrFrame.SampleLevel(LinearClamp, at, 0).rgb - prevSample.rgb) < 0.008f;
++        }
++        if (dot(currDelta, currDelta) > 100.0f)
++        {
++            float2 at = uvCurr - currMotion * invFrame;
++            currCovered = all(at >= 0.5f * invFrame) && all(at <= 1.0f - 0.5f * invFrame)
++                && length(PrevFrame.SampleLevel(LinearClamp, at, 0).rgb - currSample.rgb) < 0.008f;
++        }
++        if (currCovered && !prevCovered)
++            warped = prevSample;
++        else if (prevCovered && !currCovered)
++        {
++            float prevLen2 = dot(prevMotion, prevMotion);
++            float along = dot(mvPx, prevMotion);
++            if (uncovered < 0.05f)
++                warped = currSample;
++            // Parallel, slower motion can carry the layer revealed behind the unsupported warp.
++            else if (prevLen2 >= 100.0f && prevLen2 < mvLen2 && along > 0.0f && along * along > 0.9f * prevLen2 * mvLen2)
++            {
++                float2 tap = uv + (1.0f - Alpha) * prevMotion * invFrame;
++                if (all(tap >= 0.5f * invFrame) && all(tap <= 1.0f - 0.5f * invFrame))
++                {
++                    float4 revealed = CurrFrame.SampleLevel(LinearClamp, tap, 0);
++                    // A screen-fixed glyph can be visible at the tap in both frames.
++                    float3 previousAtTap = PrevFrame.SampleLevel(LinearClamp, tap, 0).rgb;
++                    if (UiThreshold <= 0.0f || length(previousAtTap - revealed.rgb) > 0.015f)
++                        warped = revealed;
++                }
++            }
++        }
++    }
++
++    [branch] if (UiThreshold > 0.0f && !coherentWarp)
+     {
+         // Estimate the common screen-space layer from paired samples at each warp tap.
+         // Transport only the endpoint's deviation from that layer across a stationary edge.
+diff --git a/crates/flowscale-gpu/src/lib.rs b/crates/flowscale-gpu/src/lib.rs
+--- a/crates/flowscale-gpu/src/lib.rs
++++ b/crates/flowscale-gpu/src/lib.rs
+@@ -1651,7 +1651,9 @@
+         let (occlusion_tex, occlusion_srv, occlusion_uav) =
+             ctx.create_rw_texture(flow_width, flow_height, DXGI_FORMAT_R32_FLOAT)?;
+         let projected_flow = if pct >= 25 {
+-            let (_, srv, uav) = ctx.create_rw_texture(flow_width, flow_height, DXGI_FORMAT_R32_UINT)?;
++            // The two halves hold the midpoint and current-frame projections.
++            let (_, srv, uav) =
++                ctx.create_rw_texture(flow_width, 2 * flow_height, DXGI_FORMAT_R32_UINT)?;
+             Some((srv, uav, ctx.create_constant_buffer::<InterpParams>()?))
+         } else {
+             None
+diff --git a/crates/flowscale-gpu/src/stage2_tests.rs b/crates/flowscale-gpu/src/stage2_tests.rs
+--- a/crates/flowscale-gpu/src/stage2_tests.rs
++++ b/crates/flowscale-gpu/src/stage2_tests.rs
+@@ -197,6 +197,42 @@
+ }
+ 
+ #[test]
++fn translating_color_is_not_anchored_to_the_screen() {
++    let ctx = D3d11Context::new(0).expect("hardware GPU required for midpoint quality gate");
++    let (width, height) = (192, 96);
++    let pipeline = ComputePipeline::new_with_flow_scale(&ctx, width, height, 50).unwrap();
++    let (out, _, uav) = ctx
++        .create_rw_texture(width, height, DXGI_FORMAT_B8G8R8A8_UNORM)
++        .unwrap();
++    let frame = |shift: u32| {
++        let pixels: Vec<_> = (0..width * height)
++            .map(|i| match (i % width).saturating_sub(shift) {
++                88..=91 => 0xff70_1004u32,
++                96..=99 => 0xff30_c030,
++                104..=107 => 0xffe0_3020,
++                _ => 0xff50_5050,
++            })
++            .collect();
++        upload(&ctx, width, height, &pixels)
++    };
++    let prev = frame(0);
++    let curr = frame(16);
++    let flow = vec![[16.0f32, 0.0]; (pipeline.flow_width * pipeline.flow_height) as usize];
++    unsafe {
++        ctx.context.UpdateSubresource(
++            &pipeline.motion_tex, 0, None, flow.as_ptr().cast(), pipeline.flow_width * 8, 0,
++        );
++    }
++    pipeline
++        .dispatch_frame_interp_ex(&ctx, &prev, &curr, &uav, width, height, 0.5, 0.5)
++        .unwrap();
++    let pixels: Vec<u32> = read(&ctx, &out);
++    for x in 104..108 {
++        assert_eq!(pixels[(48 * width + x) as usize], 0xff30_c030, "column {x}");
++    }
++}
++
++#[test]
+ fn hud_protection_does_not_pin_matching_world_intensities() {
+     let ctx = D3d11Context::new(0).expect("hardware GPU required");
+     let (w, h) = (512, 384);
+@@ -419,6 +455,51 @@
+                 "alpha {alpha}, row {y}: leading edge {right:?}, expected {expected_right}"
+             );
+         }
++    }
++}
++
++#[test]
++fn current_occluder_leaves_previous_background_visible() {
++    let ctx = D3d11Context::new(0).expect("hardware GPU required for occlusion quality gate");
++    let (width, height) = (320, 96);
++    let pipeline = ComputePipeline::new_with_flow_scale(&ctx, width, height, 50).unwrap();
++    let (out, _, uav) = ctx
++        .create_rw_texture(width, height, DXGI_FORMAT_B8G8R8A8_UNORM)
++        .unwrap();
++    let background = |x: u32| 0xff00_0000 | ((40 + x % 128) * 0x0001_0101);
++    let frame = |shift: u32, bar_left: u32| {
++        let pixels: Vec<_> = (0..width * height)
++            .map(|i| {
++                let x = i % width;
++                if (bar_left..bar_left + 48).contains(&x) {
++                    0xffe0_2010u32
++                } else {
++                    background(x.saturating_sub(shift))
++                }
++            })
++            .collect();
++        upload(&ctx, width, height, &pixels)
++    };
++    let prev = frame(0, 80);
++    let curr = frame(16, 144);
++    let flow: Vec<[f32; 2]> = (0..pipeline.flow_width * pipeline.flow_height)
++        .map(|i| {
++            let x = (i % pipeline.flow_width) * 8 + 4;
++            [if (80..128).contains(&x) { 64.0 } else { 16.0 }, 0.0]
++        })
++        .collect();
++    unsafe {
++        ctx.context.UpdateSubresource(
++            &pipeline.motion_tex, 0, None, flow.as_ptr().cast(), pipeline.flow_width * 8, 0,
++        );
++    }
++    pipeline
++        .dispatch_frame_interp(&ctx, &prev, &curr, &uav, width, height, 0.5)
++        .unwrap();
++    let pixels: Vec<u32> = read(&ctx, &out);
++    // The bar ends at x=160 at the midpoint, but occludes the current background taps here.
++    for x in 168..180 {
++        assert_eq!(pixels[(48 * width + x) as usize], background(x - 8), "column {x}");
+     }
+ }
+ 

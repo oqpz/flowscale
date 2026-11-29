@@ -1,0 +1,11 @@
+PATCH-WRITING task (h14, Codex). Write ONLY: flowscale-hub/patches/h14-outline-mask.patch (unified diff, paths relative to D:\flowscale, applies with `git apply` / `patch -p1` against the CURRENT tree) and a <=40-line note flowscale-hub/research/h14-codex-outline-patch.md. Do NOT modify any other file. Do NOT run cargo, fxc or any GPU program (Claude builds/tests).
+
+Implement your own h12 design (flowscale-hub/research/h12-codex-outline-cost.md): a conservative 16x16-tile static-edge enclosure mask that lets frame_interp.hlsl skip StaticOutline() where an enclosure is impossible; C21 StaticOutline stays the exact refinement on mask hits (zero quality change expected, timing only).
+
+Requirements:
+- New shader file(s) under crates/flowscale-gpu/shaders/, registered in crates/flowscale-gpu/build.rs the same way existing shaders are.
+- Rust wiring in crates/flowscale-gpu/src/lib.rs: resources allocated at pipeline creation (and on resize if the pipeline resizes), dispatched inside dispatch_frame_interp_ex before the interp pass, bound at the slots your design names, UAVs unbound before SRV use, all bindings cleared after. cbuffer layout changes must update the Rust #[repr(C)] struct + any size assert in the same patch.
+- HLSL must compile with fxc /WX /O3 (no warnings: no implicit truncation, no uninitialized vars, no early return inside a value-returning function branch -> X4000).
+- Rust: zero clippy warnings with -D warnings; no unwrap() on D3D calls in the frame path.
+- Keep the change minimal; no unrelated refactors. Read the current frame_interp.hlsl around `insideOutline` (it changed today: a new tint-toggle block exists above it — do not touch that block).
+Note in the .md: slots/formats, per-frame dispatch sizes, and anything you were unsure about.

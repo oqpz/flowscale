@@ -1,0 +1,452 @@
+diff --git a/crates/flowscale-gpu/shaders/frame_interp.hlsl b/crates/flowscale-gpu/shaders/frame_interp.hlsl
+index 48af41c..4218c48 100644
+--- a/crates/flowscale-gpu/shaders/frame_interp.hlsl
++++ b/crates/flowscale-gpu/shaders/frame_interp.hlsl
+@@ -10,6 +10,8 @@ Texture2D<float4> PrevFrame : register(t0);
+ Texture2D<float4> CurrFrame : register(t1);
+ Texture2D<float2> MotionVectors : register(t2);
+ Texture2D<float> OcclusionMask : register(t3);
++Texture2D<uint> ProjectedFlow : register(t4);
++RWTexture2D<uint> Projection : register(u1);
+ RWTexture2D<float4> OutputFrame : register(u0);
+ SamplerState LinearClamp : register(s0);
+ 
+@@ -39,16 +41,14 @@ void cpu(uint3 tid : SV_DispatchThreadID)
+     OutputFrame[tid.xy] = lerp(direct, warped, smoothstep(0.2f, 0.7f, confidence));
+ }
+ 
+-float2 AxialLumaGrad(Texture2D<float4> frame, float2 uv, float2 texel, float centerLuma, out float axialContrast)
++float4 AxialLumaDelta(Texture2D<float4> frame, float2 uv, float2 texel, float centerLuma)
+ {
+     const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
+     float rx = dot(frame.SampleLevel(LinearClamp, uv + float2(texel.x, 0.0f), 0).rgb, luma);
+     float lx = dot(frame.SampleLevel(LinearClamp, uv - float2(texel.x, 0.0f), 0).rgb, luma);
+     float dy = dot(frame.SampleLevel(LinearClamp, uv + float2(0.0f, texel.y), 0).rgb, luma);
+     float uy = dot(frame.SampleLevel(LinearClamp, uv - float2(0.0f, texel.y), 0).rgb, luma);
+-    axialContrast = max(max(abs(rx - centerLuma), abs(lx - centerLuma)),
+-                        max(abs(dy - centerLuma), abs(uy - centerLuma)));
+-    return float2(rx - lx, dy - uy);
++    return float4(rx, lx, dy, uy) - centerLuma;
+ }
+ 
+ float SourceFlowError(float2 uv, float2 candidate, float2 invFrame, uint2 flowSize)
+@@ -95,9 +95,38 @@ float StationaryChroma(float3 a, float3 b)
+     return smoothstep(0.005f, 0.015f, min(aa, bb)) * smoothstep(0.93f, 0.99f, cosine);
+ }
+ 
++void ProjectFlow(uint2 cell, uint2 flowSize)
++{
++    if (any(cell >= flowSize))
++        return;
++    float2 motion = MotionVectors.Load(int3(cell, 0));
++    float2 uv = (float2(cell) + 0.5f) / float2(flowSize);
++    float2 end = uv + motion / float2(FrameSize);
++    float3 p = PrevFrame.SampleLevel(LinearClamp, uv, 0).rgb;
++    float3 q = CurrFrame.SampleLevel(LinearClamp, end, 0).rgb;
++    float residual = length(p - q) + 0.10f * (1.0f - OcclusionMask.Load(int3(cell, 0)));
++    float2 target = float2(cell) + Alpha * motion * float2(flowSize) / float2(FrameSize);
++    int2 dest = int2(round(target));
++    if (all(dest >= 0) && all(dest < int2(flowSize)))
++    {
++        // Twelve bits per coordinate cover a quarter-resolution D3D11 texture.
++        // Putting the residual first resolves overlapping projections in one atomic.
++        uint score = uint(254.0f * saturate(residual));
++        uint packed = (score << 24) | (cell.y << 12) | cell.x;
++        InterlockedMin(Projection[dest], packed);
++    }
++}
++
+ [numthreads(8, 8, 1)]
+ void main(uint3 tid : SV_DispatchThreadID)
+ {
++    uint2 flowSize;
++    MotionVectors.GetDimensions(flowSize.x, flowSize.y);
++    if (UiThreshold < 0.0f)
++    {
++        ProjectFlow(tid.xy, flowSize);
++        return;
++    }
+     if (tid.x >= FrameSize.x || tid.y >= FrameSize.y)
+         return;
+ 
+@@ -108,9 +137,6 @@ void main(uint3 tid : SV_DispatchThreadID)
+     }
+ 
+     float2 uv = (float2(tid.xy) + 0.5f) / float2(FrameSize);
+-    uint2 flowSize;
+-    MotionVectors.GetDimensions(flowSize.x, flowSize.y);
+-
+     // Edge-preserving 4-tap bilateral MV + occlusion upsampling removes 8x8 block stepping without blurring motion edges.
+     float2 fc = uv * float2(flowSize) - 0.5f;
+     int2 i0 = int2(floor(fc));
+@@ -188,8 +214,8 @@ void main(uint3 tid : SV_DispatchThreadID)
+         }
+     }
+ 
+-    // Compare each cross-cell candidate at its advected source coordinates, including zero motion.
+-    [branch] if (occConf < 0.40f || (diff > 0.15f && occConf < 0.65f) || supportError > 3.0f)
++    // Resolve unsupported local flow before considering a projected trajectory.
++    [branch] if ((occConf < 0.40f || (diff > 0.15f && occConf < 0.65f) || supportError > 3.0f))
+     {
+         const int2 repairDirs[4] = { int2(-2,0), int2(2,0), int2(0,-2), int2(0,2) };
+         [unroll] for (int ri = 0; ri < 4; ++ri)
+@@ -214,6 +240,55 @@ void main(uint3 tid : SV_DispatchThreadID)
+         }
+     }
+ 
++    float2 alternateMotion = 0.0f;
++    float alternateScore = 1.0f;
++    uint2 projectedSize;
++    ProjectedFlow.GetDimensions(projectedSize.x, projectedSize.y);
++    float gridVariation = max(max(dot(d00, d00), dot(d10, d10)), max(dot(d01, d01), dot(d11, d11)));
++    [branch] if (projectedSize.x > 0 && diff > 0.025f && (diff > 0.12f || supportError > 2.0f
++        || (diff > 0.05f && gridVariation > 4.0f)))
++    {
++        // Follow the local trajectory across the gap before looking across its edge.
++        float2 gridMotion = abs(mvPx) * invFrame * float2(flowSize);
++        int2 axis = gridMotion.x >= gridMotion.y ? int2(1, 0) : int2(0, 1);
++        int2 nearby[3] = { int2(0, 0), -axis, axis };
++        [loop] for (int k = 0; k < 3; ++k)
++        {
++            int2 cell = clamp(nearestFlow + nearby[k], int2(0,0), maxFlow);
++            uint packed = ProjectedFlow.Load(int3(cell, 0));
++            if (packed == 0xffffffffu) continue;
++            int2 at = int2(packed & 0xfffu, (packed >> 12) & 0xfffu);
++            float2 candidate = MotionVectors.Load(int3(at, 0));
++            float2 change = candidate - mvPx;
++            float distanceSquared = dot(change, change);
++            if (distanceSquared < 4.0f) continue;
++            float score = float(packed >> 24) / 254.0f;
++            if (distanceSquared > 16.0f && score < alternateScore && dot(candidate, candidate) > 16.0f)
++            {
++                alternateMotion = candidate;
++                alternateScore = score;
++            }
++            float2 p = uv - candidate * invFrame * Alpha;
++            float2 q = uv + candidate * invFrame * (1.0f - Alpha);
++            if (any(p < 0) || any(p > 1) || any(q < 0) || any(q > 1)) continue;
++            float4 ps = PrevFrame.SampleLevel(LinearClamp, p, 0);
++            float4 qs = CurrFrame.SampleLevel(LinearClamp, q, 0);
++            float error = length(ps.rgb - qs.rgb);
++            float bestScore = diff + 0.035f * min(supportError, 4.0f);
++            // Flow disagreement alone cannot justify replacing an agreeing endpoint pair.
++            if (error + 0.025f >= diff) continue;
++            float support = SourceFlowError(uv, candidate, invFrame, flowSize);
++            if (error + 0.015f + 0.035f * min(support, 4.0f) < bestScore)
++            {
++                supportError = min(support, 2.0f);
++                mvPx = candidate; mv = candidate * invFrame;
++                uvPrev = p; uvCurr = q; prevSample = ps; currSample = qs; diff = error;
++                occConf = saturate(OcclusionMask.Load(int3(at, 0)));
++                if (diff <= 0.025f) break;
++            }
++        }
++    }
++
+     float4 linearPrev = PrevFrame.Load(int3(tid.xy, 0));
+     float4 linearCurr = CurrFrame.Load(int3(tid.xy, 0));
+ 
+@@ -225,10 +300,14 @@ void main(uint3 tid : SV_DispatchThreadID)
+     if (UiThreshold > 0.0f && staticDiff < uiGate)
+     {
+         const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
+-        float cPrev = 0.0f;
+-        float cCurr = 0.0f;
+-        float2 gPrev = AxialLumaGrad(PrevFrame, uv, invFrame, dot(linearPrev.rgb, luma), cPrev);
+-        float2 gCurr = AxialLumaGrad(CurrFrame, uv, invFrame, dot(linearCurr.rgb, luma), cCurr);
++        float4 pAxial = AxialLumaDelta(PrevFrame, uv, invFrame, dot(linearPrev.rgb, luma));
++        float4 qAxial = AxialLumaDelta(CurrFrame, uv, invFrame, dot(linearCurr.rgb, luma));
++        float2 gPrev = pAxial.xz - pAxial.yw;
++        float2 gCurr = qAxial.xz - qAxial.yw;
++        float4 pMagnitude = abs(pAxial);
++        float4 qMagnitude = abs(qAxial);
++        float cPrev = max(max(pMagnitude.x, pMagnitude.y), max(pMagnitude.z, pMagnitude.w));
++        float cCurr = max(max(qMagnitude.x, qMagnitude.y), max(qMagnitude.z, qMagnitude.w));
+         float edge = min(length(gPrev), length(gCurr));
+         float gradErr = length(gPrev - gCurr) / (length(gPrev) + length(gCurr) + 0.02f);
+ 
+@@ -249,6 +328,11 @@ void main(uint3 tid : SV_DispatchThreadID)
+             * smoothstep(0.01f, 0.06f, diff - staticDiff);
+ 
+         staticMask = max(opaqueMask, transHud);
++        // At an opaque boundary, the moving exterior can disagree while the interior stays flat.
++        float4 flat = max(pMagnitude, qMagnitude);
++        if (projectedSize.x > 0 && staticDiff < 0.002f
++            && min(flat.x, flat.y) < 0.001f && min(flat.z, flat.w) < 0.001f)
++            staticMask = 1.0f;
+     }
+ 
+     // Slight motion (<=8 px): thin HUD glyphs and their AA/shadow pixels share 8x8 flow blocks with
+@@ -318,7 +402,6 @@ void main(uint3 tid : SV_DispatchThreadID)
+         warped.rgb = lerp(warped.rgb, attenuated, paired);
+     }
+ 
+-
+     // Resolve uncertain visibility without snapping between screen positions.
+     float uncovered = smoothstep(2.0f, 3.0f, supportError);
+     [branch] if (uncovered > 0.0f)
+@@ -339,6 +422,23 @@ void main(uint3 tid : SV_DispatchThreadID)
+         warped = lerp(warped, lerp(linearCurr, currSample, useWarp), uncovered);
+     }
+ 
++    // A disagreeing endpoint can be occupied by a different projected motion layer.
++    [branch] if (diff > 0.12f && alternateScore < 0.05f && prevValid * currValid > 0.0f
++        && length(alternateMotion - mvPx) > 4.0f && dot(mvPx, mvPx) > 16.0f)
++    {
++        float2 alt = alternateMotion * invFrame;
++        float2 prevMatchAt = uvCurr - alt;
++        float2 currMatchAt = uvPrev + alt;
++        bool currCovered = false;
++        bool prevCovered = false;
++        if (SourceFlowError(uvCurr - (1.0f - Alpha) * alt, alternateMotion, invFrame, flowSize) < 2.0f)
++            currCovered = length(PrevFrame.SampleLevel(LinearClamp, prevMatchAt, 0).rgb - currSample.rgb) < 0.012f;
++        if (SourceFlowError(uvPrev + Alpha * alt, alternateMotion, invFrame, flowSize) < 2.0f)
++            prevCovered = length(CurrFrame.SampleLevel(LinearClamp, currMatchAt, 0).rgb - prevSample.rgb) < 0.012f;
++        if (currCovered != prevCovered && (!currCovered || SourceFlowError(uv, mvPx, invFrame, flowSize) < 2.0f))
++            warped = currCovered ? prevSample : currSample;
++    }
++
+     // Gated 4-tap clamped high-frequency restore on confident moving non-HUD pixels with fractional sampling blur.
+     [branch]
+     if (uncovered < 0.05f && prevValid * currValid > 0.0f && staticMask < 0.25f && occConf > 0.60f && bad < 0.25f && archWeight > 0.10f && dot(mvPx, mvPx) > 0.25f)
+@@ -408,5 +508,9 @@ void main(uint3 tid : SV_DispatchThreadID)
+         staticMask = max(staticMask, colorAnchor);
+     }
+ 
++
++    // Nearly identical direct samples are better evidence than an unreliable warp.
++    if (projectedSize.x > 0 && staticDiff < 0.05f && (supportError > 2.0f || diff > staticDiff + 0.04f))
++        staticMask = max(staticMask, 1.0f - smoothstep(0.008f, 0.05f, staticDiff));
+     OutputFrame[tid.xy] = lerp(warped, hudTarget, staticMask);
+ }
+diff --git a/crates/flowscale-gpu/shaders/motion_est.hlsl b/crates/flowscale-gpu/shaders/motion_est.hlsl
+index ee5d5fc..2f46f33 100644
+--- a/crates/flowscale-gpu/shaders/motion_est.hlsl
++++ b/crates/flowscale-gpu/shaders/motion_est.hlsl
+@@ -254,9 +254,21 @@ void Estimate(uint3 tid, uint3 groupId, uint3 groupThreadId, uint mode)
+         float wideBestSad = 1e30f;
+         if (all(seedCell < FlowSize))
+         {
+-            [loop] for (uint candidate = laneInSeed; candidate < 35u * 35u; candidate += 16u)
++            const uint squareCount = 35u * 35u;
++            // Sparse axial extensions reach fast layers without growing the dense search.
++            uint candidateCount = squareCount + (radius >= 8 && FrameSize.x <= 18u * FlowSize.x ? 144u : 0u);
++            [loop] for (uint candidate = laneInSeed; candidate < candidateCount; candidate += 16u)
+             {
+-                int2 offset = int2(candidate % 35u, candidate / 35u) - 17;
++                int2 offset;
++                if (candidate < squareCount)
++                    offset = int2(candidate % 35u, candidate / 35u) - 17;
++                else
++                {
++                    uint extra = candidate - squareCount;
++                    int2 axial = int2(18 + int(extra % 9u), int((extra / 9u) % 4u) - 1);
++                    axial.x *= extra < 72u ? -1 : 1;
++                    offset = (extra / 36u) % 2u == 0u ? axial : axial.yx;
++                }
+                 float sad = WideSad(wideBase, offset, int2(lumaSize), prevTaps, wideBestSad);
+                 if (sad < wideBestSad || (sad == wideBestSad && dot(offset, offset) < dot(wideBest, wideBest)))
+                 {
+diff --git a/crates/flowscale-gpu/src/lib.rs b/crates/flowscale-gpu/src/lib.rs
+index 16676b6..bf40913 100644
+--- a/crates/flowscale-gpu/src/lib.rs
++++ b/crates/flowscale-gpu/src/lib.rs
+@@ -47,7 +47,7 @@ use windows::Win32::Graphics::DirectWrite::{
+ use windows::Win32::Graphics::Dxgi::Common::{
+     DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_FORMAT,
+     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+-    DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
++    DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+ };
+ use windows::Win32::Graphics::Dxgi::{
+     CreateDXGIFactory1, IDXGIAdapter1, IDXGIAdapter3, IDXGIDevice3, IDXGIFactory1,
+@@ -1565,6 +1565,7 @@ pub struct ComputePipeline {
+     cs_motion_luma: ID3D11ComputeShader,
+     cs_motion_smooth: ID3D11ComputeShader,
+     cs_frame_interp: ID3D11ComputeShader,
++    projected_flow: Option<(ID3D11ShaderResourceView, ID3D11UnorderedAccessView, ID3D11Buffer)>,
+     cs_sdr_to_scrgb: ID3D11ComputeShader,
+     upscale_cb: ID3D11Buffer,
+     motion_cb: ID3D11Buffer,
+@@ -1639,6 +1640,12 @@ impl ComputePipeline {
+             ctx.create_rw_texture(flow_width, flow_height, DXGI_FORMAT_R32G32_FLOAT)?;
+         let (occlusion_tex, occlusion_srv, occlusion_uav) =
+             ctx.create_rw_texture(flow_width, flow_height, DXGI_FORMAT_R32_FLOAT)?;
++        let projected_flow = if pct >= 50 {
++            let (_, srv, uav) = ctx.create_rw_texture(flow_width, flow_height, DXGI_FORMAT_R32_UINT)?;
++            Some((srv, uav, ctx.create_constant_buffer::<InterpParams>()?))
++        } else {
++            None
++        };
+         // Default occlusion confidence to 1.0 so callers/tests populating `motion_tex` directly still interpolate cleanly.
+         let init_occ = vec![1.0f32; (flow_width * flow_height) as usize];
+         unsafe {
+@@ -1676,6 +1683,7 @@ impl ComputePipeline {
+             cs_motion_luma: ctx.create_compute_shader(MOTION_LUMA_DXBC)?,
+             cs_motion_smooth: ctx.create_compute_shader(MOTION_SMOOTH_DXBC)?,
+             cs_frame_interp: ctx.create_compute_shader(FRAME_INTERP_DXBC)?,
++            projected_flow,
+             cs_sdr_to_scrgb: ctx.create_compute_shader(SDR_TO_SCRGB_DXBC)?,
+             upscale_cb: ctx.create_constant_buffer::<UpscaleParams>()?,
+             motion_cb: ctx.create_constant_buffer::<MotionParams>()?,
+@@ -2036,6 +2044,10 @@ impl ComputePipeline {
+             ui_threshold: ui_threshold.max(0.0),
+         };
+         ctx.update_constant_buffer(&self.interp_cb, &params)?;
++        let projected_flow = self.projected_flow.as_ref().filter(|_| 0.0 < params.alpha && params.alpha < 1.0);
++        if let Some((_, _, cb)) = projected_flow {
++            ctx.update_constant_buffer(cb, &InterpParams { ui_threshold: -1.0, ..params })?;
++        }
+ 
+         {
+             let mut ring = self.timer_ring.lock().unwrap();
+@@ -2058,13 +2070,22 @@ impl ComputePipeline {
+                     Some(self.occlusion_srv.clone()),
+                 ]),
+             );
++            ctx.context.CSSetSamplers(0, Some(&[Some(self.linear_clamp.clone())]));
++            if let Some((srv, uav, cb)) = projected_flow {
++                ctx.context.CSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
++                ctx.context.ClearUnorderedAccessViewUint(uav, &[u32::MAX; 4]);
++                ctx.context.CSSetUnorderedAccessViews(1, 1, Some(&Some(uav.clone())), None);
++                self.dispatch_fg(ctx, self.flow_width.div_ceil(8), self.flow_height.div_ceil(8));
++                ctx.context.CSSetUnorderedAccessViews(1, 1, Some(&None), None);
++                ctx.context.CSSetShaderResources(4, Some(&[Some(srv.clone())]));
++                ctx.context.CSSetConstantBuffers(0, Some(&[Some(self.interp_cb.clone())]));
++            }
+             ctx.context
+                 .CSSetUnorderedAccessViews(0, 1, Some(&Some(out_uav.clone())), None);
+-            ctx.context.CSSetSamplers(0, Some(&[Some(self.linear_clamp.clone())]));
+             self.dispatch_fg(ctx, w.div_ceil(8), h.div_ceil(8));
+ 
+             ctx.context
+-                .CSSetShaderResources(0, Some(&[None, None, None, None]));
++                .CSSetShaderResources(0, Some(&[None, None, None, None, None]));
+             ctx.context
+                 .CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+         }
+diff --git a/crates/flowscale-gpu/src/stage2_tests.rs b/crates/flowscale-gpu/src/stage2_tests.rs
+index 16a82ad..0bce6e4 100644
+--- a/crates/flowscale-gpu/src/stage2_tests.rs
++++ b/crates/flowscale-gpu/src/stage2_tests.rs
+@@ -332,6 +332,120 @@ fn stage2_occlusion_revealed_details_and_scene_cut_alpha_sweep() {
+ }
+ 
+ 
++
++#[test]
++fn moving_bar_leading_edge_follows_projected_flow() {
++    let ctx = D3d11Context::new(0).expect("hardware GPU required for midpoint quality gate");
++    let (width, height) = (320, 128);
++    let pipeline = ComputePipeline::new_with_flow_scale(&ctx, width, height, 50).unwrap();
++    let (out, _, uav) = ctx.create_rw_texture(width, height, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
++    let frame = |background_shift: i32, bar_left: u32| {
++        let pixels: Vec<_> = (0..width * height)
++            .map(|i| {
++                let (x, y) = (i % width, i / width);
++                if (bar_left..bar_left + 32).contains(&x) {
++                    0xffe0_2010
++                } else {
++                    let gray = (scene((x as i32 - background_shift) as f32, y as f32) * 200.0) as u32;
++                    0xff00_0000 | (gray * 0x0001_0101)
++                }
++            })
++            .collect();
++        upload(&ctx, width, height, &pixels)
++    };
++    let prev = frame(0, 80);
++    let curr = frame(16, 144);
++    // Supply exact previous-frame flow to isolate interpolation from block matching.
++    let flow: Vec<[f32; 2]> = (0..pipeline.flow_width * pipeline.flow_height)
++        .map(|i| {
++            let x = (i % pipeline.flow_width) * 8 + 4;
++            [if (80..112).contains(&x) { 64.0 } else { 16.0 }, 0.0]
++        })
++        .collect();
++    unsafe {
++        ctx.context.UpdateSubresource(
++            &pipeline.motion_tex,
++            0,
++            None,
++            flow.as_ptr().cast(),
++            pipeline.flow_width * 8,
++            0,
++        );
++    }
++
++    for (alpha, expected_right) in [(0.5, 144u32), (0.75, 160)] {
++        pipeline
++            .dispatch_frame_interp_ex(&ctx, &prev, &curr, &uav, width, height, alpha, 0.0)
++            .unwrap();
++        let pixels: Vec<u32> = read(&ctx, &out);
++        for y in 16..height - 16 {
++            let right = (expected_right - 8..expected_right + 8)
++                .rev()
++                .find(|&x| {
++                    let px = pixels[(y * width + x) as usize];
++                    ((px >> 16) & 255) > (px & 255) + 170
++                })
++                .map(|x| x + 1);
++            assert!(
++                right.is_some_and(|x| x.abs_diff(expected_right) <= 1),
++                "alpha {alpha}, row {y}: leading edge {right:?}, expected {expected_right}"
++            );
++        }
++    }
++}
++
++#[test]
++fn projected_color_match_does_not_override_a_consistent_local_warp() {
++    let ctx = D3d11Context::new(0).expect("hardware GPU required");
++    let (width, height) = (320, 128);
++    let pipeline = ComputePipeline::new_with_flow_scale(&ctx, width, height, 50).unwrap();
++    let (out, _, uav) = ctx
++        .create_rw_texture(width, height, DXGI_FORMAT_B8G8R8A8_UNORM)
++        .unwrap();
++    let frame = |flash_x| {
++        let pixels: Vec<_> = (0..width * height)
++            .map(|i| {
++                if i % width == flash_x {
++                    0xffc0_c0c0u32
++                } else {
++                    0xff5a_5a5au32
++                }
++            })
++            .collect();
++        upload(&ctx, width, height, &pixels)
++    };
++    let prev = frame(151);
++    let curr = frame(167);
++    // The wrong trajectory matches two bright pixels and lands on the gray wall.
++    // A stationary source-grid neighbor can repair the inconsistent local motion.
++    let flow: Vec<[f32; 2]> = (0..pipeline.flow_width * pipeline.flow_height)
++        .map(|i| {
++            let x = match i % pipeline.flow_width {
++                17 => 64.0,
++                18 => 16.0,
++                19 => 40.0,
++                _ => 0.0,
++            };
++            [x, 0.0]
++        })
++        .collect();
++    unsafe {
++        ctx.context.UpdateSubresource(
++            &pipeline.motion_tex,
++            0,
++            None,
++            flow.as_ptr().cast(),
++            pipeline.flow_width * 8,
++            0,
++        );
++    }
++    pipeline
++        .dispatch_frame_interp_ex(&ctx, &prev, &curr, &uav, width, height, 0.5, 0.0)
++        .unwrap();
++    let pixels: Vec<u32> = read(&ctx, &out);
++    assert_eq!(pixels[(64 * width + 159) as usize], 0xff5a_5a5a);
++}
++
+ #[test]
+ fn stage2_pan_preserves_separately_moving_world_edges() {
+     let ctx = D3d11Context::new(0).expect("hardware GPU required");

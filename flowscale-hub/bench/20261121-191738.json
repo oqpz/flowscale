@@ -1,0 +1,49 @@
+﻿{
+    "stamp":  "20261121-191738",
+    "fail":  [
+
+             ],
+    "gpu_ms":  1.498,
+    "bench_src_fps":  58.1,
+    "probe":  {
+                  "Default-lat1-wait(16)":  2040.9,
+                  "Default-lat2-wait(16)":  1680.5,
+                  "Default-lat1-no_wait":  3498.7,
+                  "Off-lat1-wait(16)":  2909.1,
+                  "Off-lat2-wait(16)":  2367.1,
+                  "Off-lat1-no_wait":  2198.6
+              },
+    "psnr":  {
+                 "scene":  19.23,
+                 "hud_box":  60.22,
+                 "hud_panel":  18.57,
+                 "crosshair":  19.04,
+                 "hud_slight":  31.7
+             },
+    "task4":  {
+                  "71-dxgi":  {
+                                  "fps":  141.99,
+                                  "p99_ms":  7.259,
+                                  "hitches":  0,
+                                  "superseded":  0
+                              },
+                  "71-wgc":  {
+                                 "fps":  141.99,
+                                 "p99_ms":  7.628,
+                                 "hitches":  12,
+                                 "superseded":  0
+                             },
+                  "60-dxgi":  {
+                                  "fps":  119.98,
+                                  "p99_ms":  8.503,
+                                  "hitches":  2,
+                                  "superseded":  0
+                              },
+                  "60-wgc":  {
+                                 "fps":  120,
+                                 "p99_ms":  9.033,
+                                 "hitches":  6,
+                                 "superseded":  0
+                             }
+              }
+}

@@ -1,0 +1,16 @@
+CONSENSUS ROUND + STEP 1. Follow D:\flowscale\AGENTS.md (root cause, smallest complete diff, zero clippy warnings, fxc /WX /O3, focused tests, no weakened assertions). Stop flowscale.exe before cargo test/build.
+
+1) Read D:\flowscale\flowscale-hub\research\c1-consensus.md (Claude's consensus draft), d2-gemini-critique.md (Gemini's review of your D1), and your own d1-gpt-design.md. Write D:\flowscale\flowscale-hub\research\c1-gpt-signoff.md (<= 30 lines): for each amendment and for the 5-step order, AGREE or OBJECT with a concrete technical reason. If you OBJECT to anything in Step 1 itself, stop after writing the sign-off file (do not implement).
+
+2) If you agree with Step 1, IMPLEMENT ONLY STEP 1 in D:\flowscale\crates\flowscale-gpu (motion_est.hlsl, motion_smooth.hlsl, lib.rs if needed):
+   - ambiguity U from the 2nd-best cost in a DISTINCT basin (outside one search texel of the winner) using a contrast-normalized cost; store it in confidence/metadata so motion_smooth can use it;
+   - fix temporal history: transported previous vector as a candidate without the SAD>0.005 and 10%-improvement gates; it must still win on (near-)equal cost only when it is spatially/temporally consistent;
+   - symmetric fp32 luma cache (no fp16 CurrentTile vs fp32 Prev asymmetry) unless the GPU cost gate fails;
+   - motion_smooth: U-weighted vector medoid (argmin of weighted distance among actual neighbour vectors), remove the +0.002 SAD allowance, re-evaluate confidence for the chosen vector;
+   - min |v| tie-break ONLY for unanchored ambiguous cells (U < 0.25, no history or neighbour support);
+   - drop the SAD<0.025 subpixel integer lock (contrast/curvature-aware acceptance instead).
+   Measure with the exact-truth bench: build is done by `powershell -ExecutionPolicy Bypass -File D:\flowscale\flowscale-hub\fgbench.ps1 -Label s1` (it freezes D:\flowscale into an isolated tree, runs fg_orbit/fg_ship/fg_spikes/fg_quality/fg_real/fg_breakdown and compares 334 metrics to fgbench\baseline.json; prints KEY lines, IMPROVED/REGRESSION). Iterate until the Step 1 gate passes or you can show it cannot:
+   GATE: orbit_slow.b100.all >= 37.5 (baseline 32.95), orbit_slow.perf25.all >= 37.5 (33.89), spikes.b100.4 >= 36.0 (31.42), spikes .16/.32 not below baseline - 0.10, every other metric within -0.10 dB of baseline (list any exception with its number and why); GPU `cargo test -p flowscale-gpu --release --lib balanced_1080p_motion_interp_timing -- --ignored --nocapture` with FLOWSCALE_BENCH_PRESET/FLOW_SCALE = Balanced/100, Balanced/50, Performance/25, Low/25: each <= baseline + 0.05 ms (measure the baseline first in the same session).
+   Then `cargo test --workspace --no-fail-fast -- --skip stage2_dark_pill_midpoint` (run live_session_activate_toggle_and_uninit separately if the workspace run stalls), `cargo clippy --workspace --all-targets -- -D warnings`. Add focused tests (e.g. periodic pattern pan where the true motion is smaller than half the period must not lock a +-1-period alias; medoid keeps a unique good centre).
+
+OUTPUT: unified diff of everything you changed to D:\flowscale\flowscale-hub\patches\s1.diff (leave applied) and <= 15 lines in your final answer: sign-off summary, what changed and why, the fgbench KEY lines + gate verdict, GPU numbers, tests. Never report numbers you did not measure.

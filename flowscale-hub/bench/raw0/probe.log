@@ -1,0 +1,11 @@
+=== swapchain_probe ===
+   Compiling flowscale-bench v0.1.0 (C:\Users\garvana\.gemini\antigravity\brain\43b60308-de5a-4932-877d-d00c49b52dd0\scratch\flowscale-bench)
+    Finished `release` profile [optimized] target(s) in 0.73s
+     Running `target\release\swapchain_probe.exe`
+default flush=true, hdr=false
+Default + lat=1 + wait(16)   | fps=2880.2 | wait= 0.23ms(to=0) gpu= 0.08ms pres= 0.03ms
+Default + lat=2 + wait(16)   | fps=3579.3 | wait= 0.00ms(to=0) gpu= 0.24ms pres= 0.04ms
+Default + lat=1 + no_wait    | fps=1918.8 | wait= 0.00ms(to=0) gpu= 0.23ms pres= 0.29ms
+Off     + lat=1 + wait(16)   | fps=2911.1 | wait= 0.23ms(to=0) gpu= 0.08ms pres= 0.03ms
+Off     + lat=2 + wait(16)   | fps=1815.3 | wait= 0.26ms(to=1) gpu= 0.25ms pres= 0.04ms
+Off     + lat=1 + no_wait    | fps=2204.6 | wait= 0.00ms(to=0) gpu= 0.24ms pres= 0.21ms

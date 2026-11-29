@@ -1,0 +1,574 @@
+warning: you seem to be trying to use `match` for an equality check. Consider using `if`
+   --> crates\flowscale-config\src\ini.rs:139:32
+    |
+139 |                   "rendering" => match key.as_str() {
+    |  ________________________________^
+140 | |                     "flush" => {
+141 | |                         if let Some(b) = parse_bool(val) {
+142 | |                             cfg.rendering.flush = b;
+...   |
+145 | |                     _ => {}
+146 | |                 },
+    | |_________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#single_match
+    = note: `#[warn(clippy::single_match)]` on by default
+help: try
+    |
+139 ~                 "rendering" => if key.as_str() == "flush" {
+140 +                     if let Some(b) = parse_bool(val) {
+141 +                         cfg.rendering.flush = b;
+142 +                     }
+143 ~                 },
+    |
+
+warning: this `if` can be collapsed into the outer `match`
+   --> crates\flowscale-overlay\src\window.rs:621:13
+    |
+621 | /             if hwnd_raw == state.target_hwnd
+622 | |                 && id_object == OBJID_WINDOW.0
+623 | |                 && id_child == CHILDID_SELF as i32
+...   |
+626 | |             }
+    | |_____________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#collapsible_match
+    = note: `#[warn(clippy::collapsible_match)]` on by default
+help: collapse nested if block
+    |
+620 ~         EVENT_OBJECT_LOCATIONCHANGE
+621 |             if hwnd_raw == state.target_hwnd
+622 |                 && id_object == OBJID_WINDOW.0
+623 |                 && id_child == CHILDID_SELF as i32
+624 ~             => {
+625 |                 state.location_dirty.store(true, Ordering::Relaxed);
+626 ~             }
+    |
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+   --> crates\flowscale-config\src\lib.rs:193:9
+    |
+193 |         settings.theme = ThemeMode::Dark;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+note: consider initializing the variable with `app_settings::AppSettings { theme: ThemeMode::Dark, hotkey: HotkeyConfig {
+                  key: "F10".to_owned(),
+                  vk: 0x79,
+                  ctrl: true,
+                  alt: false,
+                  shift: true,
+                  win: false,
+              }, ..Default::default() }` and removing relevant reassignments
+   --> crates\flowscale-config\src\lib.rs:192:9
+    |
+192 |         let mut settings = AppSettings::default();
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#field_reassign_with_default
+    = note: `#[warn(clippy::field_reassign_with_default)]` on by default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+   --> crates\flowscale-config\src\lib.rs:203:9
+    |
+203 |         custom.id = "cyber".to_owned();
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+note: consider initializing the variable with `app_settings::GameProfile { id: "cyber".to_owned(), title: "Cyber".to_owned(), path: "cyber.exe".to_owned(), scaling_type: flowscale_abi::ScalingType::Ls1, ls1_sharpness: 4, crop_input: true, crop_top: 12, ..Default::default() }` and removing relevant reassignments
+   --> crates\flowscale-config\src\lib.rs:202:9
+    |
+202 |         let mut custom = GameProfile::default();
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#field_reassign_with_default
+
+warning: manual `RangeInclusive::contains` implementation
+  --> crates\flowscale-overlay\src\lib.rs:38:17
+   |
+38 |         assert!(hz >= 24.0 && hz <= 1000.0, "unexpected DWM hz: {hz}");
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^ help: use: `(24.0..=1000.0).contains(&hz)`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#manual_range_contains
+   = note: `#[warn(clippy::manual_range_contains)]` on by default
+
+warning: `flowscale-config` (lib) generated 1 warning (run `cargo clippy --fix --lib -p flowscale-config -- ` to apply 1 suggestion)
+warning: `flowscale-overlay` (lib) generated 1 warning (run `cargo clippy --fix --lib -p flowscale-overlay -- ` to apply 1 suggestion)
+warning: `flowscale-config` (lib test) generated 3 warnings (1 duplicate)
+warning: `flowscale-overlay` (lib test) generated 2 warnings (1 duplicate) (run `cargo clippy --fix --lib -p flowscale-overlay --tests -- ` to apply 1 suggestion)
+warning: manually reimplementing `div_ceil`
+   --> crates\flowscale-gpu\src\lib.rs:334:23
+    |
+334 |     let byte_width = ((size_of::<T>() + 15) / 16 * 16).max(16) as u32;
+    |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^ help: consider using `.div_ceil()`: `size_of::<T>().div_ceil(16)`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#manual_div_ceil
+    = note: `#[warn(clippy::manual_div_ceil)]` on by default
+
+warning: this function has too many arguments (10/7)
+    --> crates\flowscale-gpu\src\lib.rs:1560:5
+     |
+1560 | /     pub fn dispatch_upscale(
+1561 | |         &self,
+1562 | |         ctx: &D3d11Context,
+1563 | |         scaling_type: ScalingType,
+...    |
+1570 | |         sharpness: i32,
+1571 | |     ) -> Result<(), GpuError> {
+     | |_____________________________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#too_many_arguments
+     = note: `#[warn(clippy::too_many_arguments)]` on by default
+
+warning: this function has too many arguments (8/7)
+    --> crates\flowscale-gpu\src\lib.rs:1825:5
+     |
+1825 | /     pub fn dispatch_frame_interp(
+1826 | |         &self,
+1827 | |         ctx: &D3d11Context,
+1828 | |         prev_srv: &ID3D11ShaderResourceView,
+...    |
+1833 | |         alpha: f32,
+1834 | |     ) -> Result<(), GpuError> {
+     | |_____________________________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#too_many_arguments
+
+warning: this function has too many arguments (9/7)
+    --> crates\flowscale-gpu\src\lib.rs:1838:5
+     |
+1838 | /     pub fn dispatch_frame_interp_ex(
+1839 | |         &self,
+1840 | |         ctx: &D3d11Context,
+1841 | |         prev_srv: &ID3D11ShaderResourceView,
+...    |
+1847 | |         ui_threshold: f32,
+1848 | |     ) -> Result<(), GpuError> {
+     | |_____________________________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#too_many_arguments
+
+warning: very complex type used. Consider factoring parts into `type` definitions
+   --> crates\flowscale-capture\src\lib.rs:977:6
+    |
+977 | ) -> Result<((i32, i32, i32, i32), (i32, i32, i32, i32)), CaptureError> {
+    |      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#type_complexity
+    = note: `#[warn(clippy::type_complexity)]` on by default
+
+warning: operator precedence might not be obvious
+    --> crates\flowscale-gpu\src\lib.rs:2092:21
+     |
+2092 |                     0xff00_0000 | gray * 0x0001_0101
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: consider parenthesizing your expression: `0xff00_0000 | (gray * 0x0001_0101)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#precedence
+     = note: `#[warn(clippy::precedence)]` on by default
+
+warning: operator precedence might not be obvious
+    --> crates\flowscale-gpu\src\lib.rs:2568:21
+     |
+2568 |                     0xff00_0000 | gray * 0x0001_0101
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: consider parenthesizing your expression: `0xff00_0000 | (gray * 0x0001_0101)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#precedence
+
+warning: operator precedence might not be obvious
+    --> crates\flowscale-gpu\src\lib.rs:2968:13
+     |
+2968 |             0xff00_0000 | v * 0x0001_0101
+     |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: consider parenthesizing your expression: `0xff00_0000 | (v * 0x0001_0101)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#precedence
+
+warning: operator precedence might not be obvious
+    --> crates\flowscale-gpu\src\lib.rs:3164:21
+     |
+3164 |                     0xff00_0000 | u32::from(val) * 0x0001_0101
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: consider parenthesizing your expression: `0xff00_0000 | (u32::from(val) * 0x0001_0101)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#precedence
+
+warning: operator precedence might not be obvious
+    --> crates\flowscale-gpu\src\lib.rs:3274:21
+     |
+3274 |                     0xff00_0000 | gray * 0x0001_0101
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: consider parenthesizing your expression: `0xff00_0000 | (gray * 0x0001_0101)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#precedence
+
+warning: this boolean expression can be simplified
+    --> crates\flowscale-capture\src\lib.rs:2244:17
+     |
+2244 |         assert!(!queue.peek_next_timestamp_qpc().is_some());
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: try: `queue.peek_next_timestamp_qpc().is_none()`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#nonminimal_bool
+     = note: `#[warn(clippy::nonminimal_bool)]` on by default
+
+warning: this boolean expression can be simplified
+    --> crates\flowscale-capture\src\lib.rs:2245:17
+     |
+2245 |         assert!(!queue.peek_latest_timestamp_qpc().is_some());
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: try: `queue.peek_latest_timestamp_qpc().is_none()`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#nonminimal_bool
+
+warning: `flowscale-gpu` (lib) generated 4 warnings (run `cargo clippy --fix --lib -p flowscale-gpu -- ` to apply 1 suggestion)
+warning: `flowscale-capture` (lib) generated 1 warning
+warning: `flowscale-gpu` (lib test) generated 9 warnings (4 duplicates) (run `cargo clippy --fix --lib -p flowscale-gpu --tests -- ` to apply 5 suggestions)
+warning: `flowscale-capture` (lib test) generated 3 warnings (1 duplicate) (run `cargo clippy --fix --lib -p flowscale-capture --tests -- ` to apply 2 suggestions)
+warning: casting to the same type is unnecessary (`f64` -> `f64`)
+    --> crates\flowscale-core\src\lib.rs:1369:18
+     |
+1369 |         .map(|m| m as f64)
+     |                  ^^^^^^^^ help: try: `m`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#unnecessary_cast
+     = note: `#[warn(clippy::unnecessary_cast)]` on by default
+
+warning: unsafe function's docs are missing a `# Safety` section
+    --> crates\flowscale-core\src\lib.rs:2611:1
+     |
+2611 | pub unsafe extern "C" fn Init(callback: Option<StatusCallback>) -> u8 {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#missing_safety_doc
+     = note: `#[warn(clippy::missing_safety_doc)]` on by default
+
+warning: unsafe function's docs are missing a `# Safety` section
+    --> crates\flowscale-core\src\lib.rs:2617:1
+     |
+2617 | pub unsafe extern "C" fn UnInit() {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#missing_safety_doc
+
+warning: unsafe function's docs are missing a `# Safety` section
+    --> crates\flowscale-core\src\lib.rs:2623:1
+     |
+2623 | pub unsafe extern "C" fn Activate(hwnd: isize) -> u8 {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#missing_safety_doc
+
+warning: unsafe function's docs are missing a `# Safety` section
+    --> crates\flowscale-core\src\lib.rs:2629:1
+     |
+2629 | / pub unsafe extern "C" fn ApplySettings(
+2630 | |     scaling_mode: i32,
+2631 | |     scaling_fit_mode: i32,
+2632 | |     scaling_type: i32,
+...    |
+2662 | |     setup_phase: i32,
+2663 | | ) {
+     | |_^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#missing_safety_doc
+
+warning: unsafe function's docs are missing a `# Safety` section
+    --> crates\flowscale-core\src\lib.rs:2704:1
+     |
+2704 | pub unsafe extern "C" fn GetForegroundWindowEx() -> isize {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#missing_safety_doc
+
+warning: unsafe function's docs are missing a `# Safety` section
+    --> crates\flowscale-core\src\lib.rs:2709:1
+     |
+2709 | pub unsafe extern "C" fn GetAdapterNames() -> *mut u16 {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#missing_safety_doc
+
+warning: unsafe function's docs are missing a `# Safety` section
+    --> crates\flowscale-core\src\lib.rs:2715:1
+     |
+2715 | pub unsafe extern "C" fn GetDisplayNames() -> *mut u16 {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#missing_safety_doc
+
+warning: unsafe function's docs are missing a `# Safety` section
+    --> crates\flowscale-core\src\lib.rs:2721:1
+     |
+2721 | pub unsafe extern "C" fn GetDwmRefreshRate() -> f32 {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#missing_safety_doc
+
+warning: unsafe function's docs are missing a `# Safety` section
+    --> crates\flowscale-core\src\lib.rs:2726:1
+     |
+2726 | pub unsafe extern "C" fn IsWindowsBuildAtLeast(build: u32) -> u8 {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#missing_safety_doc
+
+warning: unsafe function's docs are missing a `# Safety` section
+    --> crates\flowscale-core\src\lib.rs:2731:1
+     |
+2731 | pub unsafe extern "C" fn SetWindowsSettings(gpu_preference: i32) -> u8 {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#missing_safety_doc
+
+warning: unsafe function's docs are missing a `# Safety` section
+    --> crates\flowscale-core\src\lib.rs:2736:1
+     |
+2736 | pub unsafe extern "C" fn SetDriverSettings() -> u8 {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#missing_safety_doc
+
+warning: manual `RangeInclusive::contains` implementation
+    --> crates\flowscale-core\src\lib.rs:2979:21
+     |
+2979 |             assert!(hz >= 24.0 && hz <= 1000.0);
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^ help: use: `(24.0..=1000.0).contains(&hz)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#manual_range_contains
+     = note: `#[warn(clippy::manual_range_contains)]` on by default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> crates\flowscale-core\src\lib.rs:3059:9
+     |
+3059 |         profile.scaling_type = flowscale_abi::ScalingType::Fsr;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+note: consider initializing the variable with `flowscale_abi::ScalingProfile { scaling_type: flowscale_abi::ScalingType::Fsr, frame_generation_type: FrameGenerationType::Lsfg2, capture_api: CaptureApi::Wgc, ..Default::default() }` and removing relevant reassignments
+    --> crates\flowscale-core\src\lib.rs:3058:9
+     |
+3058 |         let mut profile = ScalingProfile::default();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#field_reassign_with_default
+     = note: `#[warn(clippy::field_reassign_with_default)]` on by default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> crates\flowscale-core\src\lib.rs:3095:9
+     |
+3095 |         gp.id = "elden-ring".to_owned();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+note: consider initializing the variable with `flowscale_config::GameProfile { id: "elden-ring".to_owned(), scaling_type: flowscale_abi::ScalingType::Ls1, ls1_sharpness: 3, scale_factor: 1.5, windowed_mode: true, ..Default::default() }` and removing relevant reassignments
+    --> crates\flowscale-core\src\lib.rs:3094:9
+     |
+3094 |         let mut gp = GameProfile::default();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#field_reassign_with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> crates\flowscale-core\src\lib.rs:3188:9
+     |
+3188 |         profile.capture_api = CaptureApi::Gdi;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+note: consider initializing the variable with `flowscale_abi::ScalingProfile { capture_api: CaptureApi::Gdi, windowed_mode: true, ..Default::default() }` and removing relevant reassignments
+    --> crates\flowscale-core\src\lib.rs:3187:9
+     |
+3187 |         let mut profile = ScalingProfile::default();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#field_reassign_with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> crates\flowscale-core\src\lib.rs:3255:13
+     |
+3255 |             profile.hdr_support = true;
+     |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+note: consider initializing the variable with `flowscale_abi::ScalingProfile { hdr_support: true, sync_mode: SyncMode::Off, ..Default::default() }` and removing relevant reassignments
+    --> crates\flowscale-core\src\lib.rs:3254:13
+     |
+3254 |             let mut profile = ScalingProfile::default();
+     |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#field_reassign_with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> crates\flowscale-core\src\lib.rs:3266:9
+     |
+3266 |         profile.frame_generation_type = FrameGenerationType::Lsfg3;
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+note: consider initializing the variable with `flowscale_abi::ScalingProfile { frame_generation_type: FrameGenerationType::Lsfg3, frame_generation_mode: Lsfg3Mode::Fixed as i32, frame_generation_multiplier: 2.0, sync_mode: SyncMode::Off, queue_target: 0, max_frame_latency: 1, ..Default::default() }` and removing relevant reassignments
+    --> crates\flowscale-core\src\lib.rs:3265:9
+     |
+3265 |         let mut profile = ScalingProfile::default();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#field_reassign_with_default
+
+warning: manual implementation of `.is_multiple_of()`
+    --> crates\flowscale-core\src\lib.rs:3403:33
+     |
+3403 |                 let jitter = if self.produced % 2 == 0 { 12 } else { 15 };
+     |                                 ^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `self.produced.is_multiple_of(2)`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#manual_is_multiple_of
+     = note: `#[warn(clippy::manual_is_multiple_of)]` on by default
+
+warning: `flowscale-core` (lib) generated 12 warnings (run `cargo clippy --fix --lib -p flowscale-core -- ` to apply 1 suggestion)
+warning: `flowscale-core` (lib test) generated 19 warnings (12 duplicates) (run `cargo clippy --fix --lib -p flowscale-core --tests -- ` to apply 2 suggestions)
+warning: large size difference between variants
+   --> crates\flowscale-app\src\bridge.rs:228:1
+    |
+228 | / pub enum UiCommand {
+229 | |     GetInitialState(#[serde(default)] EmptyPayload),
+230 | |     SaveSettings(UiGlobalSettings),
+231 | |     SelectProfile(IdPayload),
+232 | |     UpsertProfile(UiScalingProfile),
+    | |     ------------------------------- the largest variant contains at least 424 bytes
+...   |
+241 | |     SaveEngineConfig(UiEngineConfig),
+    | |     -------------------------------- the second-largest variant contains at least 136 bytes
+...   |
+245 | |     OpenExternalUrl(ExternalUrlPayload),
+246 | | }
+    | |_^ the entire enum is at least 424 bytes
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#large_enum_variant
+    = note: `#[warn(clippy::large_enum_variant)]` on by default
+help: consider boxing the large fields or introducing indirection in some other way to reduce the total size of the enum
+    |
+232 -     UpsertProfile(UiScalingProfile),
+232 +     UpsertProfile(Box<UiScalingProfile>),
+    |
+
+warning: large size difference between variants
+   --> crates\flowscale-app\src\bridge.rs:278:1
+    |
+278 | / pub enum HostEvent {
+279 | |     StateSync(StateSyncPayload),
+    | |     --------------------------- the largest variant contains at least 552 bytes
+280 | |     TelemetryTick(UiTelemetryState),
+    | |     ------------------------------- the second-largest variant contains at least 160 bytes
+281 | |     CountdownTick(CountdownPayload),
+282 | |     PickedExecutable(PickedPathPayload),
+283 | |     Toast(ToastPayload),
+284 | | }
+    | |_^ the entire enum is at least 552 bytes
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#large_enum_variant
+help: consider boxing the large fields or introducing indirection in some other way to reduce the total size of the enum
+    |
+279 -     StateSync(StateSyncPayload),
+279 +     StateSync(Box<StateSyncPayload>),
+    |
+
+warning: large size difference between variants
+    --> crates\flowscale-app\src\bridge.rs:1010:1
+     |
+1010 | / pub enum AutoScaleAction {
+1011 | |     None,
+1012 | |     Countdown(u32),
+     | |     -------------- the second-largest variant contains at least 4 bytes
+1013 | |     Trigger(isize, GameProfile),
+     | |     --------------------------- the largest variant contains at least 208 bytes
+1014 | | }
+     | |_^ the entire enum is at least 208 bytes
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#large_enum_variant
+help: consider boxing the large fields or introducing indirection in some other way to reduce the total size of the enum
+     |
+1013 -     Trigger(isize, GameProfile),
+1013 +     Trigger(isize, Box<GameProfile>),
+     |
+
+warning: this function has too many arguments (8/7)
+    --> crates\flowscale-app\src\bridge.rs:1061:5
+     |
+1061 | /     pub fn tick(
+1062 | |         &mut self,
+1063 | |         now: Instant,
+1064 | |         fg_hwnd: isize,
+...    |
+1069 | |         settings: &AppSettings,
+1070 | |     ) -> AutoScaleAction {
+     | |________________________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#too_many_arguments
+     = note: `#[warn(clippy::too_many_arguments)]` on by default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> crates\flowscale-app\src\bridge.rs:1173:9
+     |
+1173 |         gp.id = "xbr-game".to_owned();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+note: consider initializing the variable with `flowscale_config::GameProfile { id: "xbr-game".to_owned(), title: "Retro".to_owned(), scaling_type: ScalingType::Xbr, scale_factor: 2.34, preferred_gpu_id: -1, output_display_id: 1, ..Default::default() }` and removing relevant reassignments
+    --> crates\flowscale-app\src\bridge.rs:1172:9
+     |
+1172 |         let mut gp = GameProfile::default();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#field_reassign_with_default
+     = note: `#[warn(clippy::field_reassign_with_default)]` on by default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> crates\flowscale-app\src\bridge.rs:1225:9
+     |
+1225 |         game.id = "elden".to_owned();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+note: consider initializing the variable with `flowscale_config::GameProfile { id: "elden".to_owned(), path: "eldenring.exe".to_owned(), auto_scale: true, auto_scale_delay: 3, ..Default::default() }` and removing relevant reassignments
+    --> crates\flowscale-app\src\bridge.rs:1224:9
+     |
+1224 |         let mut game = GameProfile::default();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#field_reassign_with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> crates\flowscale-app\src\bridge.rs:1309:9
+     |
+1309 |         game.id = "elden".to_owned();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+note: consider initializing the variable with `flowscale_config::GameProfile { id: "elden".to_owned(), path: "eldenring.exe".to_owned(), auto_scale: true, auto_scale_delay: 3, ..Default::default() }` and removing relevant reassignments
+    --> crates\flowscale-app\src\bridge.rs:1308:9
+     |
+1308 |         let mut game = GameProfile::default();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#field_reassign_with_default
+
+warning: field assignment outside of initializer for an instance created with Default::default()
+    --> crates\flowscale-app\src\bridge.rs:1349:9
+     |
+1349 |         game.id = "elden".to_owned();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+note: consider initializing the variable with `flowscale_config::GameProfile { id: "elden".to_owned(), path: "eldenring.exe".to_owned(), auto_scale: true, auto_scale_delay: 0, ..Default::default() }` and removing relevant reassignments
+    --> crates\flowscale-app\src\bridge.rs:1348:9
+     |
+1348 |         let mut game = GameProfile::default();
+     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#field_reassign_with_default
+
+warning: manual creation of a dangling pointer
+   --> crates\flowscale-app\src\win_host.rs:148:25
+    |
+148 |     let res_id = PCWSTR(1usize as *const u16);
+    |                         ^^^^^^^^^^^^^^^^^^^^ help: use: `std::ptr::dangling::<u16>()`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#manual_dangling_ptr
+    = note: `#[warn(clippy::manual_dangling_ptr)]` on by default
+
+warning: this `if` statement can be collapsed
+    --> crates\flowscale-app\src\main.rs:1026:5
+     |
+1026 | /     if boot_settings.start_as_admin && !flowscale_core::is_admin() && !no_elevate_retry {
+1027 | |         if relaunch_current_exe_as_admin(None, Some("--no-elevate-retry")).is_ok() {
+1028 | |             unsafe { CoUninitialize() };
+1029 | |             return;
+1030 | |         }
+1031 | |     }
+     | |_____^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.96.0/index.html#collapsible_if
+     = note: `#[warn(clippy::collapsible_if)]` on by default
+help: collapse nested if block
+     |
+1026 ~     if boot_settings.start_as_admin && !flowscale_core::is_admin() && !no_elevate_retry
+1027 ~         && relaunch_current_exe_as_admin(None, Some("--no-elevate-retry")).is_ok() {
+1028 |             unsafe { CoUninitialize() };
+1029 |             return;
+1030 ~         }
+     |
+
+warning: `flowscale-app` (bin "flowscale" test) generated 10 warnings (run `cargo clippy --fix --bin "flowscale" -p flowscale-app --tests -- ` to apply 2 suggestions)
+warning: `flowscale-app` (bin "flowscale") generated 6 warnings (6 duplicates)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.28s

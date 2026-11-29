@@ -1,0 +1,360 @@
+--- a/crates/flowscale-capture/src/lib.rs
++++ b/crates/flowscale-capture/src/lib.rs
+@@ -522,6 +522,13 @@
+     desc
+ }
+ 
++#[derive(Default)]
++struct ProbeSlot {
++    staging: Option<ID3D11Texture2D>,
++    pending: Option<(CapturedFrame, bool)>,
++    flush_after: Option<Instant>,
++}
++
+ /// DXGI Desktop Duplication capture backend (`IDXGIOutputDuplication`).
+ pub struct DxgiDuplicationCapture {
+     /// Debug: `FLOWSCALE_FRAME_DUMP_DIR` set -> F9 saves the next 4 real frames as raw BGRA.
+@@ -536,14 +543,15 @@
+     dedup: bool,
+     duplication: Option<IDXGIOutputDuplication>,
+     queue: Arc<FrameRingQueue>,
+-    cursor_embedded: bool,
++    desktop_cursor_embedded: bool,
+     last_mouse_update_time: i64,
+     started: bool,
+     discontinuity_pending: bool,
+     last_timestamp_qpc: AtomicI64,
+     accumulated_frames: AtomicU64,
+-    /// Staging copy of sampled rows plus the previous frame's rows, to drop pixel-identical frames.
+-    probe: Option<ID3D11Texture2D>,
++    probes: [ProbeSlot; 2],
++    probe_size: (u32, u32),
++    cursor_embedded: bool,
+     probe_prev: Vec<u8>,
+     /// Reused `frame_touches_region` metadata buffers (no per-frame allocation).
+     dirty_buf: Vec<RECT>,
+@@ -572,13 +580,15 @@
+             dedup: false,
+             duplication: None,
+             queue,
+-            cursor_embedded: false,
++            desktop_cursor_embedded: false,
+             last_mouse_update_time: 0,
+             started: false,
+             discontinuity_pending: false,
+             last_timestamp_qpc: AtomicI64::new(0),
+             accumulated_frames: AtomicU64::new(0),
+-            probe: None,
++            probes: Default::default(),
++            probe_size: (0, 0),
++            cursor_embedded: false,
+             probe_prev: Vec::new(),
+             dirty_buf: Vec::new(),
+             move_buf: Vec::new(),
+@@ -589,60 +599,96 @@
+         })
+     }
+ 
+-    /// Whether `tex` differs from the previous accepted frame on `PROBE_ROWS` evenly spaced rows.
+-    /// Windows behind the game make DXGI report new desktop frames whose game pixels are identical;
+-    /// counting those inflates captured FPS (~80 for a 60 FPS game) and breaks pacing.
+-    fn pixels_changed(&mut self, tex: &ID3D11Texture2D, width: u32, height: u32) -> bool {
+-        let rows = PROBE_ROWS.min(height);
+-        let reusable = self.probe.as_ref().is_some_and(|p| {
+-            let d = texture_desc(p);
+-            d.Width == width && d.Height == rows
+-        });
+-        if !reusable {
+-            let desc = D3D11_TEXTURE2D_DESC {
+-                Width: width,
+-                Height: rows,
+-                MipLevels: 1,
+-                ArraySize: 1,
+-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+-                Usage: D3D11_USAGE_STAGING,
+-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+-                ..Default::default()
+-            };
+-            let mut probe = None;
+-            if unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut probe)) }.is_err() {
+-                return true;
+-            }
+-            self.probe = probe;
+-            self.probe_prev.clear();
+-        }
+-        let Some(probe) = self.probe.clone() else { return true };
+-        for i in 0..rows {
+-            let y = (2 * i + 1) * height / (2 * rows);
+-            let row = D3D11_BOX { left: 0, top: y, front: 0, right: width, bottom: y + 1, back: 1 };
+-            unsafe { self.context.CopySubresourceRegion(&probe, 0, 0, i, 0, tex, 0, Some(&row)) };
+-        }
+-        unsafe { self.context.Flush() };
+-        let deadline = Instant::now() + PROBE_READBACK_BUDGET;
+-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+-        loop {
+-            match unsafe {
+-                self.context.Map(&probe, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped))
++    fn queue_probe(&mut self, frame: CapturedFrame) -> Result<(), CaptureError> {
++        let index = usize::from(self.probes[0].pending.is_some());
++        let slot = &mut self.probes[index];
++        debug_assert!(slot.pending.is_none());
++        if let Some(tex) = &frame.texture {
++            let (width, height) = (frame.width, frame.height);
++            let rows = PROBE_ROWS.min(height);
++            if slot.staging.as_ref().is_none_or(|p| {
++                let d = texture_desc(p);
++                d.Width != width || d.Height != rows
++            }) {
++                let desc = D3D11_TEXTURE2D_DESC {
++                    Width: width,
++                    Height: rows,
++                    MipLevels: 1,
++                    ArraySize: 1,
++                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
++                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                    Usage: D3D11_USAGE_STAGING,
++                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
++                    ..Default::default()
++                };
++                let mut probe = None;
++                unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut probe)) }
++                    .map_err(|e| CaptureError::DeviceError(e.to_string()))?;
++                slot.staging = probe;
++            }
++            let probe = slot.staging.as_ref().expect("created probe texture");
++            for i in 0..rows {
++                let y = (2 * i + 1) * height / (2 * rows);
++                let row = D3D11_BOX { left: 0, top: y, front: 0, right: width, bottom: y + 1, back: 1 };
++                unsafe { self.context.CopySubresourceRegion(probe, 0, 0, i, 0, tex, 0, Some(&row)) };
++            }
++            slot.flush_after = Some(Instant::now() + Duration::from_millis(1));
++        }
++        slot.pending = Some((frame, self.desktop_cursor_embedded));
++        Ok(())
++    }
++
++    fn poll_probe(&mut self) -> Result<Option<CapturedFrame>, CaptureError> {
++        let slot = &mut self.probes[0];
++        let Some((frame, _)) = &slot.pending else { return Ok(None) };
++        let mut changed = true;
++        if frame.texture.is_some() {
++            let probe = slot.staging.as_ref().expect("pending pixel probe");
++            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
++            if let Err(e) = unsafe {
++                self.context.Map(probe, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped))
+             } {
+-                Ok(()) => break,
+-                Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING && Instant::now() < deadline => thread::yield_now(),
+-                Err(_) => return true, // Readback not ready: never drop a possibly real frame.
+-            }
+-        }
+-        let row_bytes = width as usize * 4;
+-        let data = mapped.pData as *const u8;
+-        let pitch = mapped.RowPitch as usize;
+-        let sampled = (0..rows as usize)
+-            .map(|i| unsafe { std::slice::from_raw_parts(data.add(i * pitch), row_bytes) });
+-        let changed = probe_rows_changed(&mut self.probe_prev, sampled, row_bytes);
+-        unsafe { self.context.Unmap(&probe, 0) };
+-        changed
++                if e.code() != DXGI_ERROR_WAS_STILL_DRAWING {
++                    self.probes = Default::default();
++                    self.probe_prev.clear();
++                    return Err(CaptureError::DeviceError(e.to_string()));
++                }
++                // An idle desktop may never submit a small command buffer on its own.
++                if slot.flush_after.is_some_and(|deadline| Instant::now() >= deadline) {
++                    unsafe { self.context.Flush() };
++                    for slot in &mut self.probes {
++                        slot.flush_after = None;
++                    }
++                }
++                return Ok(None);
++            }
++            let size = (frame.width, frame.height);
++            if self.probe_size != size {
++                self.probe_prev.clear();
++                self.probe_size = size;
++            }
++            let row_bytes = frame.width as usize * 4;
++            let data = mapped.pData as *const u8;
++            let pitch = mapped.RowPitch as usize;
++            let sampled = (0..PROBE_ROWS.min(frame.height) as usize)
++                .map(|i| unsafe { std::slice::from_raw_parts(data.add(i * pitch), row_bytes) });
++            changed = probe_rows_changed(&mut self.probe_prev, sampled, row_bytes);
++            unsafe { self.context.Unmap(probe, 0) };
++        }
++        let (mut frame, cursor) = slot.pending.take().expect("pending frame");
++        slot.flush_after = None;
++        self.probes.rotate_left(1);
++        self.cursor_embedded = cursor;
++        if let Some(tex) = frame.texture.take() {
++            if changed {
++                self.maybe_dump_frame(&tex, frame.width, frame.height);
++                frame.texture = Some(tex);
++            } else {
++                self.queue.recycle_texture(tex);
++                frame.is_duplicate = true;
++            }
++        }
++        Ok(Some(frame))
+     }
+ 
+     /// Saves consecutive accepted frames to `dump_dir` after an F9 press (debug benchmark capture).
+@@ -713,9 +759,9 @@
+     }
+ 
+     fn update_cursor_state(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO) {
+-        (self.last_mouse_update_time, self.cursor_embedded) = dxgi_cursor_state(
++        (self.last_mouse_update_time, self.desktop_cursor_embedded) = dxgi_cursor_state(
+             self.last_mouse_update_time,
+-            self.cursor_embedded,
++            self.desktop_cursor_embedded,
+             info.LastMouseUpdateTime,
+             info.PointerPosition.Visible.as_bool(),
+         );
+@@ -788,11 +834,6 @@
+ }
+ 
+ const PROBE_ROWS: u32 = 32;
+-/// Max time `pixels_changed` waits for the probe readback before keeping the frame.
+-/// The probe copy queues behind FG/upscale work on the shared context; with the overlay up the
+-/// readback took 1–11 ms (sim: 960x540 FSR 1.5x LSFG3 x2), so 1 ms let overlay-present phantom
+-/// frames through as "changed" and inflated captured FPS to 66–85 for a 60 FPS game.
+-const PROBE_READBACK_BUDGET: Duration = Duration::from_millis(12);
+ 
+ /// Compares sampled rows against `prev` (then stores them); a size change counts as changed.
+ fn probe_rows_changed<'a>(
+@@ -880,11 +921,13 @@
+         self.ensure_upright(&duplication)?;
+         self.duplication = Some(duplication);
+         self.started = true;
+-        self.cursor_embedded = false;
++        self.desktop_cursor_embedded = false;
+         self.last_mouse_update_time = 0;
+         self.discontinuity_pending = false;
+         self.last_timestamp_qpc.store(0, Ordering::Relaxed);
+         self.accumulated_frames.store(0, Ordering::Relaxed);
++        self.probes = Default::default();
++        self.cursor_embedded = false;
+         self.probe_prev.clear();
+         Ok(())
+     }
+@@ -893,6 +936,21 @@
+         if !self.started {
+             return Err(CaptureError::DxgiInit("not started".into()));
+         }
++        if let Some(frame) = self.poll_probe()? {
++            return Ok(Some(frame));
++        }
++        // Leave the oldest readback in flight and use the second slot for lookahead.
++        let timeout_ms = if self.probes[0].pending.is_some() {
++            if self.probes[1].pending.is_some() {
++                if timeout_ms != 0 {
++                    thread::sleep(Duration::from_millis(1));
++                }
++                return Ok(None);
++            }
++            timeout_ms.min(1)
++        } else {
++            timeout_ms
++        };
+         let mut recovery_attempts = 0;
+         let mut last_recovery_error = String::from("DXGI duplication access lost");
+         loop {
+@@ -908,8 +966,11 @@
+                     Ok(duplication) => {
+                         self.ensure_upright(&duplication)?;
+                         self.duplication = Some(duplication);
++                        self.desktop_cursor_embedded = false;
++                        self.last_mouse_update_time = 0;
++                        self.probes = Default::default();
++                        self.probe_prev.clear();
+                         self.cursor_embedded = false;
+-                        self.last_mouse_update_time = 0;
+                         self.discontinuity_pending = true;
+                     }
+                     Err(error) if desktop_unavailable(error.code()) => {
+@@ -948,7 +1009,7 @@
+             self.accumulated_frames
+                 .fetch_add(u64::from(info.AccumulatedFrames), Ordering::Relaxed);
+             let is_duplicate = info.AccumulatedFrames == 0 || !frame_touches_region(&dupl, &info, self.region, &mut self.dirty_buf, &mut self.move_buf);
+-            let result = (|| {
++            let result: Result<_, CaptureError> = (|| {
+                 if self.dedup && info.LastPresentTime == 0 && info.AccumulatedFrames == 0 {
+                     return Ok(None);
+                 }
+@@ -999,11 +1060,6 @@
+                         Some(&src_box),
+                     );
+                 }
+-                if !self.pixels_changed(&dst_tex, width, height) {
+-                    self.queue.recycle_texture(dst_tex);
+-                    return Ok(Some(CapturedFrame::metadata_only(width, height, timestamp_qpc, true)));
+-                }
+-                self.maybe_dump_frame(&dst_tex, width, height);
+                 Ok(Some(CapturedFrame {
+                     texture: Some(dst_tex),
+                     width,
+@@ -1023,7 +1079,11 @@
+                     return Err(CaptureError::DeviceError(error.to_string()));
+                 }
+             }
+-            return result;
++            if let Some(frame) = result? {
++                self.queue_probe(frame)?;
++            }
++            self.cursor_embedded = self.desktop_cursor_embedded;
++            return Ok(None);
+         }
+     }
+ 
+@@ -1061,6 +1121,7 @@
+ 
+     fn stop(&mut self) {
+         self.duplication = None;
++        self.probes = Default::default();
+         self.started = false;
+         self.discontinuity_pending = false;
+         self.last_timestamp_qpc.store(0, Ordering::Relaxed);
+@@ -2297,12 +2358,6 @@
+     }
+ 
+     #[test]
+-    fn probe_readback_budget_outlasts_fg_gpu_backlog() {
+-        // A timed-out readback keeps the frame, so a short budget counts phantom DXGI frames.
+-        assert!(PROBE_READBACK_BUDGET >= Duration::from_millis(11));
+-    }
+-
+-    #[test]
+     fn dxgi_updates_outside_game_region_are_not_game_frames() {
+         let region = CaptureRegion { left: 80, top: 80, width: 960, height: 540 };
+         let rect = |left, top, right, bottom| RECT { left, top, right, bottom };
+@@ -2711,6 +2766,27 @@
+             2,
+         )
+         .unwrap();
++        for pair in [[(1, 0u8), (2, 0)], [(3, 1), (4, 0)]] {
++            for (stamp, pixel) in pair {
++                let tex = alloc_bgra_copy_texture(&capture.device, &capture.queue, 16, 16).unwrap();
++                let pixels = [pixel; 16 * 16 * 4];
++                unsafe { capture.context.UpdateSubresource(&tex, 0, None, pixels.as_ptr().cast(), 64, 0) };
++                capture.queue_probe(CapturedFrame {
++                    texture: Some(tex), width: 16, height: 16, timestamp_qpc: stamp, is_duplicate: false,
++                }).unwrap();
++            }
++            for (stamp, _) in pair {
++                let deadline = Instant::now() + Duration::from_secs(2);
++                let frame = loop {
++                    if let Some(frame) = capture.poll_probe().unwrap() { break frame; }
++                    assert!(Instant::now() < deadline, "probe did not drain on idle desktop");
++                    thread::sleep(Duration::from_millis(1));
++                };
++                assert_eq!(frame.timestamp_qpc, stamp);
++                assert_eq!(frame.is_duplicate, stamp == 2);
++                assert_eq!(frame.texture.is_some(), stamp != 2);
++            }
++        }
+         if let Err(error) = capture.start() {
+             eprintln!("DXGI recovery fixture requires desktop duplication: {error}");
+             return;

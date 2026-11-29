@@ -1,0 +1,6 @@
+PATCH task (h20, Codex). Write ONLY flowscale-hub/patches/h20-admission-wait.patch (unified diff vs current D:\flowscale) and a <=40-line note flowscale-hub/research/h20-codex-admission.md. No other edits; no cargo/GPU programs (Claude builds/tests).
+
+Your confirmed h16 #5c (flowscale-hub/research/h16-codex-pacing-verify.md): in crates/flowscale-core/src/lib.rs `prepare_output` advances phase/source/id before admission, and `wait_for_frame_latency` is clamped to 1 ms when the deadline has passed, so a due/near-due ticket can time out under queue pressure and be dropped with no submission recorded (held/skipped visible frame).
+Implement your own smallest safe fix: wait for frame-latency admission BEFORE committing timeline state, allowing up to one output interval while the source is still useful; on a real timeout consume the slot explicitly (no silent drift), never retry an expired output. Keep queue depth defaults unchanged. Note the pacer was just changed by your h17 patch (already applied) — re-read crates/flowscale-config/src/pacer.rs.
+Add focused unit tests where the logic is testable without a GPU (factor a small pure helper if needed, no broad refactor). Rust clippy -D warnings clean; no unwrap() on D3D/DXGI calls in the frame path.
+Note: before/after behaviour for one numeric example (120 Hz, queue full for 2 ms).

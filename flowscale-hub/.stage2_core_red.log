@@ -1,0 +1,26 @@
+    Blocking waiting for file lock on build directory
+   Compiling flowscale-config v0.1.0 (D:\unlossless scale\crates\flowscale-config)
+   Compiling flowscale-gpu v0.1.0 (D:\unlossless scale\crates\flowscale-gpu)
+   Compiling flowscale-capture v0.1.0 (D:\unlossless scale\crates\flowscale-capture)
+   Compiling flowscale-core v0.1.0 (D:\unlossless scale\crates\flowscale-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.58s
+     Running unittests src\lib.rs (target\debug\deps\flowscale_core-73ab18415ec0e752.exe)
+
+running 1 test
+test tests::stage2_fresh_capture_never_unpaces_an_old_real_output ... FAILED
+
+failures:
+
+---- tests::stage2_fresh_capture_never_unpaces_an_old_real_output stdout ----
+
+thread 'tests::stage2_fresh_capture_never_unpaces_an_old_real_output' (27888) panicked at crates\flowscale-core\src\lib.rs:2826:9:
+assertion failed: should_pace_step(true, 1, false)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::stage2_fresh_capture_never_unpaces_an_old_real_output
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p flowscale-core --lib`

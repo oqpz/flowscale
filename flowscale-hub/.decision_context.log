@@ -1,0 +1,23 @@
+[DecisionModel: OpenRouter perplexity/pplx-decider-flash-v1.3:free]
+{
+  "model": "perplexity/pplx-decider-flash-v1.3-20261112",
+  "answers": {
+    "proceed": {
+      "type": "noul",
+      "noul": 0.9659093733891021
+    }
+  },
+  "usage": {
+    "input_tokens": 209,
+    "output_tokens": 1,
+    "cost": 0,
+    "is_byok": false,
+    "cost_details": {
+      "upstream_inference_cost": 0,
+      "upstream_inference_prompt_cost": 0,
+      "upstream_inference_completions_cost": 0
+    }
+  },
+  "id": "gen-dec-1794779244-s3Rne0eI6Xg1VPL6YlcB",
+  "provider": "Perplexity"
+}

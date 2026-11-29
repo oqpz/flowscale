@@ -1,0 +1,7 @@
+﻿Wrote [h28-gemini-slide-vs-toggle.md](file:///D:/flowscale/flowscale-hub/research/h28-gemini-slide-vs-toggle.md) (47 lines).
+
+Summary:
+- **Recommendation (c):** Pack a `pureTint` flag (`scrollWeight == 0`, `Votes[4,1]` in `[8, 128)`, `texCount < 16`, `textured < 15%`) into unused `Model[uint2(4, 0)].w` in [global_motion.hlsl](file:///D:/flowscale/crates/flowscale-gpu/shaders/global_motion.hlsl#L937-L980) (leaving `Model[1].w == 0` untouched), and relax `doubtfulWarp` in [frame_interp.hlsl](file:///D:/flowscale/crates/flowscale-gpu/shaders/frame_interp.hlsl#L613-L631) via `flatWarp = flatTintFrame && (warp.y < 0.06f || !sourceMoved)` (reusing `StructureError(uvPrev, uvCurr).y`).
+- **Why not (a)/(b):** (a) leaves the 36.1% glyph-free margins half-slid (caps band PSNR at 30.3 dB < 33 dB); (b) cannot distinguish a flat bar sliding by its height from two rows toggling.
+- **Cost & safety:** 0 new passes, 0 Rust changes, 0 extra samples on moving frames / static pixels / flat highlight gaps (+2 samples only on coherent shaped-warp hits during a pure-tint frame, shared with `bringsObject`); bit-identical on `fg_menu scroll`, `fg_quality`, `fg_orbit` HUD, `low25`, cursor, and small moving flat objects on still screens.
+

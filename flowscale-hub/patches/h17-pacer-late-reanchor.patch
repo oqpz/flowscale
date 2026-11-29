@@ -1,0 +1,146 @@
+--- a/crates/flowscale-config/src/pacer.rs
++++ b/crates/flowscale-config/src/pacer.rs
+@@ -546,25 +546,35 @@
+         let earliest = self.last_submission.map_or(available_at, |last| {
+             available_at.max(last + (1.0 - JITTER_FRACTION) * interval)
+         });
+-        // Save capture headroom in the clock phase. The GPU estimate is only a forecast
+-        // and must not delay this submission or move the phase of subsequent slots.
+-        let phase_ready = if alpha < 1.0 && self.last_source != Some(source_id) {
+-            earliest.max(available_at + JITTER_FRACTION * interval)
+-        } else {
+-            earliest
+-        };
+         let (deadline, phase) = self.last_phase.map_or_else(
+             || {
+-                let first = phase_ready + interval;
++                // Reserve capture headroom when seeding the clock.
++                let headroom = if alpha < 1.0 && self.last_source != Some(source_id) {
++                    JITTER_FRACTION * interval
++                } else {
++                    0.0
++                };
++                let first = earliest.max(available_at + headroom) + interval;
+                 (first, first)
+             },
+             |last| {
+                 let target = last + interval;
+                 if earliest < target + interval {
+-                    (target.max(earliest), target.max(phase_ready))
++                    let deadline = target.max(earliest);
++                    // A spacing clamp can delay this output without moving the grid.
++                    let phase = if earliest > available_at { target } else { deadline };
++                    (deadline, phase)
+                 } else {
+-                    let next = present_deadline(Some(last), earliest, interval);
+-                    (next, next)
++                    // Use the latest elapsed slot for phase, without waiting for the next one.
++                    let elapsed = ((earliest - target) / interval).floor();
++                    let next_slot = target + (elapsed + 1.0) * interval;
++                    // Division can round down at an exact grid boundary.
++                    let slot = if next_slot <= earliest {
++                        next_slot
++                    } else {
++                        target + elapsed * interval
++                    };
++                    (earliest, slot)
+                 }
+             },
+         );
+@@ -928,11 +938,93 @@
+         // and lands late within one slot instead of skipping it.
+         assert!((next.deadline - (submitted + 0.75 * dt)).abs() < 1e-9);
+         assert_eq!(timeline.expired_slots, 0);
+-        // More than a slot late still skips.
++        // Expired slots are still skipped without delaying the ready output.
+         timeline.record_submission(next.deadline);
+-        let late = timeline.schedule(next.deadline + 2.5 * dt, dt, 1, 1.0, 1.0).unwrap();
+-        assert!((late.deadline - (next.deadline + 3.0 * dt)).abs() < 1e-9);
++        let ready = next.deadline + 2.5 * dt;
++        let late = timeline.schedule(ready, dt, 1, 1.0, 1.0).unwrap();
++        assert!((late.deadline - ready).abs() < 1e-9);
+         assert_eq!(timeline.expired_slots, 2);
++    }
++
++    #[test]
++    fn multi_slot_late_output_respects_spacing_and_rejoins_grid() {
++        let source_dt = 1.0 / 60.0;
++        for output_hz in [120.0, 165.0] {
++            for spacing_limited in [false, true] {
++                let mut scheduler = InterpolationScheduler::new(
++                    InterpolationMode::Fixed { multiplier: output_hz / 60.0 },
++                    10.0,
++                    0.05,
++                );
++                let mut timeline = OutputTimeline::default();
++                let mut last = 1.0;
++                for step in scheduler.plan_interval(source_dt) {
++                    let ticket = timeline
++                        .schedule(last, step.output_dt_sec, 1, 1.0, step.alpha)
++                        .unwrap();
++                    last = ticket.deadline;
++                    timeline.record_submission(last);
++                }
++                let mut steps = (2..=4).flat_map(|source_id| {
++                    scheduler
++                        .plan_interval(source_dt)
++                        .into_iter()
++                        .map(move |step| (source_id, step))
++                });
++                let (source_id, step) = steps.next().unwrap();
++                let dt = step.output_dt_sec;
++                let available = last + dt + 2.1 * dt;
++                let expected = if spacing_limited {
++                    let submitted = available - 0.1 * dt;
++                    timeline.record_submission(submitted);
++                    submitted + 0.75 * dt
++                } else {
++                    available
++                };
++                let late = timeline
++                    .schedule(available, dt, source_id, 1.0 + source_dt, step.alpha)
++                    .unwrap();
++                assert!((late.deadline - expected).abs() < 1e-9);
++                assert_eq!(timeline.expired_slots, 2);
++
++                let mut previous = late.deadline;
++                for (source_id, step) in steps.take(4) {
++                    timeline.record_submission(previous);
++                    let captured = 1.0 + (source_id - 1) as f64 * source_dt;
++                    let next = timeline
++                        .schedule(previous + 0.0002, dt, source_id, captured, step.alpha)
++                        .unwrap();
++                    let gap = next.deadline - previous;
++                    assert!(
++                        (0.75 * dt - 1e-9..=1.25 * dt + 1e-9).contains(&gap),
++                        "{output_hz} Hz: {gap}"
++                    );
++                    previous = next.deadline;
++                }
++                assert!((previous - (last + 7.0 * dt)).abs() < 1e-9);
++            }
++        }
++    }
++
++    #[test]
++    fn late_interpolant_does_not_push_the_following_slot() {
++        let source_dt = 1.0 / 60.0;
++        for output_hz in [120.0, 165.0] {
++            let dt = 1.0 / output_hz;
++            let mut timeline = OutputTimeline::default();
++            let first = timeline.schedule(1.0, dt, 1, 1.0, 1.0).unwrap();
++            timeline.record_submission(first.deadline);
++            let available = first.deadline + 1.2 * dt;
++            let late = timeline
++                .schedule(available, dt, 2, 1.0 + source_dt, 0.5)
++                .unwrap();
++            timeline.record_submission(late.deadline);
++            let next = timeline
++                .schedule(late.deadline + 0.0002, dt, 2, 1.0 + source_dt, 1.0)
++                .unwrap();
++            assert!((late.deadline - available).abs() < 1e-9);
++            assert!((next.deadline - late.deadline - dt).abs() < 1e-9);
++        }
+     }
+ 
+     #[test]

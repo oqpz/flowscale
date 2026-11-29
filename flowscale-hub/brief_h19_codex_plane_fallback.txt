@@ -1,0 +1,10 @@
+PATCH task (h19, Codex). Write ONLY flowscale-hub/patches/h19-plane-validate-alias-fallback.patch (unified diff vs current D:\flowscale; note frame_interp.hlsl changed today — re-read it) and a <=50-line note flowscale-hub/research/h19-codex-plane-fallback.md. No other edits; no cargo, fxc or GPU programs (Claude builds, benches, replays).
+
+Implement the combined design from Gemini's review flowscale-hub/research/h18-gemini-plane-review.md section 3 (A: plane edge-support validation with in-frame denominators, both-taps-move anchors, contrast-scaled tolerance, expanded band, reject flag in Model[4,0].w; B: periodic+incoherent crossfade fallback via motion_coherence confidence drop and frame_interp aliasBlend toward `unwarped`). Background: flowscale-hub/baseplate-zoomout-findings.md, flowscale-hub/h11-baseplate-zoomout-report.md (your own analysis).
+
+You may deviate from Gemini's numbers where your reading of the code says they are wrong — say where and why in the note. Constraints:
+- User priority: on ambiguous periodic motion a clean crossfade is better than torn blocks; but a uniform stud pan (fg_spikes 4-32 px/f), C20 flick planes (fg_orbit RAMP=4, b25/perf25), 2-layer pillar/avatar edges (fg_quality, fg_orbit avatar/halo) and HUD must be unaffected.
+- HLSL <-> Rust contracts: any new cbuffer field/slot/texel use updated on both sides in the same patch. fxc /WX /O3 clean (no X4000, no implicit truncation). Rust clippy -D warnings clean.
+- Keep each knob as a named constant at the top of its shader with a one-line comment.
+- Add one focused Rust GPU test in crates/flowscale-gpu/src/lib.rs: a periodic stud-like texture (period ~13 px) under a rotation/zoom whose per-cell matching aliases, asserting the midpoint PSNR is >= crossfade PSNR - 0.5 dB in the aliased region (and a uniform translation of the same texture still beats crossfade by >= 3 dB).
+In the note: what each part does, expected effect on dump4 pairs, risks per bench.

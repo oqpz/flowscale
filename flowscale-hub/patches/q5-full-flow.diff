@@ -1,0 +1,506 @@
+diff --git a/crates/flowscale-gpu/build.rs b/crates/flowscale-gpu/build.rs
+index 66f25f9..b1fa134 100644
+--- a/crates/flowscale-gpu/build.rs
++++ b/crates/flowscale-gpu/build.rs
+@@ -15,6 +15,7 @@ const SHADERS: &[&str] = &[
+     "motion_est.hlsl",
+     "motion_luma.hlsl",
+     "motion_smooth.hlsl",
++    "motion_refine.hlsl",
+     "frame_interp.hlsl",
+     "overlay_blend.hlsl",
+     "sdr_to_scrgb.hlsl",
+@@ -64,6 +65,7 @@ fn main() {
+         let stem = Path::new(shader).file_stem().unwrap().to_str().unwrap();
+         let mut entries = vec![(stem, "main")];
+         if stem == "motion_est" {
++            entries.push(("motion_est_full_low", "full_low"));
+             entries.push(("motion_est_coarse", "coarse"));
+             entries.push(("motion_est_coarse_layer", "coarse_layer"));
+         }
+diff --git a/crates/flowscale-gpu/shaders/frame_interp.hlsl b/crates/flowscale-gpu/shaders/frame_interp.hlsl
+index ca3c475..cd86015 100644
+--- a/crates/flowscale-gpu/shaders/frame_interp.hlsl
++++ b/crates/flowscale-gpu/shaders/frame_interp.hlsl
+@@ -141,7 +141,7 @@ void main(uint3 tid : SV_DispatchThreadID)
+     float2 fc = uv * float2(flowSize) - 0.5f;
+     int2 i0 = int2(floor(fc));
+     float2 f = fc - float2(i0);
+-    int2 maxFlow = int2(flowSize) - 1;
++    int2 maxFlow = int2(flowSize) - 1;
+ 
+     int2 p00 = clamp(i0, int2(0, 0), maxFlow);
+     int2 p10 = clamp(i0 + int2(1, 0), int2(0, 0), maxFlow);
+@@ -565,5 +565,12 @@ void main(uint3 tid : SV_DispatchThreadID)
+     // Nearly identical direct samples are better evidence than an unreliable warp.
+     if (projectedSize.x > 0 && staticDiff < 0.05f && (supportError > 2.0f || diff > staticDiff + 0.04f))
+         staticMask = max(staticMask, 1.0f - smoothstep(0.008f, 0.05f, staticDiff));
++    // A brief loss of dense-flow support should not pull a screen-fixed overlay to an endpoint.
++    if (projectedSize.x > 0 && UiThreshold > 0.0f && all(flowSize == FrameSize / 4u))
++    {
++        float stable = 1.0f - smoothstep(0.16f, 0.50f, staticDiff);
++        float unreliable = max(bad, uncovered) * smoothstep(0.04f, 0.20f, diff);
++        staticMask = max(staticMask, 0.75f * stable * unreliable);
++    }
+     OutputFrame[tid.xy] = lerp(warped, hudTarget, staticMask);
+ }
+diff --git a/crates/flowscale-gpu/shaders/motion_est.hlsl b/crates/flowscale-gpu/shaders/motion_est.hlsl
+index 8bf5e7d..4d5b275 100644
+--- a/crates/flowscale-gpu/shaders/motion_est.hlsl
++++ b/crates/flowscale-gpu/shaders/motion_est.hlsl
+@@ -187,7 +187,7 @@ float WideSad(int2 base, int2 offset, int2 dim, float prevTaps[9], float bestSad
+     return validTaps >= 4 ? sad * (9.0f / float(validTaps)) : 1e30f;
+ }
+ 
+-void Estimate(uint3 tid, uint3 groupId, uint3 groupThreadId, uint mode, bool allowLayerSeed)
++void Estimate(uint3 tid, uint3 groupId, uint3 groupThreadId, uint mode, bool allowLayerSeed, bool fullLow)
+ {
+     int radius = clamp(SearchRadius, 1, MAX_SEARCH_RADIUS);
+     int blockRadius = clamp((int)BlockRadius, 1, MAX_BLOCK_RADIUS);
+@@ -432,6 +432,8 @@ void Estimate(uint3 tid, uint3 groupId, uint3 groupThreadId, uint mode, bool all
+             {
+                 uint2 coarseDim;
+                 CoarseMotion.GetDimensions(coarseDim.x, coarseDim.y);
++                // Dense-flow guides use the top-left of the shared coarse texture.
++                coarseDim = min(coarseDim, max(4u, FlowSize / 2u));
+                 int2 coarseCoord = int2(min(tid.xy >> 1, coarseDim - 1u));
+                 float4 coarseMv = CoarseMotion.Load(int3(coarseCoord, 0));
+                 int2 coarseSeed = int2(round(coarseMv.xy));
+@@ -571,6 +573,7 @@ void Estimate(uint3 tid, uint3 groupId, uint3 groupThreadId, uint mode, bool all
+             {
+                 uint2 cd;
+                 CoarseMotion.GetDimensions(cd.x, cd.y);
++                cd = min(cd, max(4u, FlowSize / 2u));
+                 float4 seeds = CoarseMotion.Load(int3(min(tid.xy >> 1, cd - 1u), 0));
+                 anchors[0] = int2(round(seeds.xy));
+                 anchors[1] = int2(round(seeds.zw));
+@@ -592,6 +595,26 @@ void Estimate(uint3 tid, uint3 groupId, uint3 groupThreadId, uint mode, bool all
+                     }
+             }
+ 
++            // The even-grid shortlist can miss odd-pixel translations on ambiguous texture.
++            if (fullLow && bestFineSad > 0.005f)
++            {
++                [loop] for (int y = -searchRad; y <= searchRad && bestFineSad > 0.005f; ++y)
++                {
++                    [loop] for (int x = -searchRad; x <= searchRad; ++x)
++                    {
++                        int2 offset = int2(x, y);
++                        if ((((x + searchRad) | (y + searchRad)) & 1) == 0 || all(abs(offset - cand0) <= 1))
++                            continue;
++                        float sad = CoarseSad(ref, center, offset, blockRadius, 1, false, cached, tileMin, tileWidth, tileHeight, true);
++                        if (sad < bestFineSad || (sad == bestFineSad && dot(offset, offset) < dot(fineOffset, fineOffset)))
++                        {
++                            bestFineSad = sad;
++                            fineOffset = offset;
++                        }
++                    }
++                }
++            }
++
+             if (useHistory && bestFineSad > 0.005f)
+             {
+                 const int2 offsets[5] = { int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+@@ -723,17 +746,23 @@ void Estimate(uint3 tid, uint3 groupId, uint3 groupThreadId, uint mode, bool all
+ [numthreads(FLOW_GROUP_SIZE, FLOW_GROUP_SIZE, 1)]
+ void main(uint3 tid : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+ {
+-    Estimate(tid, groupId, groupThreadId, PassMode, false);
++    Estimate(tid, groupId, groupThreadId, PassMode, false, false);
++}
++
++[numthreads(FLOW_GROUP_SIZE, FLOW_GROUP_SIZE, 1)]
++void full_low(uint3 tid : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
++{
++    Estimate(tid, groupId, groupThreadId, PassMode, false, true);
+ }
+ 
+ [numthreads(FLOW_GROUP_SIZE, FLOW_GROUP_SIZE, 1)]
+ void coarse(uint3 tid : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+ {
+-    Estimate(tid, groupId, groupThreadId, 0u, false);
++    Estimate(tid, groupId, groupThreadId, 0u, false, false);
+ }
+ 
+ [numthreads(FLOW_GROUP_SIZE, FLOW_GROUP_SIZE, 1)]
+ void coarse_layer(uint3 tid : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+ {
+-    Estimate(tid, groupId, groupThreadId, 0u, true);
++    Estimate(tid, groupId, groupThreadId, 0u, true, false);
+ }
+diff --git a/crates/flowscale-gpu/shaders/motion_refine.hlsl b/crates/flowscale-gpu/shaders/motion_refine.hlsl
+new file mode 100644
+index 0000000..46a4522
+--- /dev/null
++++ b/crates/flowscale-gpu/shaders/motion_refine.hlsl
+@@ -0,0 +1,72 @@
++cbuffer MotionParams : register(b0)
++{
++    uint2 FrameSize;
++    uint2 FlowSize;
++};
++
++Texture2D<float4> PrevFrame : register(t0);
++Texture2D<float4> CurrFrame : register(t1);
++Texture2D<float2> GuideMotion : register(t2);
++Texture2D<float> GuideConfidence : register(t3);
++RWTexture2D<float2> OutMotion : register(u0);
++RWTexture2D<float> OutConfidence : register(u1);
++
++float3 ColorAt(Texture2D<float4> frame, int2 p)
++{
++    return frame.Load(int3(clamp(p, int2(0, 0), int2(FrameSize) - 1), 0)).rgb;
++}
++
++float PatchSad(int2 center, int2 motion, float3 reference[9])
++{
++    float sad = 0.0f;
++    // Cap the influence of a tap occluded by a different layer.
++    [unroll] for (int y = -1; y <= 1; ++y)
++        [unroll] for (int x = -1; x <= 1; ++x)
++            sad += min(0.15f, dot(abs(reference[(y + 1) * 3 + x + 1]
++                - ColorAt(CurrFrame, center + motion + 2 * int2(x, y))), float3(0.25f, 0.5f, 0.25f)));
++    return sad;
++}
++
++[numthreads(8, 8, 1)]
++void main(uint3 tid : SV_DispatchThreadID)
++{
++    if (any(tid.xy >= FlowSize))
++        return;
++    uint2 guideSize;
++    GuideMotion.GetDimensions(guideSize.x, guideSize.y);
++    float2 uv = (float2(tid.xy) + 0.5f) / float2(FlowSize);
++    float2 guidePos = uv * float2(guideSize);
++    int2 cell = int2(guidePos);
++    float2 motion = GuideMotion.Load(int3(cell, 0));
++    float confidence = GuideConfidence.Load(int3(cell, 0));
++    int2 center = int2(uv * float2(FrameSize));
++    int2 direction = int2(frac(guidePos) >= 0.5f) * 2 - 1;
++    const int2 offsets[7] = {
++        int2(1, 0), int2(0, 1), int2(1, 1), int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2)
++    };
++    float3 reference[9];
++    [unroll] for (int y = -1; y <= 1; ++y)
++        [unroll] for (int x = -1; x <= 1; ++x)
++            reference[(y + 1) * 3 + x + 1] = ColorAt(PrevFrame, center + 2 * int2(x, y));
++    float sad = PatchSad(center, int2(round(motion)), reference);
++    [branch] if (sad > 0.015f)
++    {
++        // Look beyond the immediate neighbors while none explain the patch.
++        [loop] for (int i = 0; i < (sad > 0.15f ? 7 : 3); ++i)
++        {
++            int2 p = clamp(cell + offsets[i] * direction, int2(0, 0), int2(guideSize) - 1);
++            float2 candidate = GuideMotion.Load(int3(p, 0));
++            if (all(round(candidate) == round(motion)))
++                continue;
++            float cost = PatchSad(center, int2(round(candidate)), reference);
++            if (cost + 0.025f < 0.85f * sad)
++            {
++                sad = cost;
++                motion = candidate;
++                confidence = GuideConfidence.Load(int3(p, 0));
++            }
++        }
++    }
++    OutMotion[tid.xy] = motion;
++    OutConfidence[tid.xy] = confidence;
++}
+diff --git a/crates/flowscale-gpu/src/lib.rs b/crates/flowscale-gpu/src/lib.rs
+index c03d264..4a1372c 100644
+--- a/crates/flowscale-gpu/src/lib.rs
++++ b/crates/flowscale-gpu/src/lib.rs
+@@ -74,6 +74,9 @@ pub const ANIME4K_RESTORE_DXBC: &[u8] =
+ pub const SGSR_MOBILE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sgsr_mobile.cso"));
+ pub const XBR_PIXEL_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/xbr_pixel.cso"));
+ const MOTION_EST_COARSE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/motion_est_coarse.cso"));
++const MOTION_EST_FULL_LOW_DXBC: &[u8] =
++    include_bytes!(concat!(env!("OUT_DIR"), "/motion_est_full_low.cso"));
++const MOTION_REFINE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/motion_refine.cso"));
+ const MOTION_EST_COARSE_LAYER_DXBC: &[u8] =
+     include_bytes!(concat!(env!("OUT_DIR"), "/motion_est_coarse_layer.cso"));
+ pub const MOTION_EST_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/motion_est.cso"));
+@@ -1570,10 +1573,12 @@ pub struct ComputePipeline {
+     cs_sgsr_mobile: ID3D11ComputeShader,
+     cs_xbr_pixel: ID3D11ComputeShader,
+     cs_motion_est: ID3D11ComputeShader,
++    cs_motion_est_full_low: Option<ID3D11ComputeShader>,
+     cs_motion_est_coarse: ID3D11ComputeShader,
+     cs_motion_est_coarse_layer: Option<ID3D11ComputeShader>,
+     cs_motion_luma: ID3D11ComputeShader,
+     cs_motion_smooth: ID3D11ComputeShader,
++    dense_guide: Option<DenseFlowGuide>,
+     cs_frame_interp: ID3D11ComputeShader,
+     projected_flow: Option<(ID3D11ShaderResourceView, ID3D11UnorderedAccessView, ID3D11Buffer)>,
+     /// Keep midpoint projection off on the low-end budget rung.
+@@ -1613,6 +1618,15 @@ pub struct ComputePipeline {
+     emulate_repeat: u32,
+ }
+ 
++struct DenseFlowGuide {
++    size: [u32; 2],
++    motion_srv: ID3D11ShaderResourceView,
++    motion_uav: ID3D11UnorderedAccessView,
++    confidence_srv: ID3D11ShaderResourceView,
++    confidence_uav: ID3D11UnorderedAccessView,
++    refine: ID3D11ComputeShader,
++}
++
+ /// Parses `FLOWSCALE_EMULATE_IGPU`: unset = 1 (off), a factor >= 2 is used as-is, any other
+ /// set value means 10x (Iris Xe vs RTX 4060 is ~1/9 compute, ~1/4 bandwidth).
+ fn emulate_igpu_repeat(value: Option<&str>) -> u32 {
+@@ -1653,6 +1667,24 @@ impl ComputePipeline {
+             ctx.create_rw_texture(flow_width, flow_height, DXGI_FORMAT_R32G32_FLOAT)?;
+         let (occlusion_tex, occlusion_srv, occlusion_uav) =
+             ctx.create_rw_texture(flow_width, flow_height, DXGI_FORMAT_R32_FLOAT)?;
++        let dense_guide = if pct == 100 {
++            let width = (flow_width / 2).max(8);
++            let height = (flow_height / 2).max(8);
++            let (_, motion_srv, motion_uav) =
++                ctx.create_rw_texture(width, height, DXGI_FORMAT_R32G32_FLOAT)?;
++            let (_, confidence_srv, confidence_uav) =
++                ctx.create_rw_texture(width, height, DXGI_FORMAT_R32_FLOAT)?;
++            Some(DenseFlowGuide {
++                size: [width, height],
++                motion_srv,
++                motion_uav,
++                confidence_srv,
++                confidence_uav,
++                refine: ctx.create_compute_shader(MOTION_REFINE_DXBC)?,
++            })
++        } else {
++            None
++        };
+         let projected_flow = if pct >= 25 {
+             // The two halves hold the midpoint and current-frame projections.
+             let (_, srv, uav) =
+@@ -1694,12 +1726,16 @@ impl ComputePipeline {
+             cs_sgsr_mobile: ctx.create_compute_shader(SGSR_MOBILE_DXBC)?,
+             cs_xbr_pixel: ctx.create_compute_shader(XBR_PIXEL_DXBC)?,
+             cs_motion_est: ctx.create_compute_shader(MOTION_EST_DXBC)?,
++            cs_motion_est_full_low: (pct == 100)
++                .then(|| ctx.create_compute_shader(MOTION_EST_FULL_LOW_DXBC))
++                .transpose()?,
+             cs_motion_est_coarse: ctx.create_compute_shader(MOTION_EST_COARSE_DXBC)?,
+             cs_motion_est_coarse_layer: (width > 24 * coarse_width)
+                 .then(|| ctx.create_compute_shader(MOTION_EST_COARSE_LAYER_DXBC))
+                 .transpose()?,
+             cs_motion_luma: ctx.create_compute_shader(MOTION_LUMA_DXBC)?,
+             cs_motion_smooth: ctx.create_compute_shader(MOTION_SMOOTH_DXBC)?,
++            dense_guide,
+             cs_frame_interp: ctx.create_compute_shader(FRAME_INTERP_DXBC)?,
+             projected_flow,
+             projection_motion: AtomicBool::new(true),
+@@ -1905,6 +1941,9 @@ impl ComputePipeline {
+         }
+ 
+         let use_pyramid = clamped_radius >= 5;
++        // Share the expensive search at 8px pitch, then resolve layer boundaries at 4px pitch.
++        let guide = self.dense_guide.as_ref().filter(|_| clamped_radius == 8);
++        let flow_size = guide.map_or([self.flow_width, self.flow_height], |guide| guide.size);
+         self.projection_motion.store(use_pyramid, Ordering::Relaxed);
+         // Keep radius-4 output on the first pair; save wide seeds for its successor.
+         let acquire_low = !use_pyramid && !use_history;
+@@ -1928,9 +1967,12 @@ impl ComputePipeline {
+                 ctx.context.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+             }
+             // Pass 0: Coarse pyramid level into `coarse_motion_uav` for large shifts (> 8 px).
++            let coarse_size = guide.map_or([self.coarse_width, self.coarse_height], |guide| {
++                guide.size.map(|size| (size / 2).max(4))
++            });
+             let coarse_params = MotionParams {
+                 frame_size: [w, h],
+-                flow_size: [self.coarse_width, self.coarse_height],
++                flow_size: coarse_size,
+                 search_radius: clamped_radius,
+                 block_radius: 2,
+                 pass_mode: 0,
+@@ -1938,7 +1980,7 @@ impl ComputePipeline {
+             };
+             ctx.update_constant_buffer(&self.motion_cb, &coarse_params)?;
+             let coarse_shader = self.cs_motion_est_coarse_layer.as_ref()
+-                .filter(|_| use_pyramid)
++                .filter(|_| use_pyramid && guide.is_none())
+                 .unwrap_or(&self.cs_motion_est_coarse);
+             unsafe {
+                 ctx.context.CSSetShader(coarse_shader, None);
+@@ -1952,7 +1994,7 @@ impl ComputePipeline {
+                 ctx.context
+                     .CSSetUnorderedAccessViews(0, 3, Some(coarse_uavs.as_ptr()), None);
+                 ctx.context.CSSetSamplers(0, Some(&[Some(self.linear_clamp.clone())]));
+-                self.dispatch_fg(ctx, self.coarse_width.div_ceil(8), self.coarse_height.div_ceil(8));
++                self.dispatch_fg(ctx, coarse_size[0].div_ceil(8), coarse_size[1].div_ceil(8));
+                 let null_uavs = [None, None, None];
+                 ctx.context
+                     .CSSetUnorderedAccessViews(0, 3, Some(null_uavs.as_ptr()), None);
+@@ -1960,11 +2002,10 @@ impl ComputePipeline {
+         }
+ 
+         // Pass 1 (pyramid fine) or Pass 2 (single-pass fine):
+-        // outputs `raw_motion_uav` + `raw_occlusion_uav`, then `cs_motion_smooth`
+-        // filters cross-threadgroup outliers into `motion_uav` + `occlusion_uav`.
++        // The raw field also serves as scratch for the smaller guide search.
+         let fine_params = MotionParams {
+             frame_size: [w, h],
+-            flow_size: [self.flow_width, self.flow_height],
++            flow_size,
+             search_radius: clamped_radius,
+             block_radius: 2,
+             pass_mode: (if use_pyramid { 1 } else { 2 })
+@@ -1973,8 +2014,11 @@ impl ComputePipeline {
+             coarse_stride,
+         };
+         ctx.update_constant_buffer(&self.motion_cb, &fine_params)?;
++        let fine_shader = self.cs_motion_est_full_low.as_ref()
++            .filter(|_| !use_pyramid)
++            .unwrap_or(&self.cs_motion_est);
+         unsafe {
+-            ctx.context.CSSetShader(&self.cs_motion_est, None);
++            ctx.context.CSSetShader(fine_shader, None);
+             ctx.context
+                 .CSSetConstantBuffers(0, Some(&[Some(self.motion_cb.clone())]));
+             ctx.context.CSSetShaderResources(
+@@ -1985,8 +2029,12 @@ impl ComputePipeline {
+                     (use_pyramid || use_low_seed).then(|| self.coarse_motion_srv.clone()),
+                     None,
+                     // The fine pass writes the raw field, leaving the last smoothed field readable.
+-                    use_history.then(|| self.motion_srv.clone()),
+-                    use_history.then(|| self.occlusion_srv.clone()),
++                    use_history.then(|| {
++                        guide.map_or(&self.motion_srv, |guide| &guide.motion_srv).clone()
++                    }),
++                    use_history.then(|| {
++                        guide.map_or(&self.occlusion_srv, |guide| &guide.confidence_srv).clone()
++                    }),
+                 ]),
+             );
+             let raw_uavs = [
+@@ -1996,7 +2044,7 @@ impl ComputePipeline {
+             ctx.context
+                 .CSSetUnorderedAccessViews(0, 2, Some(raw_uavs.as_ptr()), None);
+             ctx.context.CSSetSamplers(0, Some(&[Some(self.linear_clamp.clone())]));
+-            self.dispatch_fg(ctx, self.flow_width.div_ceil(8), self.flow_height.div_ceil(8));
++            self.dispatch_fg(ctx, flow_size[0].div_ceil(8), flow_size[1].div_ceil(8));
+ 
+             ctx.context
+                 .CSSetShaderResources(0, Some(&[None, None, None, None, None, None]));
+@@ -2004,7 +2052,29 @@ impl ComputePipeline {
+             ctx.context
+                 .CSSetUnorderedAccessViews(0, 2, Some(null_uavs.as_ptr()), None);
+         }
+-        self.dispatch_motion_smooth(ctx, prev_srv, curr_srv)?;
++        self.dispatch_motion_smooth(ctx, prev_srv, curr_srv, guide)?;
++        if let Some(guide) = guide {
++            let params = MotionParams {
++                flow_size: [self.flow_width, self.flow_height],
++                ..fine_params
++            };
++            ctx.update_constant_buffer(&self.motion_cb, &params)?;
++            unsafe {
++                ctx.context.CSSetShader(&guide.refine, None);
++                ctx.context.CSSetShaderResources(0, Some(&[
++                    Some(prev_srv.clone()),
++                    Some(curr_srv.clone()),
++                    Some(guide.motion_srv.clone()),
++                    Some(guide.confidence_srv.clone()),
++                ]));
++                let uavs = [Some(self.motion_uav.clone()), Some(self.occlusion_uav.clone())];
++                ctx.context.CSSetUnorderedAccessViews(0, 2, Some(uavs.as_ptr()), None);
++                self.dispatch_fg(ctx, self.flow_width.div_ceil(8), self.flow_height.div_ceil(8));
++                ctx.context.CSSetShaderResources(0, Some(&[None, None, None, None]));
++                let null_uavs = [None, None];
++                ctx.context.CSSetUnorderedAccessViews(0, 2, Some(null_uavs.as_ptr()), None);
++            }
++        }
+         *history = Some(MotionHistory {
+             frame: curr_srv.clone(),
+             size: [w, h],
+@@ -2023,6 +2093,7 @@ impl ComputePipeline {
+         ctx: &D3d11Context,
+         prev_srv: &ID3D11ShaderResourceView,
+         curr_srv: &ID3D11ShaderResourceView,
++        guide: Option<&DenseFlowGuide>,
+     ) -> Result<(), GpuError> {
+         unsafe {
+             ctx.context.CSSetShader(&self.cs_motion_smooth, None);
+@@ -2037,12 +2108,16 @@ impl ComputePipeline {
+                     Some(curr_srv.clone()),
+                 ]),
+             );
+-            let uavs = [Some(self.motion_uav.clone()), Some(self.occlusion_uav.clone())];
++            let (size, motion, confidence) = guide.map_or(
++                ([self.flow_width, self.flow_height], &self.motion_uav, &self.occlusion_uav),
++                |guide| (guide.size, &guide.motion_uav, &guide.confidence_uav),
++            );
++            let uavs = [Some(motion.clone()), Some(confidence.clone())];
+             ctx.context
+                 .CSSetUnorderedAccessViews(0, 2, Some(uavs.as_ptr()), None);
+             ctx.context
+                 .CSSetSamplers(0, Some(&[Some(self.linear_clamp.clone())]));
+-            self.dispatch_fg(ctx, self.flow_width.div_ceil(8), self.flow_height.div_ceil(8));
++            self.dispatch_fg(ctx, size[0].div_ceil(8), size[1].div_ceil(8));
+ 
+             ctx.context
+                 .CSSetShaderResources(0, Some(&[None, None, None, None]));
+@@ -2241,6 +2316,7 @@ mod tests {
+             ("sgsr_mobile", SGSR_MOBILE_DXBC),
+             ("xbr_pixel", XBR_PIXEL_DXBC),
+             ("motion_est", MOTION_EST_DXBC),
++            ("motion_est_full_low", MOTION_EST_FULL_LOW_DXBC),
+             ("motion_luma", MOTION_LUMA_DXBC),
+             ("motion_smooth", MOTION_SMOOTH_DXBC),
+             ("frame_interp", FRAME_INTERP_DXBC),
+@@ -3291,7 +3367,7 @@ mod tests {
+                 0,
+             );
+         }
+-        pipeline.dispatch_motion_smooth(&ctx, &prev, &curr).unwrap();
++        pipeline.dispatch_motion_smooth(&ctx, &prev, &curr, None).unwrap();
+ 
+         let mut mv_desc = D3D11_TEXTURE2D_DESC::default();
+         unsafe { pipeline.motion_tex.GetDesc(&mut mv_desc) };
+diff --git a/crates/flowscale-gpu/src/stage2_tests.rs b/crates/flowscale-gpu/src/stage2_tests.rs
+index cc40e00..65bdaef 100644
+--- a/crates/flowscale-gpu/src/stage2_tests.rs
++++ b/crates/flowscale-gpu/src/stage2_tests.rs
+@@ -50,6 +50,40 @@ fn image(w: u32, h: u32, dx: f32, dy: f32, opacity: f32) -> Vec<u32> {
+     }).collect()
+ }
+ 
++#[test]
++fn full_flow_refines_both_sides_of_a_boundary_inside_one_guide_cell() {
++    let ctx = D3d11Context::new(0).expect("hardware GPU required");
++    let [w, h] = [160, 96];
++    let pipe = ComputePipeline::new_with_flow_scale(&ctx, w, h, 100).unwrap();
++    let render = |next: bool| -> Vec<u32> {
++        (0..w * h)
++            .map(|i| {
++                let x = (i % w) as i32;
++                let y = (i / w) as i32;
++                let shift = if y < 52 { 4 } else { -4 };
++                let x = if next { x - shift } else { x };
++                let bits = (x as u32).wrapping_mul(0x045d_9f3b)
++                    ^ (y as u32).wrapping_mul(0x119d_e1f3);
++                0xff00_0000 | (bits ^ (bits >> 13)) & 0x00ff_ffff
++            })
++            .collect()
++    };
++    let prev = upload(&ctx, w, h, &render(false));
++    let curr = upload(&ctx, w, h, &render(true));
++    pipe.dispatch_motion_est(&ctx, &prev, &curr, w, h, 8).unwrap();
++    assert_eq!([pipe.flow_width, pipe.flow_height], [40, 24]);
++    let vectors: Vec<[f32; 2]> = read(&ctx, &pipe.motion_tex);
++    // Both rows sample the same 8px guide cell, but see different layers.
++    let correct = (6..34)
++        .filter(|&x| {
++            let a = vectors[(12 * pipe.flow_width + x) as usize];
++            let b = vectors[(13 * pipe.flow_width + x) as usize];
++            (a[0] - 4.0).hypot(a[1]) <= 1.0 && (b[0] + 4.0).hypot(b[1]) <= 1.0
++        })
++        .count();
++    assert!(correct >= 24, "{correct}/28 column pairs resolved both layers");
++}
++
+ #[test]
+ fn stage2_translation_range_and_grid_phases() {
+     let ctx = D3d11Context::new(0).expect("hardware GPU required for Stage2 quality gate");

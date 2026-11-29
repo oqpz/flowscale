@@ -1,0 +1,56 @@
+--- a/crates/flowscale-core/src/lib.rs
++++ b/crates/flowscale-core/src/lib.rs
+@@ -1325,9 +1325,10 @@
+ }
+ 
+ fn prepare_output(sc: &OverlaySwapChain, pacer: &HybridPacer, timeline: &mut OutputTimeline, reporter: &SessionReporter,
+-    source_id: i64, source_time: f64, alpha: f32, interval: f64, work_hint_sec: f64,
++    source_id: i64, source_time: f64, alpha: f32, interval: f64,
+     trace: Option<&mut OutputTrace>) -> Result<Option<ScheduledOutput>, GpuError> {
+-    let ready = pacer.now_sec() + work_hint_sec.max(0.0);
++    // GPU work is queued before Present. Its estimated duration is not a CPU submission delay.
++    let ready = pacer.now_sec();
+     let previous_expired = timeline.expired_slots;
+     let Some(ticket) = timeline.schedule(ready, interval, source_id, source_time, alpha) else {
+         if let Some(trace) = trace {
+@@ -2895,8 +2896,7 @@
+                     fg_work.observe(sample);
+                 }
+                 let needs_motion = step.is_interpolated && !motion_ready;
+-                let hint = fg_work.seconds_for(step.is_interpolated, needs_motion);
+-                let Some(ticket) = prepare_output(&sc,&pacer,&mut timeline,reporter,source_id,source_time,step.alpha,step.output_dt_sec,hint,output_trace.as_mut()).map_err(|e|e.to_string())? else { continue; };
++                let Some(ticket) = prepare_output(&sc,&pacer,&mut timeline,reporter,source_id,source_time,step.alpha,step.output_dt_sec,output_trace.as_mut()).map_err(|e|e.to_string())? else { continue; };
+                 let fg_start = output_trace.as_ref().map(|_| pacer.now_sec());
+                 if needs_motion {
+                     pipeline.dispatch_motion_est(&ctx,prev,src,in_w,in_h,budget_search_radius(search_radius,budget.level())).map_err(|e|e.to_string())?;
+@@ -2965,8 +2965,7 @@
+                 let measured = profiler.average_fps();
+                 presented_fps = if measured > 0.0 { measured } else { cap_fps };
+             }
+-            let hint = pipeline.last_gpu_timings().map_or(0.001, |(_,_,u)| f64::from(u)/1000.0);
+-            let ticket = prepare_output(&sc,&pacer,&mut timeline,reporter,source_id,tracker.last_timestamp_sec().unwrap_or(0.0),1.0,dt,hint,output_trace.as_mut()).map_err(|e|e.to_string())?;
++            let ticket = prepare_output(&sc,&pacer,&mut timeline,reporter,source_id,tracker.last_timestamp_sec().unwrap_or(0.0),1.0,dt,output_trace.as_mut()).map_err(|e|e.to_string())?;
+             if let Some((presented_at, present_ms)) = ticket.map(|ticket|present(src,presented_fps,ticket,output_trace.as_mut())).transpose()?.flatten() {
+             if fg_requested {
+                 timeline.record_submission(presented_at - f64::from(present_ms) / 1000.0);
+@@ -3286,6 +3285,20 @@
+     }
+ 
+     #[test]
++    fn wgc_midpoint_keeps_its_slot_when_capture_is_ready_before_deadline() {
++        // Relative times from outputs 1638 and 1639 in the 71 FPS WGC trace.
++        let mut clock = OutputTimeline::default();
++        let previous = clock.schedule(0.0, 0.007176303, 1, 0.0, 1.0).unwrap();
++        clock.record_submission(previous.deadline);
++        let interval = 0.007407947;
++        let now = previous.deadline + 0.006615;
++        let capture_timestamp = previous.deadline + 0.011337;
++        let midpoint = clock.schedule(now, interval, 2, capture_timestamp, 0.5).unwrap();
++        assert_eq!(midpoint.deadline, previous.deadline + interval);
++        assert_eq!(clock.expired_slots, 0);
++    }
++
++    #[test]
+     fn stage2_pipeline_invalidation_discards_incompatible_history_on_empty_polls() {
+         for held_id in [None,Some(42)] {
+             let mut resources=Some((50,FrameGenerationType::Lsfg3));

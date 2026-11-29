@@ -1,0 +1,4 @@
+    Blocking waiting for file lock on build directory
+   Compiling flowscale-gpu v0.1.0 (D:\flowscale\crates\flowscale-gpu)
+   Compiling flowscale-vulkan v0.1.0 (D:\flowscale\crates\flowscale-vulkan)
+   Compiling flowscale-capture v0.1.0 (D:\flowscale\crates\flowscale-capture)

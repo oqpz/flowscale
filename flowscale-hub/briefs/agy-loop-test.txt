@@ -1,0 +1,11 @@
+You are the FlowScale test runner. Do not edit any source file.
+
+1. Run exactly: powershell -ExecutionPolicy Bypass -File D:\flowscale\flowscale-hub\loop.ps1 -Quick
+   It takes ~12 minutes (-Quick skips the foreground task4 pacing tests; Claude runs those). Do not interrupt it. It writes D:\flowscale\flowscale-hub\bench\<stamp>.json and prints either "PASS vs baseline" or "REGRESSION:" with a list.
+2. Then run: cargo run --release --bin fg_real   (working dir C:\Users\garvana\.gemini\antigravity\brain\43b60308-de5a-4932-877d-d00c49b52dd0\scratch\flowscale-bench, cargo in %USERPROFILE%\.cargo\bin). Pre-change reference: b100 37.24, b50 37.12, b25 36.44, perf25 36.54, low25 35.01, crossfade 33.63.
+3. Write D:\flowscale\flowscale-hub\agy_report.md, max 20 lines:
+   - line 1: PASS or REGRESSION (copy the loop verdict exactly), plus the bench json path
+   - every REGRESSION line verbatim
+   - gpu_ms, psnr (scene, hud_box, hud_panel, crosshair, hud_slight), task4 per case (fps, p99_ms, hitches, superseded), jitter block, each vs bench\baseline.json
+   - fg_real rows vs the reference above
+   Report only numbers you read from the outputs. If a step failed, paste its last 15 log lines from bench\raw-<stamp>\.

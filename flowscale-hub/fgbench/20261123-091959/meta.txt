@@ -1,0 +1,1 @@
+﻿label=d3-step2-colourgate source=D:\flowscale-ab\exp2 interp_hash=07EAA7264D9A stamp=20261123-091959

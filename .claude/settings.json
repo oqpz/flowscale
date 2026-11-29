@@ -1,0 +1,23 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./target/**)",
+      "Read(./apps/flowscale-ui/node_modules/**)",
+      "Read(./apps/flowscale-ui/dist/**)",
+      "Read(./**/vendor/**)"
+    ]
+  },
+  "enabledPlugins": {
+    "rust-analyzer-lsp@claude-plugins-official": true,
+    "typescript-lsp@claude-plugins-official": true
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/verify-touched.mjs\"", "timeout": 600 }
+        ]
+      }
+    ]
+  }
+}

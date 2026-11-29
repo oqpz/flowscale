@@ -1,0 +1,170 @@
+diff --git a/crates/flowscale-config/src/pacer.rs b/crates/flowscale-config/src/pacer.rs
+--- a/crates/flowscale-config/src/pacer.rs
++++ b/crates/flowscale-config/src/pacer.rs
+@@ -496,7 +496,7 @@
+ /// A single output clock; expired slots are skipped, never submitted in a catch-up burst.
+ #[derive(Debug, Default)]
+ pub struct OutputTimeline {
+-    last_deadline: Option<f64>,
++    last_phase: Option<f64>,
+     last_submission: Option<f64>,
+     last_source: Option<i64>,
+     output_id: u64,
+@@ -516,7 +516,7 @@
+     pub fn continuing_from(output_id: u64, expired_slots: u64) -> Self { Self { output_id, expired_slots, ..Self::default() } }
+ 
+     pub fn reset(&mut self) {
+-        self.last_deadline = None;
++        self.last_phase = None;
+         self.last_submission = None;
+         self.last_source = None;
+     }
+@@ -527,13 +527,13 @@
+ 
+     pub fn schedule(
+         &mut self,
+-        ready_at: f64,
++        available_at: f64,
+         interval: f64,
+         source_id: i64,
+         source_time: f64,
+         alpha: f32,
+     ) -> Option<ScheduledOutput> {
+-        if !ready_at.is_finite()
++        if !available_at.is_finite()
+             || !source_time.is_finite()
+             || !interval.is_finite()
+             || interval <= 0.0
+@@ -541,26 +541,37 @@
+         {
+             return None;
+         }
+-        // Leave room for ordinary timer jitter while skipping a slot that would
+-        // otherwise follow a late submission almost immediately.
+-        let ready_at = self.last_submission.map_or(ready_at, |last| {
+-            ready_at.max(last + 0.75 * interval)
++        // Keep the same jitter allowance on either side of the nominal slot.
++        const JITTER_FRACTION: f64 = 0.25;
++        let earliest = self.last_submission.map_or(available_at, |last| {
++            available_at.max(last + (1.0 - JITTER_FRACTION) * interval)
+         });
+-        let deadline = self.last_deadline.map_or(ready_at + interval, |last| {
+-            // Less than one slot late (capture/GPU jitter): present as soon as ready and re-anchor.
+-            // Skipping the slot instead turns jitter into a missing frame (double-length gap; ~4
+-            // lost outputs/s at 60 -> adaptive 90). Later than a slot still skips.
+-            let target = last + interval;
+-            if ready_at > target && ready_at < target + interval {
+-                ready_at
+-            } else {
+-                present_deadline(Some(last), ready_at, interval)
+-            }
+-        });
+-        if let Some(last) = self.last_deadline {
++        // Save capture headroom in the clock phase. The GPU estimate is only a forecast
++        // and must not delay this submission or move the phase of subsequent slots.
++        let phase_ready = if alpha < 1.0 && self.last_source != Some(source_id) {
++            earliest.max(available_at + JITTER_FRACTION * interval)
++        } else {
++            earliest
++        };
++        let (deadline, phase) = self.last_phase.map_or_else(
++            || {
++                let first = phase_ready + interval;
++                (first, first)
++            },
++            |last| {
++                let target = last + interval;
++                if earliest < target + interval {
++                    (target.max(earliest), target.max(phase_ready))
++                } else {
++                    let next = present_deadline(Some(last), earliest, interval);
++                    (next, next)
++                }
++            },
++        );
++        if let Some(last) = self.last_phase {
+             self.expired_slots += (((deadline - last) / interval + 1e-6).floor() as u64).saturating_sub(1);
+         }
+-        self.last_deadline = Some(deadline);
++        self.last_phase = Some(phase);
+         self.last_source = Some(source_id);
+         self.output_id += 1;
+         Some(ScheduledOutput {
+@@ -933,6 +944,61 @@
+         assert!((b.deadline - (a.deadline + dt * 1.3)).abs() < 1e-9, "presented at ready, not next slot");
+         assert_eq!(timeline.expired_slots, 0);
+     }
++
++    #[test]
++    fn wgc_long_source_delta_does_not_turn_work_prediction_into_a_hitch() {
++        let slot = 1.0 / 144.0;
++        let hitch = 1.5 / (2.0 * 71.0);
++        let mut results = Vec::new();
++        for hint in [0.00474, 0.00365] {
++            let mut timeline = OutputTimeline::default();
++            let mut tracker = FrametimeTracker::new(15, 6.0);
++            let captured = 1.0;
++            for i in (0..=15).rev() {
++                tracker.record_capture_timestamp(captured - f64::from(i) * 2.0 * slot);
++            }
++            let interval = tracker.pacing_frametime_sec() / 2.0;
++            // Recover the observed start from the trace's predicted readiness.
++            let predicted_ready = captured - 0.005 + hint;
++            let start = predicted_ready - hint;
++            let midpoint = timeline
++                .schedule(start, interval, 1, captured, 0.5)
++                .unwrap();
++            timeline.record_submission(midpoint.deadline);
++            let real = timeline
++                .schedule(midpoint.deadline + 0.0002, interval, 1, captured, 1.0)
++                .unwrap();
++            timeline.record_submission(real.deadline);
++
++            // WGC skips a vblank in its timestamps. The late capture also has a local work spike.
++            let captured = captured + 3.0 * slot;
++            tracker.record_capture_timestamp(captured);
++            let interval = tracker.pacing_frametime_sec() / 2.0;
++            let next_start = start + 0.0247;
++            let next = timeline
++                .schedule(next_start, interval, 2, captured, 0.5)
++                .unwrap();
++            timeline.record_submission(next.deadline);
++            let following = timeline
++                .schedule(next.deadline + 0.0002, interval, 2, captured, 1.0)
++                .unwrap();
++            results.push([
++                midpoint.deadline,
++                real.deadline,
++                next.deadline,
++                following.deadline,
++            ]);
++            assert_eq!(timeline.expired_slots, 0);
++            assert!((real.deadline - midpoint.deadline - slot).abs() < 1e-9);
++            assert!((next.deadline - next_start).abs() < 1e-9);
++            assert!(next.deadline - real.deadline <= hitch);
++            assert!(following.deadline - next.deadline <= hitch);
++        }
++        for (slow, fast) in results[0].iter().zip(results[1]) {
++            assert!((slow - fast).abs() < 1e-9);
++        }
++    }
++
+ 
+     #[test]
+     fn stage2_replay_source_rates_jitter_bursts_stalls_and_gpu_work() {
+diff --git a/crates/flowscale-core/src/lib.rs b/crates/flowscale-core/src/lib.rs
+--- a/crates/flowscale-core/src/lib.rs
++++ b/crates/flowscale-core/src/lib.rs
+@@ -1327,9 +1327,10 @@
+ fn prepare_output(sc: &OverlaySwapChain, pacer: &HybridPacer, timeline: &mut OutputTimeline, reporter: &SessionReporter,
+     source_id: i64, source_time: f64, alpha: f32, interval: f64, work_hint_sec: f64,
+     trace: Option<&mut OutputTrace>) -> Result<Option<ScheduledOutput>, GpuError> {
+-    let ready = pacer.now_sec() + work_hint_sec.max(0.0);
++    let available = pacer.now_sec();
++    let ready = available + work_hint_sec.max(0.0);
+     let previous_expired = timeline.expired_slots;
+-    let Some(ticket) = timeline.schedule(ready, interval, source_id, source_time, alpha) else {
++    let Some(ticket) = timeline.schedule(available, interval, source_id, source_time, alpha) else {
+         if let Some(trace) = trace {
+             trace.event("schedule_rejected", pacer.now_sec(), format_args!("source={source_id} alpha={alpha:.6}"));
+         }

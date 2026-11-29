@@ -1,0 +1,24 @@
+Make FlowScale's 100% flow scale (the user's actual setting: Balanced, lsfg_flow_scale 100, DXGI, x2) at least as good as 50% and cheaper. Follow D:\flowscale\AGENTS.md (root cause, smallest complete diff, zero clippy warnings, fxc /WX, focused test). Work only in D:\flowscale\crates\flowscale-gpu. Stop flowscale.exe before cargo test/build. Current tree = accepted q4 (snapshot D:\flowscale-snapshots\accepted-4-q4).
+
+MEASURED (Claude; fg_quality scene PSNR, pipelines warmed with the previous pair; bench crate C:\Users\garvana\.gemini\antigravity\brain\43b60308-de5a-4932-877d-d00c49b52dd0\scratch\flowscale-bench):
+| speed px/f | b100 (100%, r8) | b50 (50%, r8) |
+| 8  | 28.72 | 30.24 |
+| 16 | 27.38 | 28.33 |
+| 48 | 21.28 | 21.40 |
+| overall | 24.51 | 24.92 |
+b100 crosshair 21.48 vs b50 23.59; hud_panel 22.79 vs 22.93; worst frame 20.72 vs 20.80. Real CS2 fg_real b100 37.24 vs b50 37.13 (b100 slightly better on real content).
+GPU (balanced_1080p_motion_interp_timing, FLOWSCALE_BENCH_FLOW_SCALE=100): 3.42-4.03 ms median (motion 3.05-3.59 ms) vs 1.70 ms at 50%. The GPU work estimate feeds the pacer's ready time, so this cost is ~2 ms of extra latency per generated frame for the user.
+So the finer grid is both worse on the synthetic bench and 2x+ the cost. Find out why (e.g. 5x5 SAD blocks at 4 px cell spacing are too small/noisy, smoothing/outlier filter tuned for 8 px cells, pyramid/wide stages run at full flow resolution unnecessarily) using fg_errmap (`fg_errmap <dir> <speed> b100`), MV_CHECK=1 fg_quality, and per-stage GPU timings (measure_fg_stages / timer ring).
+
+TASK: fix the root cause so 100% flow is not worse than 50% anywhere and costs clearly less than today. Do not silently map 100% to 50% (the setting must still mean a finer flow field); reusing coarser stages for the 100% field is fine if justified by measurement.
+
+ACCEPTANCE (report measured before/after):
+1. b100 fg_quality: overall scene >= 24.92 and each speed row >= the b50 row - 0.1; crosshair >= 23.0; hud_box/hud_panel/hud_slight not below current b100 - 0.1 (99.00 / 22.79 / 33.13).
+2. b100 GPU median (FLOWSCALE_BENCH_FLOW_SCALE=100, run 3 times) <= 2.8 ms.
+3. Other configs unchanged within 0.05 dB (b50 24.92, b25 23.93, perf25 23.99, low25 17.09) unless improved; their GPU medians within +3%.
+4. fg_real (real CS2) not below current: b100 37.24, b50 37.13, b25 36.65, perf25 36.75, low25 35.01.
+5. fg_breakdown b100 worst frame >= 20.72.
+6. `cargo test --workspace --no-fail-fast -- --skip stage2_dark_pill_midpoint` (live-capture test separately if it stalls) green; clippy -D warnings clean; no weakened/deleted assertions.
+If 1 and 2 cannot both be met, prefer quality (1) at cost <= current, and report exact numbers. Never report unmeasured numbers.
+
+OUTPUT: unified diff vs accepted-4-q4 to D:\flowscale\flowscale-hub\patches\q5-full-flow.diff (leave applied) and <=15 lines: root cause with the measurement that proved it, before/after table, gpu, tests.

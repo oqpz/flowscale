@@ -1,0 +1,20 @@
+Fix interpolation quality inside and around rigidly moving objects. Follow D:\flowscale\AGENTS.md (root cause, smallest complete diff, zero clippy warnings, fxc /WX, focused test). Work only in D:\flowscale\crates\flowscale-gpu. Stop flowscale.exe before cargo test/build. The current tree contains accepted q1b (midpoint projection) + q2 (temporal predictors); snapshot D:\flowscale-snapshots\accepted-2-q2.
+
+MEASURED (Claude, b50, fg_quality scene, speed 8 px/f => pillars move 16 px/f, 72 px wide):
+- Tool: bench bin `fg_errmap <dir> <speed> [config] [frame]` (bench crate C:\Users\garvana\.gemini\antigravity\brain\43b60308-de5a-4932-877d-d00c49b52dd0\scratch\flowscale-bench) writes a/b/truth/out BGRA 1920x1080 + mv.f32 (flow field) + meta.txt (W H speed pillar-phase at f, f+0.5, f+1; a column x is pillar when (x+phase) mod 360 < 72). Existing dumps: D:\flowscale-ab\errmap\s8, s16.
+- Error share by region at 8 px/f: pillar interior 36.6% (27.1 dB, while the background reaches 38.3 dB), pillar edge band 31% (22.3 dB), covered 10.8% (23.9), revealed 6.7% (26.0). At 16 px/f covered+revealed strips are 52.7% of the error (17.3-17.9 dB).
+- Pillar interior vectors are correct: 96% within 0.5 px of (-16,0) at 8 px/f, 94% at 16 px/f (mv.f32).
+- Inside the pillar interior (mid-frame pillar columns 8..64, rows 300..700): ideal one-sided warps reach 33.6 dB (A) / 33.9 dB (B), their average 34.85 dB, but FlowScale's output is 26.6 dB; per pixel the output is closest to the A-only warp in 88.5% of pixels (never to the two-sided average). The error is spread periodically across the whole interior (peaks every ~12 px), not only at the dark 3 px pillar edges. So a stage AFTER motion estimation throws away ~8 dB on a rigid translation: candidates are bilateral MV upsampling across 8x8 cells, the advection/repair/projection candidate switching, WarpBarrier, the 'uncovered' branch, visibility (prevValid/currValid) or the 'bad' blend toward nearestReal. Find which with measurements, not guesses.
+
+TASK: fix the root cause(s) so rigid moving objects interpolate close to the ideal two-sided warp, then improve the covered/revealed strips (content visible only in one frame must come from that frame, warped with the occluded layer's motion). No bench special-casing.
+
+ACCEPTANCE (report measured before/after):
+1. fg_quality overall b50 scene >= 23.8 dB (now 22.83) and b100 >= 23.6 (now 22.60); per-speed b50 rows all improve. perf25/b25/low25 not below current (19.33 / 19.30 / 17.01).
+2. No b50 region below current - 0.1: hud_box 99.00, hud_panel 22.98, crosshair 23.03, hud_slight 32.40.
+3. fg_real (real CS2) not below current: b100 37.24, b50 37.13, b25 36.65, perf25 36.75, low25 35.01.
+4. fg_breakdown worst-frame b50 not below 18.9.
+5. `cargo test --workspace --no-fail-fast -- --skip stage2_dark_pill_midpoint` (run the live-capture test separately if the workspace run stalls) green; clippy -D warnings clean; no weakened or deleted assertions.
+6. GPU `balanced_1080p_motion_interp_timing` median <= 1.76 ms (now 1.67); Low preset (FLOWSCALE_BENCH_PRESET=Low FLOWSCALE_BENCH_FLOW_SCALE=25) <= 0.70 ms.
+If a criterion cannot be met, stop at the best version meeting 2-6 and report exact numbers. Never report unmeasured numbers.
+
+OUTPUT: unified diff vs accepted-2-q2 to D:\flowscale\flowscale-hub\patches\q3-rigid.diff (leave applied) and <=15 lines: root cause(s) with the measurement that proved each, before/after table, gpu, tests.

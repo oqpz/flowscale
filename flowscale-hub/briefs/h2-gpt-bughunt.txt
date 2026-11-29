@@ -1,0 +1,13 @@
+BUG HUNT ROUND 2 (find mechanisms + propose minimal fixes with measured numbers; Claude writes production code). Do NOT edit D:\flowscale or D:\flowscale-ab\exp; experiment in your own copy (e.g. %TEMP%\flowscale-h2-gpt, as in round 1).
+
+Current candidate = D:\flowscale-ab\exp (coherence pass, crates\flowscale-gpu\shaders\motion_coherence.hlsl + lib.rs dispatch_motion_coherence). Since your round-1 findings Claude added: your border-support skip and stationary-edge veto; Lambda 0.04 (env FLOWSCALE_COH_LAMBDA, Claude uses 0.04); alias-only arbitration (early-out unless some candidate differs from the cell's own vector by more than max(2 px, 15% of |own|); only such candidates evaluated, de-duplicated); +-1 px refine only when a neighbour vector was adopted; confidence = own.
+Bench: `powershell -ExecutionPolicy Bypass -File D:\flowscale\flowscale-hub\fgbench.ps1 -Source <tree> -Label <x> [-Only ...]` (scratch dirs are per source-tree leaf name, so use a distinct leaf). fg_real now reads D:\flowscale-ab\cs2-dumps. Orbit GPU timing: set ORBIT_TIME=1 and run the fg_orbit.exe built by fgbench (prints motion+interp medians on real orbit frames).
+
+Latest full result vs fgbench\baseline.json (C9): 136 improved / 17 regressed. Gains: orbit b100 slow/medium/fast 32.95/31.27/27.84 -> 38.99/33.83/28.49; perf25 slow 33.89 -> 39.85; real CS2 b100 37.61 -> 37.85; spikes 4 px 31.42 -> 36.39.
+REMAINING REGRESSIONS (explain + fix):
+ 1. fg_breakdown median generated frame (pillars scene, speeds 8/16/32/48, per-frame scene PSNR): b100 26.61 -> 26.29, b50 26.33 -> 25.60.
+ 2. Orbit HUD region: medium b100 31.89 -> 31.73, fast b100 24.64 -> 24.46; fg_quality crosshair b100 24.45 -> 24.31.
+ 3. spikes b50 32 px 39.53 -> 39.42 (border? alias?).
+ 4. GPU cost on real orbit frames (motion+interp median): b100 fast 2.64 ms with coherence off -> 3.23 ms on; slow 1.48 -> 1.67. Where does the fast-orbit cost come from (how many cells pass the early-out per iteration, candidate evaluations, refine)? Propose a cheaper formulation that keeps the quality numbers (e.g. 13-tap cost, fewer iterations, luma texture, skipping iterations when no cell changed).
+Also report any other defect you notice in motion_coherence.hlsl / dispatch_motion_coherence (resource hazards, ping-pong parity, dispatch sizes for non-guide paths, confidence semantics).
+Write D:\flowscale\flowscale-hub\research\h2-gpt-findings.md (<= 60 lines): per item mechanism, evidence, exact proposed change (diff-style), measured before/after.

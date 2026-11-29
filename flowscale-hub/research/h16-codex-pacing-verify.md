@@ -1,0 +1,46 @@
+# h16 — Codex pacing verification
+
+Static review: borderless game, 60 fps source, 120–165 Hz (6.06–8.33 ms/refresh), DXGI or WGC. Output tickets and successful Present calls are not scanout measurements. Below, `core`, `capture`, `gpu` mean the corresponding `crates/flowscale-*/src/lib.rs`; `pacer` and `settings` mean `crates/flowscale-config/src/{pacer,app_settings}.rs`.
+
+## #1 — CONFIRMED; Map-under-lease fixed, Flush-under-lease remains
+
+- `capture:1045–1122,644–650`: the closure drops source COM references, but the cropped copy, staging row copies and Flush still happen before ReleaseFrame. Every normal result/error from the closure reaches ReleaseFrame; only a successful release with a pending probe and Ok(None) enters finish_probe. Metadata-only frames, true no-frame results and earlier errors pass through.
+- `capture:654–697,987–989,1108–1117,805–809,992–1016`: timeout retains copied pixels + timestamp and retries before the next acquire; success takes the probe and publishes pixels or recycles them for a metadata duplicate; hard Map failure consumes the probe and propagates. Release error discards pending/output; recoverable HRESULTs discard both duplication refs and recreate with a discontinuity, otherwise propagate DeviceError. No stale probe leaks across failed release.
+- Correct for lease ownership; not a full hitch fix. Repeated 12 ms polling windows can still delay new DXGI captures enough to hold output across multiple refreshes, and Flush still contends for the shared context. If measured, queue the probe from the private copy after ReleaseFrame; tackle repeated polling separately. [DXGI lease rules](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutputduplication-releaseframe).
+
+## #2 — FALSE on the normal Rust 1.96 Windows path
+
+- `capture:944–955` sleeps for a positive duration capped at 1 ms. [Rust 1.96 Windows sleep](https://github.com/rust-lang/rust/blob/1.96.0/library/std/src/sys/thread/windows.rs#L108-L135) tries a [high-resolution waitable timer](https://github.com/rust-lang/rust/blob/1.96.0/library/std/src/sys/pal/windows/time.rs#L63-L86) first, with Sleep fallback on error. Wake-up jitter remains possible; `pacer:762–769` has its own separate non-high-res fallback. No timer change justified.
+
+## #3 — PARTIAL: VSync headroom omission is real; flip/VRR claim is unproven
+
+- `overlay/src/window.rs:141–143,235–248,342–345` (under `crates/flowscale-overlay`), `core:944–954,999–1029,2206–2215,2618–2634`: exclusion protects DXGI and screen-based GDI from self-capture; HWND-targeted WGC need not see the separate overlay, but can fall back. Layering/affinity are not proof of a particular flip mode or a fixed +1–2 refresh penalty. [Flip/MPO guidance](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/for-best-performance--use-dxgi-flip-model#directflip).
+- `core:742,1165–1175,1465–1477`; `gpu:523–525,611–625,686–692`: the live loop sleeps to the ticket deadline before Present even for Vsync1–4; the existing headroom helper is used on another path, not here. Live pacing ignores the G-Sync preference. Default Present(0,0) may discard queued images; Off already uses ALLOW_TEARING when supported. [Present queue semantics](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-present#parameters).
+- Either capture path can hold or skip a displayed image if submissions straddle blanks or bunch in the queue. Opt-in VSync can miss a blank if the QPC deadline is too late; divisors 2–4 also deliberately cap refresh cadence. Neither a periodic miss nor a forced latency count follows from the flags alone. Smallest fix: trial pre-submit headroom for opted-in VSync only, keeping nominal timeline phase; leave affinity, layering and Default tearing behavior intact pending PresentMon evidence.
+
+## #4 — PARTIAL: priority and policy verified; game starvation not established
+
+- `gpu:234–245` requests +7 (max **relative**, not absolute realtime), ignores the result, and shares the capture/render immediate context. [Microsoft priority semantics](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgidevice-setgputhreadpriority#remarks) do not guarantee preemption every pair. `core:1285–1289,2256,3236–3238`; `settings:156–158`: disabling the ladder above 512 MB is explicitly intentional and tested to preserve dGPU settings.
+- A saturated shared GPU can delay game frames enough to cause source holds/FG skips on either backend, even at normal priority; a stable 60 fps source is not evidence of starvation. `flowscale-hub/STATE.md:9–10` gives fixture costs, not game contention traces; `flowscale-hub/OVERNIGHT_REPORT_2.md:12` notes visible flick jumps can be synthesis artifacts. Smallest diagnostic: A/B +7 vs default 0 at matched load with game/display timestamps; change priority only if the net result improves. Do not enable the ladder as a pacing fix by default.
+
+## #5 — CONFIRMED: late-slot quantization and backpressure can both skip visible output
+
+- `pacer:484–494,544–574,931–935`: with output slot T = 8.33 ms at 2x, earliest = last phase + 2T + 0.1 ms produces a deadline of last phase + 3T (25 ms): ~8.23 ms extra wait. This is deliberate/tested grid skipping after a stall, not a catch-up burst; the normal branch uses a 0.75T minimum spacing from the last submission.
+- `pacer:551–568`, `core:2894–2909,3014–3020`: on a new source's late interpolant, phase can run up to 0.25T ahead of its deadline, stretching the following slot to 1.25T from that deadline. The stale-source check runs **before** scheduling each step; it does not see that step's prospective sleep. A real step can still drop if a newer capture is already fresh and the current source is older than 25 ms at 60 fps. Retaining it as the next interpolation endpoint is not a present. At fractional ratios not every planned final step is real (`pacer:398–411`).
+- `core:1342–1375,2940–2946`, `gpu:568–593`, `settings:137–138`: phase/source/id advance before admission. A due or near-due ticket can time out in 1 ms under queue pressure; no submission is recorded. Either backend can show a held/skipped image; queue depth 3 is a cap, not three refreshes of measured delay.
+- Smallest candidates: re-anchor at earliest only for the multi-slot-late branch, retaining minimum spacing and testing mixed rates; separately let a near-due admission wait up to one refresh only while the source remains useful, consuming stale slots explicitly. Avoid retrying expired outputs, removing capture headroom globally, or lowering queue depth by default without display traces.
+
+## #6 — CONFIRMED: recurring CPU/driver work, not proven CPU starvation
+
+- `pacer:762–774,797–818`, `core:1465–1468,1517,2080–2087`: a 1.5 ms busy tail at 120–165 outputs/s can cost ~18–25% of one logical CPU (22% at 144), when the full tail is hit; late outputs may not spin. MMCSS Games registration is best-effort. A busy core or tight deadline can yield a missed refresh with either backend; no guaranteed hitch.
+- `core:1423–1462`, `gpu:637–648,943–960,1190–1228`, `crates/flowscale-overlay/src/cursor.rs:30–116`, `settings:136–141`: default FPS draws create a fresh back-buffer UAV per overlay call; D2D EndDraw only when rounded digits change. GDI extraction is for the opt-in scaled, visible cursor (not default). Reuse the swapchain-owned UAV on the live overlay path, preserving resize invalidation. Measure timer wake tails before shrinking spin; avoid a handle-only cursor cache (animated cursors).
+
+## #7 — CONFIRMED: disruptive recovery paths, not a periodic 2 s hitch
+
+- `capture:786–789,992–1038,1108–1117`, `core:1718–1719,1946–1956,2585–2603,2800–2802`: DXGI acquisition/release loss sleeps 10 ms before the first recreation try; six sleeps total 785 ms, not a wall-time ceiling. The producer stalls, so output can hold across many refreshes; join can wait for in-flight recovery despite stop notification. A stable healthy backend never takes this path. Patch: one immediate recreation attempt before existing bounded backoff; cancellation still needs a stop-aware wait and retry loop.
+- `core:1032–1042,1204–1219,2356–2364,2429–2455,2678–2696`: only suspected *embedded plus visible* DXGI cursors trigger fallback. Retry after at least 2 s **and** a hidden cursor for DXGI profiles; no fixed oscillation. Menu/game transitions can hold output or lose FG during synchronous restart and history reset. If reproduced, require a short continuously hidden interval before retry; retain cursor-free fallback.
+- `gpu:673–692`, `core:1471–1476,1519–1558,2664–2666`: device loss is a stop, not a transient hitch or automatic restart, on either backend. Any recovery should rebuild the device/session once with a bounded retry, not retry Present on the lost device.
+
+**Expected visible stutter in default steady play with occasional disturbances:** #5 > #7 > #6. #7 can be the longest by far when triggered; #3's VSync issue can outrank these if opted in and phase alignment is poor. #1's remaining probe latency is DXGI-only; its old lease-hold mechanism is not ranked as live.
+
+No builds, tests, GPU programs or scanout runs. Ranking and safe-fix candidates are static judgments; validate against displayed intervals before changing pacing policy.

@@ -1,0 +1,290 @@
+=== fg_session_sim (fake game: steady -> loading -> menu -> back -> rejoin) ===
+   Compiling flowscale-gpu v0.1.0 (D:\flowscale\crates\flowscale-gpu)
+   Compiling flowscale-vulkan v0.1.0 (D:\flowscale\crates\flowscale-vulkan)
+   Compiling flowscale-core v0.1.0 (D:\flowscale\crates\flowscale-core)
+   Compiling flowscale-bench v0.1.0 (C:\Users\garvana\.gemini\antigravity\brain\43b60308-de5a-4932-877d-d00c49b52dd0\scratch\flowscale-bench)
+    Finished `release` profile [optimized] target(s) in 9m 42s
+     Running `target\release\fg_session_sim.exe`
+
+=== Dxgi + LSFG3 Fixed x2, game 60 FPS ===
+  1.2s no-fs      game= 60.0 cap=  0.0 pres=   0.0 api=     st=0 
+  1.7s no-fs      game= 60.0 cap=  0.0 pres=   0.0 api=     st=0 
+  2.2s no-fs      game= 60.0 cap=  0.0 pres=   0.0 api=     st=0 
+  2.7s no-fs      game= 60.0 cap=  0.0 pres=   0.0 api=     st=0 
+raw DXGI frames over game region, no FlowScale: 0.5/s
+FlowScale capture backend: Dxgi
+activate=true err=0 game_is_foreground=false
+  6.0s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  6.5s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  7.0s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  7.5s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  8.0s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  8.5s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  9.0s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  9.5s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 10.0s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 10.5s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 11.0s loading    game= 59.4 cap=  0.0 pres=   0.0 api=     st=1 
+ 11.5s loading    game=  0.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 12.0s loading    game=  0.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 12.5s loading    game=  0.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 13.0s loading    game=  0.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 13.5s loading    game=  0.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 14.0s menu20     game=  1.9 cap=  0.0 pres=   0.0 api=     st=1 
+ 14.5s menu20     game= 20.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 15.0s menu20     game= 20.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 15.5s menu20     game= 20.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 16.0s menu20     game= 20.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 16.5s menu20     game= 20.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 17.0s back       game= 28.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 17.5s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 18.0s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 18.5s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 19.0s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 19.5s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 20.0s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 20.5s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 21.0s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 21.5s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 22.0s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 22.5s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+FlowScale capture backend: Dxgi
+ 24.3s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 24.8s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 25.3s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 25.8s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 26.3s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 26.8s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 27.3s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 27.8s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 28.3s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 28.8s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 29.3s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 29.8s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 30.3s hitches    game= 59.3 cap=  0.0 pres=   0.0 api=     st=1 
+ 30.8s hitches    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 31.3s hitches    game= 59.5 cap=  0.0 pres=   0.0 api=     st=1 
+ 31.8s hitches    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 32.3s hitches    game= 59.5 cap=  0.0 pres=   0.0 api=     st=1 
+ 32.8s hitches    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 33.3s hitches    game= 59.6 cap=  0.0 pres=   0.0 api=     st=1 
+ 33.8s hitches    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 34.3s hitches    game= 59.5 cap=  0.0 pres=   0.0 api=     st=1 
+ 34.8s hitches    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 35.3s hitches    game= 59.6 cap=  0.0 pres=   0.0 api=     st=1 
+ 35.8s hitches    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 36.3s hitches    game= 59.3 cap=  0.0 pres=   0.0 api=     st=1 
+ 36.8s hitches    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 37.3s hitches    game= 59.6 cap=  0.0 pres=   0.0 api=     st=1 
+ 37.8s hitches    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 38.3s swing      game= 89.2 cap=  0.0 pres=   0.0 api=     st=1 
+ 38.8s swing      game= 95.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 39.3s swing      game= 51.2 cap=  0.0 pres=   0.0 api=     st=1 
+ 39.8s swing      game= 45.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 40.3s swing      game= 88.4 cap=  0.0 pres=   0.0 api=     st=1 
+ 40.8s swing      game= 95.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 41.3s swing      game= 48.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 41.8s swing      game= 45.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 42.3s swing      game= 45.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 42.8s swing      game= 92.8 cap=  0.0 pres=   0.0 api=     st=1 
+ 43.3s swing      game= 95.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 43.8s swing      game= 45.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 44.3s swing      game= 47.1 cap=  0.0 pres=   0.0 api=     st=1 
+ 44.8s swing      game= 95.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 45.3s swing      game= 90.7 cap=  0.0 pres=   0.0 api=     st=1 
+ 45.8s swing      game= 45.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 46.3s swing      game= 51.2 cap=  0.0 pres=   0.0 api=     st=1 
+ 46.8s swing      game= 95.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 47.3s swing      game= 86.5 cap=  0.0 pres=   0.0 api=     st=1 
+ 47.8s swing      game= 45.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 48.3s swing      game= 55.4 cap=  0.0 pres=   0.0 api=     st=1 
+ 48.8s swing      game= 95.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 49.3s swing      game= 83.9 cap=  0.0 pres=   0.0 api=     st=1 
+ 49.8s swing      game= 45.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 50.3s settle     game= 48.9 cap=  0.0 pres=   0.0 api=     st=1 
+ 50.8s settle     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 51.3s settle     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 51.8s settle     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 52.3s settle     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 52.8s settle     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 53.3s gpuload    game= 45.3 cap=  0.0 pres=   0.0 api=     st=1 
+ 53.8s gpuload    game= 59.7 cap=  0.0 pres=   0.0 api=     st=1 
+ 54.3s gpuload    game= 60.2 cap=  0.0 pres=   0.0 api=     st=1 
+ 54.8s gpuload    game= 60.2 cap=  0.0 pres=   0.0 api=     st=1 
+ 55.3s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 55.8s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 56.3s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 56.8s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 57.3s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 57.8s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 58.3s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 58.8s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 59.3s away       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 59.8s away       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 60.3s away       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 60.8s away       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 61.3s refocus    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 61.8s refocus    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 62.3s refocus    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 62.8s refocus    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 63.3s refocus    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 63.8s refocus    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 64.3s refocus    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 64.8s refocus    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  no-fs   game= 60.0 cap=  0.0 pres=   0.0 min=   0.0 ok
+  steady  game= 60.0 cap=  0.0 pres=   0.0 min=   0.0 FAIL
+  back    game= 60.0 cap=  0.0 pres=   0.0 min=   0.0 FAIL
+  rejoin  game= 60.0 cap=  0.0 pres=   0.0 min=   0.0 FAIL
+  hitches game= 60.0 cap=  0.0 pres=   0.0 min=   0.0 FAIL
+  swing   game= 69.8 cap=  0.0 pres=   0.0 min=   0.0 FAIL
+  settle  game= 60.0 cap=  0.0 pres=   0.0 min=   0.0 FAIL
+  gpuload game= 60.0 cap=  0.0 pres=   0.0 min=   0.0 FAIL
+  refocus game= 60.0 cap=  0.0 pres=   0.0 min=   0.0 FAIL
+
+=== Wgc + LSFG3 Fixed x2, game 60 FPS ===
+  1.2s no-fs      game= 60.0 cap=  0.0 pres=   0.0 api=     st=0 
+  1.7s no-fs      game= 60.0 cap=  0.0 pres=   0.0 api=     st=0 
+  2.2s no-fs      game= 60.0 cap=  0.0 pres=   0.0 api=     st=0 
+  2.7s no-fs      game= 60.0 cap=  0.0 pres=   0.0 api=     st=0 
+WGC effective session properties: Some(WgcSessionStatus { requested_cursor_capture_enabled: false, actual_cursor_capture_enabled: Some(false), cursor_capture_error: None, requested_border_required: false, actual_border_required: Some(false), border_error: None, requested_min_update_interval_100ns: 10000, actual_min_update_interval_100ns: Some(10000), min_update_interval_error: None })
+FlowScale capture backend: Wgc
+activate=true err=0 game_is_foreground=false
+  3.7s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  4.2s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  4.7s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  5.2s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  5.7s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  6.2s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  6.7s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  7.2s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  7.7s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  8.2s steady     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  8.7s loading    game= 33.6 cap=  0.0 pres=   0.0 api=     st=1 
+  9.2s loading    game=  0.0 cap=  0.0 pres=   0.0 api=     st=1 
+  9.7s loading    game=  0.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 10.2s loading    game=  0.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 10.7s loading    game=  0.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 11.2s loading    game=  0.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 11.7s menu20     game=  9.9 cap=  0.0 pres=   0.0 api=     st=1 
+ 12.2s menu20     game= 20.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 12.7s menu20     game= 20.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 13.2s menu20     game= 20.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 13.7s menu20     game= 20.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 14.2s menu20     game= 20.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 14.7s back       game= 48.4 cap=  0.0 pres=   0.0 api=     st=1 
+ 15.2s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 15.7s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 16.2s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 16.7s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 17.2s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 17.8s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 18.3s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 18.8s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 19.3s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 19.8s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 20.3s back       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+WGC effective session properties: Some(WgcSessionStatus { requested_cursor_capture_enabled: false, actual_cursor_capture_enabled: Some(false), cursor_capture_error: None, requested_border_required: false, actual_border_required: Some(false), border_error: None, requested_min_update_interval_100ns: 10000, actual_min_update_interval_100ns: Some(10000), min_update_interval_error: None })
+FlowScale capture backend: Wgc
+ 22.1s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 22.6s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 23.1s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 23.6s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 24.1s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 24.6s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 25.1s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 25.6s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 26.1s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 26.6s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 27.1s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 27.6s rejoin     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 28.1s hitches    game= 59.4 cap=  0.0 pres=   0.0 api=     st=1 
+ 28.6s hitches    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 29.1s hitches    game= 59.6 cap=  0.0 pres=   0.0 api=     st=1 
+ 29.6s hitches    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 30.1s hitches    game= 59.3 cap=  0.0 pres=   0.0 api=     st=1 
+ 30.6s hitches    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 31.1s hitches    game= 59.7 cap=  0.0 pres=   0.0 api=     st=1 
+ 31.6s hitches    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 32.1s hitches    game= 59.4 cap=  0.0 pres=   0.0 api=     st=1 
+ 32.6s hitches    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 33.1s hitches    game= 59.1 cap=  0.0 pres=   0.0 api=     st=1 
+ 33.6s hitches    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 34.1s hitches    game= 59.4 cap=  0.0 pres=   0.0 api=     st=1 
+ 34.6s hitches    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 35.1s hitches    game= 59.4 cap=  0.0 pres=   0.0 api=     st=1 
+ 35.6s hitches    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 36.1s swing      game= 84.7 cap=  0.0 pres=   0.0 api=     st=1 
+ 36.6s swing      game= 95.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 37.1s swing      game= 58.3 cap=  0.0 pres=   0.0 api=     st=1 
+ 37.6s swing      game= 45.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 38.1s swing      game= 83.9 cap=  0.0 pres=   0.0 api=     st=1 
+ 38.6s swing      game= 95.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 39.1s swing      game= 55.4 cap=  0.0 pres=   0.0 api=     st=1 
+ 39.6s swing      game= 45.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 40.1s swing      game= 86.3 cap=  0.0 pres=   0.0 api=     st=1 
+ 40.6s swing      game= 95.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 41.1s swing      game= 52.1 cap=  0.0 pres=   0.0 api=     st=1 
+ 41.6s swing      game= 45.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 42.1s swing      game= 90.6 cap=  0.0 pres=   0.0 api=     st=1 
+ 42.6s swing      game= 95.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 43.1s swing      game= 48.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 43.6s swing      game= 48.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 44.1s swing      game= 45.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 44.6s swing      game= 95.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 45.1s swing      game= 92.9 cap=  0.0 pres=   0.0 api=     st=1 
+ 45.6s swing      game= 45.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 46.1s swing      game= 47.1 cap=  0.0 pres=   0.0 api=     st=1 
+ 46.6s swing      game= 95.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 47.1s swing      game= 88.6 cap=  0.0 pres=   0.0 api=     st=1 
+ 47.6s swing      game= 45.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 48.1s settle     game= 47.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 48.6s settle     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 49.1s settle     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 49.6s settle     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 50.1s settle     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 50.6s settle     game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 51.1s gpuload    game= 47.3 cap=  0.0 pres=   0.0 api=     st=1 
+ 51.6s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 52.1s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 52.6s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 53.1s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 53.6s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 54.1s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 54.6s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 55.1s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 55.6s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 56.1s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 56.6s gpuload    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 57.1s away       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 57.6s away       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 58.1s away       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 58.6s away       game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 59.2s refocus    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 59.7s refocus    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 60.2s refocus    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 60.7s refocus    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 61.2s refocus    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 61.7s refocus    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 62.2s refocus    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+ 62.7s refocus    game= 60.0 cap=  0.0 pres=   0.0 api=     st=1 
+  no-fs   game= 60.0 cap=  0.0 pres=   0.0 min=   0.0 ok
+  steady  game= 60.0 cap=  0.0 pres=   0.0 min=   0.0 FAIL
+  back    game= 60.0 cap=  0.0 pres=   0.0 min=   0.0 FAIL
+  rejoin  game= 60.0 cap=  0.0 pres=   0.0 min=   0.0 FAIL
+  hitches game= 60.0 cap=  0.0 pres=   0.0 min=   0.0 FAIL
+  swing   game= 70.2 cap=  0.0 pres=   0.0 min=   0.0 FAIL
+  settle  game= 60.0 cap=  0.0 pres=   0.0 min=   0.0 FAIL
+  gpuload game= 60.0 cap=  0.0 pres=   0.0 min=   0.0 FAIL
+  refocus game= 60.0 cap=  0.0 pres=   0.0 min=   0.0 FAIL
+
+Dxgi: FAIL
+Wgc: FAIL
+error: process didn't exit successfully: `target\release\fg_session_sim.exe` (exit code: 1)
+fg_session_sim (fake game: steady -> loading -> menu -> back -> rejoin) failed with exit code 1
+At D:\flowscale\flowscale-hub\verify.ps1:19 char:9
++         throw "$Title failed with exit code $LASTEXITCODE"
++         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : OperationStopped: (fg_session_sim ...ith exit code 1:String) [], RuntimeException
+    + FullyQualifiedErrorId : fg_session_sim (fake game: steady -> loading -> menu -> back -> rejoin) failed with exit 
+    code 1
+ 

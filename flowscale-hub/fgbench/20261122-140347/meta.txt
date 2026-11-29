@@ -1,0 +1,1 @@
+﻿label=A1 no late generic pin source=D:\flowscale-ab\exp interp_hash=ABE830D22266 stamp=20261122-140347

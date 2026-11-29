@@ -1,0 +1,11 @@
+You are a data analyst for FlowScale (frame generation). Do NOT edit any file under D:\flowscale\crates. Write Python only under D:\flowscale\flowscale-hub\analysis\ and the report to D:\flowscale\flowscale-hub\agy_30fps_report.md.
+
+DATA: D:\flowscale-task4-evidence\p30-120022\30-dxgi-{1,2,3}\ and 30-wgc-{1,2,3}\ (a 30 FPS game, FlowScale x2 => ideal 60 FPS output). Each dir: trial.json (begin_qpc, end_qpc, hz = scored window; use only events inside it), frames.csv (the game's real presents: frame, deadline_qpc, present_start_qpc, present_end_qpc, qpc_hz; game time of frame k = deadline_qpc/qpc_hz), flow-trace.txt (lines "<qpc_seconds> <event> key=value ..."; events: capture (source=<id> captured=<qpc_s> previous=<id> superseded=<n> ...), wait (output=<n> source=<id> alpha=<a> interval=<s> deadline=<s> ready=<s> ...), fg, present (output=<n> ... start=<qpc_s> result=submitted), drop).
+Helpers you may import or copy: D:\flowscale\flowscale-hub\task4-benchmark\digest.py and anim.py (anim maps each capture to the game frame with the largest present_start <= captured).
+
+QUESTIONS (answer each with numbers):
+1. For DXGI: classify every capture as REAL-NEW (maps to a new game frame, step 1), PHANTOM (same game frame as the previous capture, step 0) or AFTER-SKIP (step >= 2, a game frame was never shown). Counts per run, and the same for WGC.
+2. For each output present, compute display interval and content step (game-time difference of what was shown, using alpha between the two source frames). Show how many output intervals > 25 ms or content steps > 25 ms ("jumps") and > 2 ms content-vs-display mismatch occur within +-3 outputs of a PHANTOM or AFTER-SKIP capture versus elsewhere. Does nearly all of the pacing error sit next to those captures?
+3. Is there periodicity (e.g. every ~3 s) in PHANTOM / superseded events? Give the inter-event time histogram.
+4. Timestamp quality: distribution of (captured - game present_end) for REAL-NEW vs PHANTOM captures, DXGI vs WGC.
+Report <= 40 lines with tables; state clearly if the data contradicts the hypothesis "phantom/superseded DXGI captures cause the stalls/jumps".

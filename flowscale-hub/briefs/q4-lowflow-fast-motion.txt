@@ -1,0 +1,21 @@
+Improve FlowScale fast-motion quality at 25% flow scale (Performance preset, iGPU budget rung 2). Follow D:\flowscale\AGENTS.md (root cause, smallest complete diff, zero clippy warnings, fxc /WX, focused test). Work only in D:\flowscale\crates\flowscale-gpu. Stop flowscale.exe before cargo test/build. Current tree = accepted q3 (snapshot D:\flowscale-snapshots\accepted-3-q3).
+
+MEASURED (Claude, fg_quality per-speed scene PSNR, bench crate C:\Users\garvana\.gemini\antigravity\brain\43b60308-de5a-4932-877d-d00c49b52dd0\scratch\flowscale-bench; pipelines are warmed with the previous pair):
+| speed px/f | b50 (50%, r8) | b25 (25%, r8) | perf25 (25%, r5) | crossfade |
+| 8  | 30.24 | 28.85 | 29.05 | 17.06 |
+| 16 | 28.33 | 23.36 | 23.43 | 15.19 |
+| 48 | 21.40 | 15.60 | ~15.6 | 12.71 |
+Overall scene: b50 24.92, b25 19.53, perf25 19.55. At 8 px/f the 25% configs are only ~1 dB behind, so the loss is fast motion. Background vectors at 16 px/f are still ~90% correct for perf25 (fg_errmap mv.f32), so the main suspect is the fast foreground layer (pillars 72 px wide moving 2*speed = 32/96 px/f): at 25% flow each flow cell is 16 px and each coarse cell ~32 px, so a pillar covers ~2 coarse cells and its wide seed is probably dominated by the background. Also note the q1 axial extension in motion_est.hlsl is gated on `radius >= 8`, so perf25 (radius 5) never gets it. Verify with fg_errmap (`fg_errmap <dir> <speed> perf25`) and MV inspection before changing anything.
+
+TASK: find why fast foreground motion is lost at 25% flow and fix the root cause (e.g. let the coarse/wide stage keep a second (foreground) candidate per coarse cell, make temporal/neighbour candidates survive at coarse resolution, or apply the axial extension by flow-cell size rather than radius). Keep the low-end rung (radius 4, LOW_END_SEARCH_RADIUS) cost unchanged.
+
+ACCEPTANCE (report measured before/after):
+1. fg_quality overall scene: perf25 >= 21.0 and b25 >= 21.0 (now 19.55 / 19.53); 16 and 48 px/f rows improve for both; b50 >= 24.82, b100 >= 24.41 (now 24.92 / 24.51); low25 >= 17.0.
+2. No b50 region below current - 0.1 (hud_box 99.00, hud_panel 22.93, crosshair 23.59, hud_slight 32.40); perf25/b25 hud regions not below current - 0.1.
+3. fg_real (real CS2) not below current: b100 37.24, b50 37.13, b25 36.65, perf25 36.75, low25 35.01.
+4. fg_breakdown: perf25 worst frame improves (now 15.27); b50 worst not below 20.7.
+5. `cargo test --workspace --no-fail-fast -- --skip stage2_dark_pill_midpoint` (live-capture test separately if the workspace run stalls) green; clippy -D warnings clean; no weakened/deleted assertions.
+6. GPU medians: Performance 25% (FLOWSCALE_BENCH_PRESET=Performance FLOWSCALE_BENCH_FLOW_SCALE=25) <= 1.35 ms (measure current first, ~1.23), Balanced 50% <= 1.76 ms (now 1.70), Low 25% <= 0.70 ms (now 0.67).
+If a criterion cannot be met, stop at the best version meeting 2-6 and report exact numbers. Never report unmeasured numbers.
+
+OUTPUT: unified diff vs accepted-3-q3 to D:\flowscale\flowscale-hub\patches\q4-lowflow.diff (leave applied) and <=15 lines: root cause with the measurement that proved it, before/after table, gpu, tests.

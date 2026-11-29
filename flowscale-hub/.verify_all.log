@@ -1,0 +1,380 @@
+=== Cargo Clippy ===
+   Compiling flowscale-app v0.1.0 (D:\unlossless scale\crates\flowscale-app)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.84s
+=== Workspace Tests ===
+   Compiling flowscale-app v0.1.0 (D:\unlossless scale\crates\flowscale-app)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.89s
+     Running unittests src\lib.rs (target\debug\deps\flowscale_abi-13b93a76d751b8f4.exe)
+
+running 3 tests
+test tests::enum_try_from_roundtrips ... ok
+test tests::from_abi_args_clamps_and_maps ... ok
+test tests::status_event_emits_c_callback ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\main.rs (target\debug\deps\flowscale-4d044c8b4d363401.exe)
+
+running 10 tests
+test win_host::tests::maps_embedded_uri_paths_and_blocks_unsafe_urls ... ok
+test bridge::tests::auto_scale_tracker_counts_down_and_resets_on_focus_change ... ok
+test bridge::tests::hex_rgb_roundtrip_and_ini_conversion ... ok
+test bridge::tests::auto_scale_retries_transient_failure_then_suppresses_after_max_attempts ... ok
+test bridge::tests::profile_roundtrip_enforces_scale_and_sharpness_bounds ... ok
+test bridge::tests::auto_scale_countdown_persists_between_ticks_and_settings_preserve_win_hotkey ... ok
+test bridge::tests::boxed_profile_command_keeps_flat_ipc_payload ... ok
+test win_host::tests::taskbar_created_msg_and_tray_hide_guard ... ok
+test bridge::tests::parses_all_ui_commands_from_contract ... ok
+test runtime_worker_tests::owner_runtime_access_and_stop_request_do_not_wait_for_worker ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\flowscale_capture-746082685f1e887e.exe)
+
+running 20 tests
+test tests::dxgi_cursor_visibility_is_cached_until_a_new_pointer_update ... ok
+test tests::capture_backend_non_blocking_peek_and_readiness_defaults ... ok
+test tests::dxgi_crop_intersects_source_dimensions_without_oob ... ok
+test tests::capture_region_validates_offsets ... ok
+test tests::ring_queue_evicts_oldest_on_overflow ... ok
+test tests::capture_region_rejects_extreme_offsets_without_overflow ... ok
+test tests::ring_queue_capacity_two_and_three_preserve_burst_without_eviction ... ok
+test tests::ring_queue_drain_to_target ... ok
+test tests::wgc_timestamp_monotonicity_clamps_regressions_and_duplicates ... ok
+test tests::single_slot_queue_delivers_only_the_latest_unread_frame ... ok
+test tests::win32_event_signal_and_wait ... ok
+test tests::ring_queue_single_slot_burst_evicts_and_bounds_free_pool ... ok
+test tests::wgc_system_time_converts_to_qpc_ticks ... ok
+test tests::dxgi_recovery_retries_access_lost_and_invalid_call_with_a_bound ... ok
+test tests::wgc_crop_uses_client_origin_and_offsets_inside_window_surface ... ok
+test tests::wgc_acquire_frame_checks_async_error_first_and_drains_stale_frames ... ok
+test tests::dxgi_recreates_duplication_after_acquire_with_an_outstanding_frame ... ok
+test tests::ring_queue_pop_latest_drains_backlog_and_recycles_textures ... ok
+test tests::gdi_capture_and_wgc_resize_close_smoke ... ok
+test tests::producer_consumer_continuous_polling_and_stop_cycles_no_deadlock_or_leak ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.59s
+
+     Running unittests src\main.rs (target\debug\deps\flowscale_cli-175b737449869bca.exe)
+
+running 4 tests
+test tests::bench_pacing_accepts_positional_and_flagged_frames ... ok
+test tests::bench_pacing_rejects_invalid_syntax ... ok
+test tests::parse_algo_maps_expected_variants ... ok
+test tests::parse_hwnd_arg_accepts_valid_and_rejects_invalid ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\flowscale_config-3b6e70ff169b109b.exe)
+
+running 22 tests
+test pacer::tests::anchored_present_deadline_locks_to_capture_timestamp_and_balances_late_step0 ... ok
+test pacer::tests::advance_timestamp_without_sample_preserves_cadence_and_fg ... ok
+test pacer::tests::fixed_2x_plan_interval_preserves_real_frame_and_uniform_step_dt ... ok
+test pacer::tests::invalid_fixed_multiplier_never_emits_nan_frames ... ok
+test pacer::tests::frametime_profiler_computes_one_percent_low_and_timings ... ok
+test pacer::tests::pacing_frametime_tracks_tightening_cadence_faster_than_sma ... ok
+test pacer::tests::present_deadline_absorbs_sub_interval_jitter_without_drift_and_resets_on_stall ... ok
+test pacer::tests::qpc_capture_cadence_survives_an_idle_gap ... ok
+test pacer::tests::rejected_timestamps_do_not_corrupt_the_next_interval ... ok
+test pacer::tests::tracker_adapts_to_persistent_slowdown_and_ignores_single_fast_burst ... ok
+test pacer::tests::tracker_ignores_submillisecond_clamped_bursts_and_requires_four_fast_outliers ... ok
+test tests::frametime_tracker_resets_on_large_spike ... ok
+test pacer::tests::fixed_fractional_multiplier_uses_uniform_output_dt ... ok
+test tests::interpolation_scheduler_fixed_and_adaptive ... ok
+test tests::normalize_scale_factor_rules ... ok
+test tests::matches_profile_path_handles_globs_and_titles ... ok
+test tests::parse_and_roundtrip_default_config_ini ... ok
+test tests::queue_draining_controller_biases_toward_target ... ok
+test tests::import_lossless_settings_xml_parses_hotkey_and_profiles ... ok
+test tests::xml_import_ignores_nonfinite_frame_generation_values ... ok
+test tests::app_settings_json_roundtrip_and_default_profile ... ok
+test tests::hybrid_pacer_waits_accurately ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (target\debug\deps\flowscale_core-ce3302eb0981bb84.exe)
+
+running 26 tests
+test tests::committed_output_pacing_is_monotonic_across_late_step0_readiness ... ok
+test tests::dxgi_crop_maps_partial_client_to_the_output ... ok
+test tests::fixed_2x_pacer_preserves_real_frames_and_avoids_capture_wait_drift ... ok
+test tests::cursor_fallback_uses_the_frame_being_presented ... ok
+test tests::failed_render_session_publishes_error_and_finishes ... ok
+test tests::pre_resume_wgc_frames_are_rejected_even_when_popped_after_resume ... ok
+test tests::present_deadline_absorbs_jitter_without_catching_up_after_a_stall ... ok
+test tests::schedule_dt_never_slows_fixed_pacing_and_presented_fps_is_uniform ... ok
+test tests::step_scheduling_never_drops_real_frame_and_skips_fg_on_multi_frame_gap ... ok
+test tests::vrr_and_vsync_cpu_pacer_and_post_present_deadline_update ... ok
+test tests::telemetry_json_roundtrip_and_game_profile_application ... ok
+test tests::pmv2_scope_restores_a_dpi_unaware_host_thread ... ok
+test tests::multi_display_clamping_and_enumeration_helpers ... ok
+test tests::c_abi_init_uninit_and_queries ... ok
+test tests::fixed_2x_hybrid_pacer_steady_output_intervals ... ok
+test tests::poll_or_wait_latest_preserves_discontinuity_and_superseded_across_empty_poll ... ok
+test tests::dxgi_profile_can_capture_on_a_cursor_free_fallback ... ok
+test tests::runtime_gpu_benchmark_runs ... ok
+test tests::wait_for_fresh_or_deadline_wakes_early_on_frame_cv ... ok
+test tests::timeout_and_pointer_only_frame_keep_the_source_pair ... ok
+test tests::capture_producer_survives_dxgi_desktop_unavailable_and_resumes ... ok
+test tests::capture_producer_recycles_duplicates_and_tracks_superseded_count ... ok
+test tests::decoupled_capture_producer_and_one_percent_low_cadence ... ok
+test tests::cpu_pacer_target_avoids_double_wait_under_vsync_and_draws_hdr_fps ... ok
+test tests::live_session_activate_toggle_and_uninit ... ok
+test tests::live_session_temp_disables_when_unfocused_and_stops_on_destroy ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.25s
+
+     Running unittests src\lib.rs (target\debug\deps\flowscale_gpu-761222ab80aaa69d.exe)
+
+running 15 tests
+test tests::balanced_1080p_motion_interp_timing ... ignored, manual 1080p GPU timing
+test tests::compiled_dxbc_shaders_have_valid_header ... ok
+test tests::compute_dst_rect_handles_auto_and_custom_modes ... ok
+test tests::present_params_selects_tearing_only_for_sync_off_when_supported ... ok
+test tests::swap_chain_distinguishes_device_loss_from_other_dxgi_errors ... ok
+test tests::moving_foreground_strip_over_stationary_background_keeps_motion_without_holes ... ok
+test tests::motion_and_interpolation_recover_known_translation_on_gpu ... ok
+test tests::motion_smooth_and_interp_suppress_isolated_bad_mv_and_disocclusion ... ok
+test tests::overlay_swapchain_tearing_flag_and_wait_latency ... ok
+test tests::gpu_timestamp_profiler_3_frame_ring_is_non_blocking ... ok
+test tests::d3d11_context_and_compute_pipeline_smoke ... ok
+test tests::translucent_antialiased_hud_over_panning_background_stays_unwarped ... ok
+test tests::fps_overlay_caches_offscreen_textures_and_backbuffer_uav_resizes_cleanly ... ok
+test tests::swapchain_compute_uav_fps_overlay_and_present_smoke ... ok
+test tests::large_shift_pyramid_motion_and_hud_invariance_on_gpu ... ok
+
+test result: ok. 14 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.83s
+
+     Running tests\shader_audit.rs (target\debug\deps\shader_audit-1ec7f0ebc7535832.exe)
+
+running 3 tests
+test anime4k_vrs_flag_reduces_restoration_iterations ... ok
+test hdr_overlay_preserves_exact_finite_black ... ok
+test upscale_kernels_preserve_negative_scrgb_channels ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+     Running unittests src\lib.rs (target\debug\deps\flowscale_overlay-cf7205880d0d4c6b.exe)
+
+running 13 tests
+test hotkey::tests::spawn_failure_cleans_up_registry_and_callback ... ok
+test tests::cursor_extraction_does_not_crash ... ok
+test tests::cursor_speed_guard_restores_on_pause_and_drop ... ok
+test tests::windows_build_and_dwm_rate_are_sane ... ok
+test tests::hotkey_vk_mapping_and_hook_lifecycle ... ok
+test tests::dxgi_enumeration_returns_displays ... ok
+test tests::window_watcher_and_title_exe_lookup ... ok
+test window::tests::resize_window_for_scale_restores_when_target_refuses_resize ... ok
+test tests::resize_window_for_scale_resizes_and_validates ... ok
+test window::tests::overlay_create_destroys_hwnds_on_setup_error ... ok
+test window::tests::backdrop_erases_background_to_black ... ok
+test tests::overlay_window_sets_affinity_and_alpha ... ok
+test window::tests::overlay_set_exclude_from_capture_toggles_both_hwnds ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+   Doc-tests flowscale_abi
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests flowscale_capture
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests flowscale_config
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests flowscale_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests flowscale_gpu
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests flowscale_overlay
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+=== GPU Release Tests ===
+    Finished `release` profile [optimized] target(s) in 0.10s
+     Running unittests src\lib.rs (target\release\deps\flowscale_gpu-f29630d37f47147b.exe)
+
+running 15 tests
+test tests::balanced_1080p_motion_interp_timing ... ignored, manual 1080p GPU timing
+test tests::compiled_dxbc_shaders_have_valid_header ... ok
+test tests::compute_dst_rect_handles_auto_and_custom_modes ... ok
+test tests::present_params_selects_tearing_only_for_sync_off_when_supported ... ok
+test tests::swap_chain_distinguishes_device_loss_from_other_dxgi_errors ... ok
+test tests::translucent_antialiased_hud_over_panning_background_stays_unwarped ... ok
+test tests::moving_foreground_strip_over_stationary_background_keeps_motion_without_holes ... ok
+test tests::gpu_timestamp_profiler_3_frame_ring_is_non_blocking ... ok
+test tests::overlay_swapchain_tearing_flag_and_wait_latency ... ok
+test tests::swapchain_compute_uav_fps_overlay_and_present_smoke ... ok
+test tests::motion_smooth_and_interp_suppress_isolated_bad_mv_and_disocclusion ... ok
+test tests::fps_overlay_caches_offscreen_textures_and_backbuffer_uav_resizes_cleanly ... ok
+test tests::motion_and_interpolation_recover_known_translation_on_gpu ... ok
+test tests::d3d11_context_and_compute_pipeline_smoke ... ok
+test tests::large_shift_pyramid_motion_and_hud_invariance_on_gpu ... ok
+
+test result: ok. 14 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.77s
+
+     Running tests\shader_audit.rs (target\release\deps\shader_audit-9eec78f85b44eacc.exe)
+
+running 3 tests
+test upscale_kernels_preserve_negative_scrgb_channels ... ok
+test hdr_overlay_preserves_exact_finite_black ... ok
+test anime4k_vrs_flag_reduces_restoration_iterations ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
+
+   Doc-tests flowscale_gpu
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+=== 1080p Balanced 50% Release Timing ===
+    Finished `release` profile [optimized] target(s) in 0.10s
+     Running unittests src\lib.rs (target\release\deps\flowscale_gpu-f29630d37f47147b.exe)
+
+running 1 test
+NVIDIA GeForce RTX 4060 Laptop GPU: motion + interpolation median 1.815 ms, range 1.576–1.905 ms (8 samples)
+test tests::balanced_1080p_motion_interp_timing ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.73s
+
+     Running tests\shader_audit.rs (target\release\deps\shader_audit-9eec78f85b44eacc.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+=== flowscale-bench ===
+   Compiling flowscale-gpu v0.1.0 (D:\unlossless scale\crates\flowscale-gpu)
+   Compiling flowscale-config v0.1.0 (D:\unlossless scale\crates\flowscale-config)
+   Compiling flowscale-overlay v0.1.0 (D:\unlossless scale\crates\flowscale-overlay)
+   Compiling flowscale-capture v0.1.0 (D:\unlossless scale\crates\flowscale-capture)
+   Compiling flowscale-core v0.1.0 (D:\unlossless scale\crates\flowscale-core)
+   Compiling flowscale-bench v0.1.0 (C:\Users\garvana\.gemini\antigravity\brain\43b60308-de5a-4932-877d-d00c49b52dd0\scratch\flowscale-bench)
+    Finished `release` profile [optimized] target(s) in 1m 08s
+     Running `target\release\flowscale-bench.exe`
+=== HARDWARE & DISPLAY ENVIRONMENT ===
+Adapter [0]: NVIDIA GeForce RTX 4060 Laptop GPU (sw=false)
+Display [0]: \\.\DISPLAY1 (0,0 -> 1920,1080)
+DWM refresh rate: 143.997 Hz
+
+=== 1. SPATIAL COMPUTE SHADERS (D3D11 HARDWARE TIMESTAMPS) ===
+Shader         |   720p->1080p |  1080p->1440p |     1080p->4K
+--------------------------------------------------------------
+Off/Copy       |     0.060 ms |     0.088 ms |     0.194 ms
+Nearest        |     0.068 ms |     0.091 ms |     0.192 ms
+Integer        |     0.066 ms |     0.108 ms |     0.244 ms
+SharpBilinear  |     0.073 ms |     0.127 ms |     0.277 ms
+BicubicCAS     |     0.147 ms |     0.251 ms |     0.548 ms
+FSR(Orig)      |     0.431 ms |     0.750 ms |     1.476 ms
+FSR(Opt)       |     0.306 ms |     0.539 ms |     1.216 ms
+NIS            |     0.139 ms |     0.254 ms |     0.584 ms
+LS1(Bal)       |     0.198 ms |     0.345 ms |     0.739 ms
+LS1(Perf)      |     0.075 ms |     0.127 ms |     0.281 ms
+Anime4K(M)     |     0.134 ms |     0.226 ms |     0.484 ms
+SGSR           |     0.068 ms |     0.112 ms |     0.244 ms
+XBR            |     0.072 ms |     0.124 ms |     0.271 ms
+
+=== 2. OPTICAL FLOW (MOTION_EST + FRAME_INTERP) GPU FENCE TIMINGS ===
+Input      | Preset      | FlowScale |    Motion |    Interp |  FG/Frame |   Ceiling
+--------------------------------------------------------------------------------
+1280x720   | Balanced    |       25% |  0.587 ms |  0.078 ms |  0.665 ms | 1504.9 FPS
+1280x720   | Balanced    |       50% |  0.709 ms |  0.077 ms |  0.786 ms | 1272.5 FPS
+1280x720   | Balanced    |       75% |  1.091 ms |  0.076 ms |  1.167 ms |  857.2 FPS
+1280x720   | Balanced    |      100% |  1.854 ms |  0.072 ms |  1.927 ms |  519.0 FPS
+1280x720   | Performance |       25% |  0.419 ms |  0.083 ms |  0.501 ms | 1995.1 FPS
+1280x720   | Performance |       50% |  0.694 ms |  0.074 ms |  0.768 ms | 1302.4 FPS
+1280x720   | Performance |       75% |  0.963 ms |  0.096 ms |  1.059 ms |  943.9 FPS
+1280x720   | Performance |      100% |  1.690 ms |  0.079 ms |  1.769 ms |  565.4 FPS
+1920x1080  | Balanced    |       25% |  1.081 ms |  0.152 ms |  1.233 ms |  811.3 FPS
+1920x1080  | Balanced    |       50% |  1.325 ms |  0.169 ms |  1.494 ms |  669.3 FPS
+1920x1080  | Balanced    |       75% |  2.134 ms |  0.157 ms |  2.291 ms |  436.4 FPS
+1920x1080  | Balanced    |      100% |  3.781 ms |  0.159 ms |  3.940 ms |  253.8 FPS
+1920x1080  | Performance |       25% |  0.828 ms |  0.173 ms |  1.001 ms |  998.8 FPS
+1920x1080  | Performance |       50% |  1.284 ms |  0.181 ms |  1.465 ms |  682.7 FPS
+1920x1080  | Performance |       75% |  1.978 ms |  0.176 ms |  2.154 ms |  464.3 FPS
+1920x1080  | Performance |      100% |  3.533 ms |  0.167 ms |  3.699 ms |  270.3 FPS
+
+=== 3. OPTICAL FLOW & UI PROTECTION QUALITY CHECK (512x512, shift +6,-4) ===
+Naive linear blend baseline: Moving PSNR = 16.08 dB (MAE = 17.45/255)
+FlowScale 100%: mean MV=(6.00, -4.00) vs (6.00, -4.00) | Moving PSNR=35.30 dB (MAE=0.17) | HUD PSNR=99.00 dB (MAE=0.00)
+FlowScale  75%: mean MV=(6.00, -4.00) vs (6.00, -4.00) | Moving PSNR=34.53 dB (MAE=0.21) | HUD PSNR=99.00 dB (MAE=0.00)
+FlowScale  50%: mean MV=(6.00, -4.00) vs (6.00, -4.00) | Moving PSNR=34.83 dB (MAE=0.20) | HUD PSNR=99.00 dB (MAE=0.00)
+
+=== 4. HYBRID PACER JITTER BENCHMARK (80 intervals/rate) ===
+Target  60.0 Hz -> Realized  60.00 Hz | avg err    0.4 us | p95    0.3 us | max   14.2 us
+Target 120.0 Hz -> Realized 120.00 Hz | avg err    1.2 us | p95    0.3 us | max   44.7 us
+Target 144.0 Hz -> Realized 144.00 Hz | avg err    0.3 us | p95    0.3 us | max    8.5 us
+
+=== 5. LIVE WINDOW END-TO-END TESTS (REAL D3D11 TARGET WINDOW) ===
+Target D3D11 window HWND=0x8409F4 client=(800, 450) initial_foreground_match=false
+NOTE: Desktop has fg=0x0 (likely locked/non-interactive or background console).
+Direct WGC probe: Err(WgcUnsupported("The parameter is incorrect. (0x80070057)"))
+Direct DXGI probe: Err("DXGI duplication init failed: Access is denied. (0x80070005)")
+Direct GDI probe: Ok(Some((800, 450)))
+WGC + LS1 1.5x (No FG)               | act=true  st=1 err=0 cb_err=0 | in=800x450 out=1920x1080 | src=  60 cap=  0.0 pres=  0.0 q=0.00
+WGC + LS1 + LSFG3 Fixed X2 (50%)     | act=true  st=1 err=0 cb_err=0 | in=800x450 out=1920x1080 | src=  30 cap=  0.0 pres=  0.0 q=0.00
+WGC + FSR + LSFG3 Fixed X3 (Perf)    | act=true  st=1 err=0 cb_err=0 | in=800x450 out=1920x1080 | src=  30 cap=  0.0 pres=  0.0 q=0.00
+WGC + FSR + LSFG3 Adaptive 120       | act=true  st=1 err=0 cb_err=0 | in=800x450 out=1920x1080 | src=  30 cap=  0.0 pres=  0.0 q=0.00
+DXGI (dedup=0) + LSFG3 X2            | act=true  st=1 err=0 cb_err=0 | in=800x450 out=1920x1080 | src=  60 cap=  0.0 pres=  0.0 q=0.00
+DXGI (dedup=1) + LSFG3 X2            | act=true  st=1 err=0 cb_err=0 | in=800x450 out=1920x1080 | src=  60 cap=  0.0 pres=  0.0 q=0.00
+GDI + Integer 2.0x                   | act=true  st=1 err=0 cb_err=0 | in=800x450 out=1920x1080 | src=  60 cap=  0.0 pres=  0.0 q=0.00
+Resize before scale: ok=true | before=(800, 450) -> during=(1280, 720) -> restored=(800, 450)
+
+=== 6. END-TO-END LIVE PIPELINE BENCHMARK (GdiCapture -> LSFG3 X2 + LS1 -> 1080p Overlay) ===
+Live GdiCapture 800x450 -> LSFG3 X2 + LS1 -> 1080p: 45 source frames (89 presented ok, 0 err) in 767.46 ms | avg cap=15.90 ms | avg GPU+Present(x2)=1.13 ms | max pipeline throughput=58.6 src FPS (116.0 out FPS) | interp non-zero=360000/360000 | 1080p out non-zero=2073600/2073600
+=== swapchain_probe ===
+   Compiling flowscale-bench v0.1.0 (C:\Users\garvana\.gemini\antigravity\brain\43b60308-de5a-4932-877d-d00c49b52dd0\scratch\flowscale-bench)
+    Finished `release` profile [optimized] target(s) in 3.85s
+     Running `target\release\swapchain_probe.exe`
+default flush=true, hdr=false
+Default + lat=1 + wait(16)   | fps=1497.5 | wait= 0.44ms(to=0) gpu= 0.16ms pres= 0.07ms
+Default + lat=2 + wait(16)   | fps=1737.5 | wait= 0.29ms(to=0) gpu= 0.22ms pres= 0.07ms
+Default + lat=1 + no_wait    | fps=2164.4 | wait= 0.00ms(to=0) gpu= 0.23ms pres= 0.23ms
+Off     + lat=1 + wait(16)   | fps=1595.0 | wait= 0.41ms(to=0) gpu= 0.15ms pres= 0.07ms
+Off     + lat=2 + wait(16)   | fps=1783.7 | wait= 0.28ms(to=0) gpu= 0.21ms pres= 0.07ms
+Off     + lat=1 + no_wait    | fps=2194.8 | wait= 0.00ms(to=0) gpu= 0.21ms pres= 0.24ms
+=== UI Typecheck & Build ===
+
+> flowscale-ui@0.1.0 build
+> vite build
+
+vite v6.4.6 building for production...
+transforming...
+✓ 2986 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                             0.47 kB │ gzip:   0.30 kB
+dist/assets/index-e52H6Gyf.css            310.43 kB │ gzip:  49.83 kB
+dist/assets/ItemSwipeLayer-7etAXcfF.js      9.83 kB │ gzip:   3.82 kB
+dist/assets/BottomSheet-C2ebkWPv.js        83.76 kB │ gzip:  28.98 kB
+dist/assets/index-DFRk-wbM.js           1,136.53 kB │ gzip: 363.46 kB
+
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 9.90s
+=== Release Build ===
+   Compiling flowscale-app v0.1.0 (D:\unlossless scale\crates\flowscale-app)
+    Finished `release` profile [optimized] target(s) in 13.34s

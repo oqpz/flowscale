@@ -1,0 +1,10 @@
+   Compiling flowscale-gpu v0.1.0 (D:\flowscale\crates\flowscale-gpu)
+    Finished `release` profile [optimized] target(s) in 3m 18s
+     Running unittests src\lib.rs (target\release\deps\flowscale_gpu-d1d70165b1fb898c.exe)
+
+running 1 test
+D3D11 readback on NVIDIA GeForce RTX 4060 Laptop GPU: midpoint error 0, crossfade error 10760
+test tests::motion_and_interpolation_recover_known_translation_on_gpu ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 36 filtered out; finished in 1.73s
+

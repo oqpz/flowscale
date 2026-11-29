@@ -1,0 +1,22 @@
+Add temporal motion predictors to FlowScale motion estimation. Follow D:\flowscale\AGENTS.md (ponytail: root-cause, smallest complete diff, zero clippy warnings, fxc /WX clean, focused test). Work only in D:\flowscale\crates\flowscale-gpu (src + shaders) and the bench crate below. Stop flowscale.exe before cargo test/build (Stop-Process -Name flowscale -ErrorAction SilentlyContinue). Cargo: %USERPROFILE%\.cargo\bin.
+
+WHY (measured by Claude):
+- Real game motion is temporally coherent, but FlowScale estimates each frame pair from scratch. The low-end rung (radius 4, single pass, `LOW_END_SEARCH_RADIUS`) finds 0% correct vectors even at 8 px/frame (fg_quality MV_CHECK=1: low25 mean (-3.05,-1.14) for expected (-8,-2)), so its interpolation is barely better than a crossfade (scene 17.7 vs crossfade 17.1 dB at 8 px/f). iGPU users on the budget ladder get this path.
+- Fast foreground objects (fg_quality pillars move 2*speed = 96 px/f at speed 48) exceed the +-68 px wide pyramid search.
+- The previous pair's motion field is the cheapest strong candidate: one SAD evaluation per cell at the previous vector (plus its 4-neighbour cells' vectors), works at any speed and any radius.
+
+STEP 0 (measurement realism, do first): fg_quality (bench crate C:\Users\garvana\.gemini\antigravity\brain\43b60308-de5a-4932-877d-d00c49b52dd0\scratch\flowscale-bench, src/bin/fg_quality.rs) creates a fresh ComputePipeline per sample, so history never exists. Change it so each sample first runs dispatch_motion_est on the previous pair (f-1, f) with the same pipeline, then measures (f, f+1) - exactly what happens in a live session. Same for the hud_slight loop and MV_CHECK mode. Record the full fg_quality table and MV_CHECK output with this change BEFORE touching shaders (this is the new baseline; it must equal the old numbers since no history is used yet - verify).
+
+TASK: keep the previous motion field (the pipeline already owns motion_tex; keep a second texture or ping-pong, prev-grid anchored) and evaluate temporal candidates in the fine pass (and in the single-pass radius<5 path): the cell's previous vector and its neighbours' previous vectors, refined by the existing local search around the best candidate. Invalidate history when it cannot apply: flow-size change / pipeline rebuild, scene cut (existing occlusion/scene-cut logic), budget-level radius change. Expose nothing new in the public API unless needed by core; if core must reset history (e.g. on capture discontinuity / `timeline.reset()` paths in crates/flowscale-core/src/lib.rs), add the smallest hook and call it there.
+
+ACCEPTANCE (report measured before/after):
+1. fg_quality with history (step 0): overall scene improves for b50, b100, perf25 AND low25 improves by >= 2 dB overall scene; MV_CHECK low25 within-0.5px at speed 8/16 >= 80%.
+2. No region regresses > 0.1 dB overall for any config (hud_box, hud_panel, crosshair, hud_slight).
+3. `cargo test --workspace --no-fail-fast -- --skip stage2_dark_pill_midpoint` green from D:\flowscale; do not weaken/delete assertions.
+4. `cargo clippy --workspace --all-targets -- -D warnings` clean; bench crate `cargo clippy --release --bins -- -D warnings` clean.
+5. GPU: `cargo test -p flowscale-gpu --release balanced_1080p_motion_interp_timing -- --ignored --nocapture` median within +5% of the value measured at the start of your run (run twice). Low preset timing (FLOWSCALE_BENCH_PRESET=Low FLOWSCALE_BENCH_FLOW_SCALE=25) within +0.1 ms.
+6. Add a focused test: two consecutive pairs of a pan larger than the search window (e.g. 40 px/f with radius 4): with history the second pair's vectors are correct.
+
+If a criterion cannot be met, stop at the best version meeting 2-5 and report the exact numbers. Never report numbers you did not measure.
+
+OUTPUT: unified diff of all changes to D:\flowscale\flowscale-hub\patches\q2-temporal.diff (leave applied) and <=15 lines: approach, before/after table, tests/clippy, risks.

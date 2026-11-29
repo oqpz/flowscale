@@ -1,0 +1,20 @@
+﻿
+
+Algorithm : SHA256
+Hash      : 3749880F8D728AFD6E5633713323DFBE64B105126B336FF5A59D6DA5DC7834AA
+Path      : D:\flowscale\target\fgbench-s1\tree\crates\flowscale-gpu\shaders\motion_est.hlsl
+
+Algorithm : SHA256
+Hash      : 264D40CF83D8D3086D3D7949BE7FC7818C55BD23D4BB8010CECFB45B6D946B06
+Path      : D:\flowscale\target\fgbench-s1\tree\crates\flowscale-gpu\shaders\motion_smooth.hlsl
+
+Algorithm : SHA256
+Hash      : D3C1B60602DE4FC13F209BC4CA84169CEC46CD7DE32E59D275E7937CFE87617D
+Path      : D:\flowscale\target\fgbench-s1\tree\crates\flowscale-gpu\src\lib.rs
+
+Algorithm : SHA256
+Hash      : 7364402CC0807EF07D33F327DE1FD5D443A6163201669E24F2B751F8A0FD39AC
+Path      : D:\flowscale\flowscale-hub\fgbench\baseline.json
+
+
+

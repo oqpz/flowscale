@@ -1,0 +1,30 @@
+Copy-Item : Access to the path 'D:\flowscale-ab\fgbench-tree\Cargo.toml' is denied.
+At D:\flowscale\flowscale-hub\fgbench.ps1:20 char:46
++ ... n "Cargo.toml", "Cargo.lock") { Copy-Item "$Source\$f" $tree -Force }
++                                     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : PermissionDenied: (D:\flowscale\Cargo.toml:FileInfo) [Copy-Item], UnauthorizedAccessExce 
+   ption
+    + FullyQualifiedErrorId : CopyFileInfoItemUnauthorizedAccessError,Microsoft.PowerShell.Commands.CopyItemCommand
+ 
+Copy-Item : Access to the path 'D:\flowscale-ab\fgbench-tree\Cargo.toml' is denied.
+At D:\flowscale\flowscale-hub\fgbench.ps1:20 char:46
++ ... n "Cargo.toml", "Cargo.lock") { Copy-Item "$Source\$f" $tree -Force }
++                                     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (:) [Copy-Item], UnauthorizedAccessException
+    + FullyQualifiedErrorId : System.UnauthorizedAccessException,Microsoft.PowerShell.Commands.CopyItemCommand
+ 
+Copy-Item : Access to the path 'D:\flowscale-ab\fgbench-tree\Cargo.lock' is denied.
+At D:\flowscale\flowscale-hub\fgbench.ps1:20 char:46
++ ... n "Cargo.toml", "Cargo.lock") { Copy-Item "$Source\$f" $tree -Force }
++                                     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : PermissionDenied: (D:\flowscale\Cargo.lock:FileInfo) [Copy-Item], UnauthorizedAccessExce 
+   ption
+    + FullyQualifiedErrorId : CopyFileInfoItemUnauthorizedAccessError,Microsoft.PowerShell.Commands.CopyItemCommand
+ 
+Copy-Item : Access to the path 'D:\flowscale-ab\fgbench-tree\Cargo.lock' is denied.
+At D:\flowscale\flowscale-hub\fgbench.ps1:20 char:46
++ ... n "Cargo.toml", "Cargo.lock") { Copy-Item "$Source\$f" $tree -Force }
++                                     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (:) [Copy-Item], UnauthorizedAccessException
+    + FullyQualifiedErrorId : System.UnauthorizedAccessException,Microsoft.PowerShell.Commands.CopyItemCommand
+ 

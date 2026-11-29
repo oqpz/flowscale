@@ -1,0 +1,187 @@
+   Compiling flowscale-overlay v0.1.0 (D:\unlossless scale\crates\flowscale-overlay)
+   Compiling flowscale-config v0.1.0 (D:\unlossless scale\crates\flowscale-config)
+   Compiling flowscale-capture v0.1.0 (D:\unlossless scale\crates\flowscale-capture)
+   Compiling flowscale-gpu v0.1.0 (D:\unlossless scale\crates\flowscale-gpu)
+   Compiling flowscale-core v0.1.0 (D:\unlossless scale\crates\flowscale-core)
+warning: function `finalize_last_present` is never used
+    --> crates\flowscale-core\src\lib.rs:1170:4
+     |
+1170 | fn finalize_last_present(
+     |    ^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused `Result` that must be used
+    --> crates\flowscale-core\src\lib.rs:1929:5
+     |
+1929 |     overlay.set_exclude_from_capture(producer.api() == CaptureApi::Dxgi);
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: this `Result` may be an `Err` variant, which should be handled
+     = note: `#[warn(unused_must_use)]` (part of `#[warn(unused)]`) on by default
+help: use `let _ = ...` to ignore the resulting value
+     |
+1929 |     let _ = overlay.set_exclude_from_capture(producer.api() == CaptureApi::Dxgi);
+     |     +++++++
+
+warning: unused `Result` that must be used
+    --> crates\flowscale-core\src\lib.rs:2123:17
+     |
+2123 |                 overlay.set_exclude_from_capture(producer.api() == CaptureApi::Dxgi);
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+     |
+2123 |                 let _ = overlay.set_exclude_from_capture(producer.api() == CaptureApi::Dxgi);
+     |                 +++++++
+
+warning: unused `Result` that must be used
+    --> crates\flowscale-core\src\lib.rs:2273:17
+     |
+2273 |                 overlay.set_exclude_from_capture(producer.api() == CaptureApi::Dxgi);
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+     |
+2273 |                 let _ = overlay.set_exclude_from_capture(producer.api() == CaptureApi::Dxgi);
+     |                 +++++++
+
+warning: unused `Result` that must be used
+    --> crates\flowscale-core\src\lib.rs:2328:21
+     |
+2328 |                     overlay.set_exclude_from_capture(producer.api() == CaptureApi::Dxgi);
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+     |
+2328 |                     let _ = overlay.set_exclude_from_capture(producer.api() == CaptureApi::Dxgi);
+     |                     +++++++
+
+warning: unused `Result` that must be used
+    --> crates\flowscale-core\src\lib.rs:2364:13
+     |
+2364 |             overlay.set_exclude_from_capture(producer.api() == CaptureApi::Dxgi);
+     |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+     |
+2364 |             let _ = overlay.set_exclude_from_capture(producer.api() == CaptureApi::Dxgi);
+     |             +++++++
+
+warning: `flowscale-core` (lib) generated 6 warnings
+warning: `flowscale-core` (lib test) generated 5 warnings (5 duplicates)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.32s
+     Running unittests src\lib.rs (target\debug\deps\flowscale_config-af8c3278929eb208.exe)
+
+running 28 tests
+test pacer::tests::advance_timestamp_without_sample_preserves_cadence_and_fg ... ok
+test pacer::tests::invalid_fixed_multiplier_never_emits_nan_frames ... ok
+test pacer::tests::qpc_capture_cadence_survives_an_idle_gap ... ok
+test pacer::tests::fixed_2x_plan_interval_preserves_real_frame_and_uniform_step_dt ... ok
+test pacer::tests::frametime_profiler_computes_one_percent_low_and_timings ... ok
+test pacer::tests::anchored_present_deadline_locks_to_capture_timestamp_and_balances_late_step0 ... ok
+test pacer::tests::pacing_frametime_tracks_tightening_cadence_faster_than_sma ... ok
+test pacer::tests::present_deadline_absorbs_sub_interval_jitter_without_drift_and_resets_on_stall ... ok
+test pacer::tests::rejected_timestamps_do_not_corrupt_the_next_interval ... ok
+test pacer::tests::stage2_expired_deadlines_skip_slots_without_short_catchup ... ok
+test pacer::tests::stage2_tracker_caps_untrusted_capacity ... ok
+test pacer::tests::tracker_adapts_to_persistent_slowdown_and_ignores_single_fast_burst ... ok
+test pacer::tests::tracker_ignores_submillisecond_clamped_bursts_and_requires_four_fast_outliers ... ok
+test pacer::tests::fixed_fractional_multiplier_uses_uniform_output_dt ... ok
+test tests::frametime_buffer_ini_input_is_bounded ... ok
+test tests::frametime_tracker_resets_on_large_spike ... ok
+test tests::interpolation_scheduler_fixed_and_adaptive ... ok
+test tests::custom_default_title_never_reserves_default_profile_id ... ok
+test tests::matches_profile_path_handles_globs_and_titles ... ok
+test tests::normalize_scale_factor_rules ... ok
+test tests::import_lossless_settings_xml_parses_hotkey_and_profiles ... ok
+test tests::queue_draining_controller_biases_toward_target ... ok
+test tests::parse_and_roundtrip_default_config_ini ... ok
+test tests::xml_import_ignores_nonfinite_frame_generation_values ... ok
+test tests::app_settings_json_roundtrip_and_default_profile ... ok
+test tests::missing_and_corrupt_settings_are_distinguished ... ok
+test tests::hybrid_pacer_waits_accurately ... ok
+test persistence::tests::replaces_existing_file_and_preserves_target_on_replace_failure ... ok
+
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (target\debug\deps\flowscale_core-73ab18415ec0e752.exe)
+
+running 29 tests
+test tests::committed_output_pacing_is_monotonic_across_late_step0_readiness ... ok
+test tests::cursor_fallback_uses_the_frame_being_presented ... ok
+test tests::dxgi_crop_maps_partial_client_to_the_output ... ok
+test tests::failed_render_session_publishes_error_and_finishes ... ok
+test tests::fixed_2x_pacer_preserves_real_frames_and_avoids_capture_wait_drift ... FAILED
+test tests::pre_resume_wgc_frames_are_rejected_even_when_popped_after_resume ... ok
+test tests::present_deadline_absorbs_jitter_without_catching_up_after_a_stall ... FAILED
+test tests::schedule_dt_never_slows_fixed_pacing_and_presented_fps_is_uniform ... ok
+test tests::stage2_fresh_capture_never_unpaces_an_old_real_output ... ok
+test tests::stage2_pipeline_invalidation_discards_incompatible_history_on_empty_polls ... ok
+test tests::stage2_worker_unwind_publishes_failure_and_finishes ... ok
+test tests::step_scheduling_never_drops_real_frame_and_skips_fg_on_multi_frame_gap ... ok
+test tests::vrr_and_vsync_cpu_pacer_and_post_present_deadline_update ... ok
+test tests::telemetry_json_roundtrip_and_game_profile_application ... ok
+test tests::pmv2_scope_restores_a_dpi_unaware_host_thread ... ok
+test tests::multi_display_clamping_and_enumeration_helpers ... ok
+test tests::c_abi_init_uninit_and_queries ... ok
+test tests::fixed_2x_hybrid_pacer_steady_output_intervals ... ok
+test tests::wait_for_fresh_or_deadline_wakes_early_on_frame_cv ... ok
+test tests::dxgi_profile_can_capture_on_a_cursor_free_fallback ... FAILED
+test tests::capture_producer_survives_dxgi_desktop_unavailable_and_resumes ... ok
+test tests::poll_or_wait_latest_preserves_discontinuity_and_superseded_across_empty_poll ... ok
+test tests::timeout_and_pointer_only_frame_keep_the_source_pair ... ok
+test tests::capture_producer_recycles_duplicates_and_tracks_superseded_count ... ok
+test tests::decoupled_capture_producer_and_one_percent_low_cadence ... ok
+test tests::cpu_pacer_target_avoids_double_wait_under_vsync_and_draws_hdr_fps ... ok
+test tests::live_session_temp_disables_when_unfocused_and_stops_on_destroy ... ok
+test tests::live_session_activate_toggle_and_uninit ... ok
+test tests::runtime_gpu_benchmark_runs ... ok
+
+failures:
+
+---- tests::fixed_2x_pacer_preserves_real_frames_and_avoids_capture_wait_drift stdout ----
+
+thread 'tests::fixed_2x_pacer_preserves_real_frames_and_avoids_capture_wait_drift' (25340) panicked at crates\flowscale-core\src\lib.rs:3443:13:
+assertion failed: (sleep0 - step0_grid).abs() < 1e-9
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::present_deadline_absorbs_jitter_without_catching_up_after_a_stall stdout ----
+
+thread 'tests::present_deadline_absorbs_jitter_without_catching_up_after_a_stall' (4252) panicked at crates\flowscale-core\src\lib.rs:3108:9:
+assertion `left == right` failed
+  left: 1.0333333333333332
+ right: 1.0166666666666666
+
+---- tests::dxgi_profile_can_capture_on_a_cursor_free_fallback stdout ----
+
+thread 'tests::dxgi_profile_can_capture_on_a_cursor_free_fallback' (28216) panicked at crates\flowscale-core\src\lib.rs:3021:14:
+fallback produced no frame
+
+
+failures:
+    tests::dxgi_profile_can_capture_on_a_cursor_free_fallback
+    tests::fixed_2x_pacer_preserves_real_frames_and_avoids_capture_wait_drift
+    tests::present_deadline_absorbs_jitter_without_catching_up_after_a_stall
+
+test result: FAILED. 26 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.28s
+
+error: test failed, to rerun pass `-p flowscale-core --lib`
+   Doc-tests flowscale_config
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests flowscale_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: 1 target failed:
+    `-p flowscale-core --lib`

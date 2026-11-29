@@ -1,0 +1,1 @@
+﻿label=dbg-plane source=D:\flowscale interp_hash=5673E5F27A4E stamp=20261126-010727

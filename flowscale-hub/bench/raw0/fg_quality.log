@@ -1,0 +1,41 @@
+   Compiling flowscale-bench v0.1.0 (C:\Users\garvana\.gemini\antigravity\brain\43b60308-de5a-4932-877d-d00c49b52dd0\scratch\flowscale-bench)
+    Finished `release` profile [optimized] target(s) in 1.26s
+     Running `target\release\fg_quality.exe`
+config      px/f |   scene hud_box hud_panel crosshair   (PSNR dB vs true midpoint; 8 samples)
+repeat         8 |   15.05   99.00     23.23     15.00
+crossfade      8 |   17.06   99.00     25.25     17.15
+b100           8 |   26.92   55.46     22.10     20.98
+b50            8 |   27.19   74.92     22.88     22.08
+b25            8 |   25.60   80.35     21.24     21.30
+perf25         8 |   25.71   80.48     21.37     21.36
+low25          8 |   17.68   70.38     25.36     17.35
+repeat        16 |   13.40   99.00     21.07     13.63
+crossfade     16 |   15.19   99.00     22.77     15.45
+b100          16 |   22.93   45.81     18.95     19.06
+b50           16 |   24.12   57.49     18.97     21.18
+b25           16 |   20.48   55.98     17.76     18.45
+perf25        16 |   20.56   55.87     17.81     18.92
+low25         16 |   15.39   65.14     22.75     15.63
+repeat        48 |   11.44   99.00     19.08     12.21
+crossfade     48 |   12.71   99.00     20.32     13.61
+b100          48 |   15.17   53.99     16.55     16.10
+b50           48 |   15.22   59.83     16.22     16.28
+b25           48 |   15.24   61.45     15.89     15.76
+perf25        48 |   15.26   56.61     15.95     15.65
+low25         48 |   12.65   69.35     20.23     13.59
+repeat         3 |       -       -         -         -      23.53
+crossfade      3 |       -       -         -         -      26.75
+b100           3 |       -       -         -         -      32.41
+b50            3 |       -       -         -         -      31.70
+b25            3 |       -       -         -         -      31.31
+perf25         3 |       -       -         -         -      31.66
+low25          3 |       -       -         -         -      31.93
+
+overall    |   scene hud_box hud_panel crosshair hud_slight
+repeat     |   13.05   99.00     20.81     13.47      23.53
+crossfade  |   14.62   99.00     22.33     15.16      26.75
+b100       |   19.03   49.57     18.64     18.25      32.41
+b50        |   19.23   60.22     18.57     19.04      31.70
+b25        |   18.58   59.65     17.78     17.93      31.31
+perf25     |   18.61   57.98     17.85     18.01      31.66
+low25      |   14.76   67.66     22.29     15.25      31.93

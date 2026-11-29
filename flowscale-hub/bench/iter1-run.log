@@ -1,0 +1,56 @@
+=== clippy ===
+=== test ===
+=== gpu ===
+=== bench ===
+=== probe ===
+=== fg_quality ===
+{
+    "stamp":  "20261121-193019",
+    "fail":  [
+
+             ],
+    "gpu_ms":  1.497,
+    "bench_src_fps":  58.3,
+    "probe":  {
+                  "Default-lat1-wait(16)":  3613.1,
+                  "Default-lat2-wait(16)":  1833.4,
+                  "Default-lat1-no_wait":  1734.5,
+                  "Off-lat1-wait(16)":  3115,
+                  "Off-lat2-wait(16)":  1716.5,
+                  "Off-lat1-no_wait":  3475.4
+              },
+    "psnr":  {
+                 "scene":  19.23,
+                 "hud_box":  60.22,
+                 "hud_panel":  18.57,
+                 "crosshair":  19.04,
+                 "hud_slight":  31.7
+             },
+    "task4":  {
+                  "71-dxgi":  {
+                                  "fps":  141.99,
+                                  "p99_ms":  7.143,
+                                  "hitches":  0,
+                                  "superseded":  0
+                              },
+                  "71-wgc":  {
+                                 "fps":  142.01,
+                                 "p99_ms":  7.761,
+                                 "hitches":  9,
+                                 "superseded":  0
+                             },
+                  "60-dxgi":  {
+                                  "fps":  119.99,
+                                  "p99_ms":  8.544,
+                                  "hitches":  1,
+                                  "superseded":  0
+                              },
+                  "60-wgc":  {
+                                 "fps":  120,
+                                 "p99_ms":  9.855,
+                                 "hitches":  5,
+                                 "superseded":  0
+                             }
+              }
+}
+PASS vs baseline

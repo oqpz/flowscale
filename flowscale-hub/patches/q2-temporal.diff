@@ -1,0 +1,492 @@
+diff --git a/crates/flowscale-gpu/src/lib.rs b/crates/flowscale-gpu/src/lib.rs
+--- a/crates/flowscale-gpu/src/lib.rs
++++ b/crates/flowscale-gpu/src/lib.rs
+@@ -1298,8 +1298,7 @@
+     }
+ }
+ 
+-/// Low-end search radius: below 5 `dispatch_motion_est` skips the luma + coarse pyramid passes,
+-/// running 2 dispatches (fine + smooth) instead of 4. Loses large-shift (> radius) recovery.
++/// Low-end radius: use fine + smooth in steady state, with a wide seed pass on the first pair.
+ pub const LOW_END_SEARCH_RADIUS: i32 = 4;
+ 
+ /// Median GPU ms per generated frame for one FG configuration.
+@@ -1550,6 +1549,13 @@
+     }
+ }
+ 
++struct MotionHistory {
++    frame: ID3D11ShaderResourceView,
++    size: [u32; 2],
++    radius: i32,
++    acquired_low: bool,
++}
++
+ /// Compiled clean-room D3D11 compute pipeline for spatial upscaling & optical-flow interpolation.
+ pub struct ComputePipeline {
+     cs_nearest: ID3D11ComputeShader,
+@@ -1567,12 +1573,12 @@
+     cs_motion_smooth: ID3D11ComputeShader,
+     cs_frame_interp: ID3D11ComputeShader,
+     projected_flow: Option<(ID3D11ShaderResourceView, ID3D11UnorderedAccessView, ID3D11Buffer)>,
+-    /// False after a radius<5 (low-end, no pyramid) motion search: its vectors are too short for
+-    /// midpoint projection to pay for its cost on the budget rung.
++    /// Keep midpoint projection off on the low-end budget rung.
+     projection_motion: AtomicBool,
+     cs_sdr_to_scrgb: ID3D11ComputeShader,
+     upscale_cb: ID3D11Buffer,
+     motion_cb: ID3D11Buffer,
++    motion_history: Mutex<Option<MotionHistory>>,
+     interp_cb: ID3D11Buffer,
+     linear_clamp: ID3D11SamplerState,
+     luma_srv: ID3D11ShaderResourceView,
+@@ -1692,6 +1698,7 @@
+             cs_sdr_to_scrgb: ctx.create_compute_shader(SDR_TO_SCRGB_DXBC)?,
+             upscale_cb: ctx.create_constant_buffer::<UpscaleParams>()?,
+             motion_cb: ctx.create_constant_buffer::<MotionParams>()?,
++            motion_history: Mutex::new(None),
+             interp_cb: ctx.create_constant_buffer::<InterpParams>()?,
+             linear_clamp: ctx.create_linear_clamp_sampler()?,
+             emulate_repeat: emulate_igpu_repeat(std::env::var("FLOWSCALE_EMULATE_IGPU").ok().as_deref()),
+@@ -1872,6 +1879,13 @@
+     ) -> Result<(), GpuError> {
+         let clamped_radius = search_radius.clamp(1, 16);
+         let coarse_stride: u32 = if clamped_radius >= 8 { 2 } else { 3 };
++        let mut history = self.motion_history.lock().unwrap();
++        // Capture creates a fresh SRV for each accepted frame, including pooled textures.
++        let previous = history.take().filter(|last| {
++            last.frame == *prev_srv && last.size == [w, h] && last.radius == clamped_radius
++        });
++        let use_history = previous.is_some();
++        let use_low_seed = previous.is_some_and(|last| last.acquired_low);
+ 
+         {
+             let mut ring = self.timer_ring.lock().unwrap();
+@@ -1884,7 +1898,9 @@
+ 
+         let use_pyramid = clamped_radius >= 5;
+         self.projection_motion.store(use_pyramid, Ordering::Relaxed);
+-        if use_pyramid {
++        // Keep radius-4 output on the first pair; save wide seeds for its successor.
++        let acquire_low = !use_pyramid && !use_history;
++        if use_pyramid || acquire_low {
+             let luma_params = MotionParams {
+                 frame_size: [w, h],
+                 flow_size: [self.luma_width, self.luma_height],
+@@ -1940,7 +1956,9 @@
+             flow_size: [self.flow_width, self.flow_height],
+             search_radius: clamped_radius,
+             block_radius: 2,
+-            pass_mode: if use_pyramid { 1 } else { 2 },
++            pass_mode: (if use_pyramid { 1 } else { 2 })
++                | (u32::from(use_history) << 2)
++                | (u32::from(use_low_seed) << 3),
+             coarse_stride,
+         };
+         ctx.update_constant_buffer(&self.motion_cb, &fine_params)?;
+@@ -1953,11 +1971,11 @@
+                 Some(&[
+                     Some(prev_srv.clone()),
+                     Some(curr_srv.clone()),
+-                    if use_pyramid {
+-                        Some(self.coarse_motion_srv.clone())
+-                    } else {
+-                        None
+-                    },
++                    (use_pyramid || use_low_seed).then(|| self.coarse_motion_srv.clone()),
++                    None,
++                    // The fine pass writes the raw field, leaving the last smoothed field readable.
++                    use_history.then(|| self.motion_srv.clone()),
++                    use_history.then(|| self.occlusion_srv.clone()),
+                 ]),
+             );
+             let raw_uavs = [
+@@ -1970,12 +1988,18 @@
+             self.dispatch_fg(ctx, self.flow_width.div_ceil(8), self.flow_height.div_ceil(8));
+ 
+             ctx.context
+-                .CSSetShaderResources(0, Some(&[None, None, None, None]));
++                .CSSetShaderResources(0, Some(&[None, None, None, None, None, None]));
+             let null_uavs = [None, None];
+             ctx.context
+                 .CSSetUnorderedAccessViews(0, 2, Some(null_uavs.as_ptr()), None);
+         }
+         self.dispatch_motion_smooth(ctx, prev_srv, curr_srv)?;
++        *history = Some(MotionHistory {
++            frame: curr_srv.clone(),
++            size: [w, h],
++            radius: clamped_radius,
++            acquired_low: acquire_low,
++        });
+         {
+             let ring = self.timer_ring.lock().unwrap();
+             if ring.slots[ring.write_idx].active { unsafe { ctx.context.End(&ring.slots[ring.write_idx].motion_end) }; }
+diff --git a/crates/flowscale-gpu/src/stage2_tests.rs b/crates/flowscale-gpu/src/stage2_tests.rs
+--- a/crates/flowscale-gpu/src/stage2_tests.rs
++++ b/crates/flowscale-gpu/src/stage2_tests.rs
+@@ -126,6 +126,34 @@
+         }
+     }
+     assert!(failures.is_empty(), "low-end single-pass motion worse than Balanced: {failures:?}");
++}
++
++#[test]
++fn low_end_temporal_history_tracks_pan_beyond_local_radius() {
++    let ctx = D3d11Context::new(0).expect("hardware GPU required");
++    let (w, h) = (384, 320);
++    let pipeline = ComputePipeline::new_with_flow_scale(&ctx, w, h, 25).unwrap();
++    let frames = [0.0, 40.0, 80.0].map(|dx| upload(&ctx, w, h, &image(w, h, dx, 0.0, 0.0)));
++    for pair in frames.windows(2) {
++        pipeline.dispatch_motion_est(&ctx, &pair[0], &pair[1], w, h, LOW_END_SEARCH_RADIUS).unwrap();
++    }
++    let count_correct = || {
++        let vectors: Vec<[f32; 2]> = read(&ctx, &pipeline.motion_tex);
++        let mut correct = 0;
++        let mut total = 0;
++        for y in 1..pipeline.flow_height - 1 {
++            for x in 1..pipeline.flow_width - 4 {
++                let [dx, dy] = vectors[(y * pipeline.flow_width + x) as usize];
++                correct += usize::from((dx - 40.0).hypot(dy) <= 0.5);
++                total += 1;
++            }
++        }
++        (correct, total)
++    };
++    let (warm, total) = count_correct();
++    pipeline.dispatch_motion_est(&ctx, &frames[1], &frames[2], w, h, LOW_END_SEARCH_RADIUS).unwrap();
++    let (cold, _) = count_correct();
++    assert!(warm * 100 >= total * 95 && cold == 0, "40 px pan: {warm}/{total} warm, {cold}/{total} cold");
+ }
+ 
+ #[test]
+diff --git a/crates/flowscale-gpu/shaders/motion_est.hlsl b/crates/flowscale-gpu/shaders/motion_est.hlsl
+--- a/crates/flowscale-gpu/shaders/motion_est.hlsl
++++ b/crates/flowscale-gpu/shaders/motion_est.hlsl
+@@ -5,7 +5,7 @@
+     uint2 FlowSize;
+     int SearchRadius;
+     uint BlockRadius;
+-    uint PassMode;     // 0 = coarse pyramid pass, 1 = fine refinement + occlusion
++    uint PassMode;     // Low two bits: coarse, pyramid fine, or low fine. Bits 2/3: history/low seed.
+     uint CoarseStride; // pixel stride for coarse pass
+ };
+ 
+@@ -13,6 +13,8 @@
+ Texture2D<float4> CurrFrame : register(t1);
+ Texture2D<float4> CoarseMotion : register(t2);
+ Texture2D<float2> LumaPair : register(t3);
++Texture2D<float2> PreviousMotion : register(t4);
++Texture2D<float> PreviousOcclusion : register(t5);
+ SamplerState LinearClamp : register(s0);
+ RWTexture2D<float2> MotionVectors : register(u0);
+ RWTexture2D<float> OcclusionMask : register(u1);
+@@ -194,10 +196,12 @@
+     bool valid = tid.x < FlowSize.x && tid.y < FlowSize.y;
+ 
+     bool isCoarse = (mode == 0u);
+-    bool usePyramidSeed = (mode == 1u);
++    bool usePyramidSeed = ((mode & 3u) == 1u);
++    bool useHistory = ((mode & 4u) != 0u);
++    bool useLowSeed = ((mode & 8u) != 0u);
+     int stride = isCoarse ? max(1, (int)CoarseStride) : 1;
+     int patchStep = isCoarse ? max(1, stride >> 1) : 1;
+-    int searchRad = (mode == 1u) ? min(radius, 8) : radius;
++    int searchRad = usePyramidSeed ? min(radius, 8) : radius;
+ 
+     uint2 firstFlow = groupId.xy * FLOW_GROUP_SIZE;
+     uint2 lastFlow = min(firstFlow + FLOW_GROUP_SIZE - 1, FlowSize - 1);
+@@ -325,6 +329,12 @@
+         if (!valid)
+             return;
+ 
++        int2 wideRefined = WideSeeds[(groupThreadId.y >> 2) * 2 + (groupThreadId.x >> 2)];
++        if (radius < 5)
++        {
++            CoarseOutput[tid.xy] = float4(wideRefined, wideRefined);
++            return;
++        }
+         int2 center = int2((float2(tid.xy) + 0.5f) * float2(FrameSize) / float2(FlowSize));
+         CoarseRef ref = LoadCoarseRef(center, blockRadius, patchStep, true);
+         float bestCoarseSad = CoarseSad(ref, center, int2(0, 0), blockRadius, patchStep, true, false, tileMin, tileWidth, tileHeight);
+@@ -345,7 +355,6 @@
+                 float sad = CoarseSad(ref, center, offset, blockRadius, patchStep, true, false, tileMin, tileWidth, tileHeight);
+                 if (sad < bestSubSad) { bestSubSad = sad; coarseBest = offset; }
+             }
+-        int2 wideRefined = WideSeeds[(groupThreadId.y >> 2) * 2 + (groupThreadId.x >> 2)];
+         CoarseOutput[tid.xy] = float4(coarseBest, wideRefined);
+     }
+     else
+@@ -465,6 +474,25 @@
+                 }
+             }
+ 
++            if (useLowSeed && sad0 > 0.005f)
++            {
++                uint2 coarseDim;
++                CoarseMotion.GetDimensions(coarseDim.x, coarseDim.y);
++                int2 seed = int2(CoarseMotion.Load(int3(min(tid.xy >> 1, coarseDim - 1u), 0)).zw);
++                [loop] for (int y = -2; y <= 2; y += 2)
++                {
++                    [loop] for (int x = -2; x <= 2; x += 2)
++                    {
++                        int2 offset = seed + int2(x, y);
++                        if (any(abs(offset) > searchRad))
++                        {
++                            float sad = CoarseSad(ref, center, offset, blockRadius, 1, false, cached, tileMin, tileWidth, tileHeight);
++                            PushCandidate(offset, sad, cand0, sad0, cand1, sad1);
++                        }
++                    }
++                }
++            }
++
+             // Refine cand0 (and competitive cand1 in Balanced) with 5x5-span CoarseSad reusing register-cached Prev.
+             fineOffset = cand0;
+             for (int dy = -1; dy <= 1; ++dy)
+@@ -523,6 +551,52 @@
+                             fineOffset = offset;
+                         }
+                     }
++            }
++
++            if (useHistory && bestFineSad > 0.005f)
++            {
++                const int2 offsets[5] = { int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
++                int2 seed = fineOffset;
++                float seedSad = bestFineSad * 0.90f;
++                [loop] for (int i = 0; i < 5; ++i)
++                {
++                    int2 p = int2(tid.xy) + offsets[i];
++                    // Previous-pair occlusion rejects unreliable vectors, including across cuts.
++                    if (any(p < 0) || any(p >= int2(FlowSize)) || PreviousOcclusion.Load(int3(p, 0)) < 0.5f)
++                        continue;
++                    int2 candidate = int2(round(PreviousMotion.Load(int3(p, 0))));
++                    if (all(candidate == fineOffset) || all(candidate == seed))
++                        continue;
++                    float sad = CoarseSad(ref, center, candidate, blockRadius, 1, false, cached, tileMin, tileWidth, tileHeight);
++                    if (sad < seedSad)
++                    {
++                        seed = candidate;
++                        seedSad = sad;
++                        if (seedSad <= 0.005f)
++                            break;
++                    }
++                }
++                if (any(seed != fineOffset))
++                {
++                    fineOffset = seed;
++                    bestFineSad = seedSad;
++                    // Near-exact history already has an integer match.
++                    [loop] for (int y = -1; y <= 1 && seedSad > 0.005f; ++y)
++                    {
++                        [loop] for (int x = -1; x <= 1; ++x)
++                        {
++                            int2 candidate = seed + int2(x, y);
++                            if (x == 0 && y == 0)
++                                continue;
++                            float sad = CoarseSad(ref, center, candidate, blockRadius, 1, false, cached, tileMin, tileWidth, tileHeight);
++                            if (sad < bestFineSad)
++                            {
++                                fineOffset = candidate;
++                                bestFineSad = sad;
++                            }
++                        }
++                    }
++                }
+             }
+         }
+ 
+diff --git a/flowscale-bench/src/bin/fg_breakdown.rs b/flowscale-bench/src/bin/fg_breakdown.rs
+--- a/flowscale-bench/src/bin/fg_breakdown.rs
++++ b/flowscale-bench/src/bin/fg_breakdown.rs
+@@ -78,7 +78,7 @@
+             scene.render(f + 1.0, speed, &mut b);
+             scene.render(f + 0.5, speed, &mut truth);
+             let blend: Vec<u32> = a.iter().zip(&b).map(|(p, q)| {
+-                let m = |sh: u32| ((((p >> sh) & 0xff) + ((q >> sh) & 0xff) + 1) / 2) << sh;
++                let m = |sh: u32| (((p >> sh) & 0xff) + ((q >> sh) & 0xff)).div_ceil(2) << sh;
+                 0xff00_0000 | m(0) | m(8) | m(16)
+             }).collect();
+             let cf = scene_psnr(&blend, &truth);
+diff --git a/flowscale-bench/src/bin/fg_quality.rs b/flowscale-bench/src/bin/fg_quality.rs
+--- a/flowscale-bench/src/bin/fg_quality.rs
++++ b/flowscale-bench/src/bin/fg_quality.rs
+@@ -129,10 +129,14 @@
+             for speed in [8.0f32, -8.0, 16.0, -16.0, 48.0] {
+                 let mut a = vec![0u32; (W * H) as usize];
+                 let mut b = a.clone();
++                let mut previous = a.clone();
++                scene.render(9.0, f64::from(speed), &mut previous);
+                 scene.render(10.0, f64::from(speed), &mut a);
+                 scene.render(11.0, f64::from(speed), &mut b);
+                 let pipe = ComputePipeline::new_with_flow_scale(&ctx, W, H, flow).unwrap();
+-                pipe.dispatch_motion_est(&ctx, &up(&a), &up(&b), W, H, radius).unwrap();
++                let (sa, sb) = (up(&a), up(&b));
++                pipe.dispatch_motion_est(&ctx, &up(&previous), &sa, W, H, radius).unwrap();
++                pipe.dispatch_motion_est(&ctx, &sa, &sb, W, H, radius).unwrap();
+                 let (fw, fh) = (pipe.flow_width, pipe.flow_height);
+                 let mv = readback_f2(&ctx, &pipe.motion_tex, fw, fh);
+                 let (ex, ey) = (-speed, -speed / 4.0);
+@@ -153,9 +157,16 @@
+         }
+         return;
+     }
++    let pipelines: Vec<_> = configs.iter().map(|config| {
++        let (flow, radius) = match config.as_str() {
++            "b50" => (50, 8), "b25" => (25, 8), "perf25" => (25, 5), "low25" => (25, 4), _ => (100, 8),
++        };
++        (ComputePipeline::new_with_flow_scale(&ctx, W, H, flow).unwrap(), radius)
++    }).collect();
+     let regions: [(&str, Option<Rect>); 4] = [("scene", None), ("hud_box", Some(HUD_OPAQUE)), ("hud_panel", Some(HUD_PANEL)), ("crosshair", Some(CROSSHAIR))];
+     println!("{:<10} {:>5} | {:>7} {:>7} {:>9} {:>9}   (PSNR dB vs true midpoint; 8 samples)", "config", "px/f", "scene", "hud_box", "hud_panel", "crosshair");
+-    let mut rows: Vec<(String, f64, [(f64, f64); 4])> = Vec::new();
++    type RegionErrors = [(f64, f64); 4];
++    let mut rows: Vec<(String, f64, RegionErrors)> = Vec::new();
+     for speed in [8.0, 16.0, 48.0] {
+         let mut acc: Vec<(String, [(f64, f64); 4])> = Vec::new();
+         let mut add = |name: &str, out: &[u32], truth: &[u32]| {
+@@ -169,23 +180,22 @@
+             let f = 10.0 + s as f64 * 7.0;
+             let mut a = vec![0u32; (W * H) as usize];
+             let (mut b, mut truth) = (a.clone(), a.clone());
++            let mut previous = a.clone();
++            scene.render(f - 1.0, speed, &mut previous);
+             scene.render(f, speed, &mut a);
+             scene.render(f + 1.0, speed, &mut b);
+             scene.render(f + 0.5, speed, &mut truth);
+             let blend: Vec<u32> = a.iter().zip(&b).map(|(p, q)| {
+-                let m = |sh: u32| ((((p >> sh) & 0xff) + ((q >> sh) & 0xff) + 1) / 2) << sh;
++                let m = |sh: u32| (((p >> sh) & 0xff) + ((q >> sh) & 0xff)).div_ceil(2) << sh;
+                 0xff00_0000 | m(0) | m(8) | m(16)
+             }).collect();
+             add("repeat", &a, &truth);
+             add("crossfade", &blend, &truth);
+-            let (sa, sb) = (up(&a), up(&b));
+-            for c in &configs {
+-                let (flow, radius) = match c.as_str() {
+-                    "b50" => (50, 8), "b25" => (25, 8), "perf25" => (25, 5), "low25" => (25, 4), _ => (100, 8),
+-                };
+-                let pipe = ComputePipeline::new_with_flow_scale(&ctx, W, H, flow).unwrap();
++            let (sp, sa, sb) = (up(&previous), up(&a), up(&b));
++            for (c, (pipe, radius)) in configs.iter().zip(&pipelines) {
+                 let (out_tex, _, out_uav) = ctx.create_rw_texture(W, H, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+-                pipe.dispatch_motion_est(&ctx, &sa, &sb, W, H, radius).unwrap();
++                pipe.dispatch_motion_est(&ctx, &sp, &sa, W, H, *radius).unwrap();
++                pipe.dispatch_motion_est(&ctx, &sa, &sb, W, H, *radius).unwrap();
+                 pipe.dispatch_frame_interp_ex(&ctx, &sa, &sb, &out_uav, W, H, 0.5, 0.5).unwrap();
+                 let out = readback(&ctx, &out_tex);
+                 if s == 0 && std::env::var("DUMP").ok().as_deref() == Some(&format!("{c}:{speed}")) {
+@@ -212,23 +222,22 @@
+         let f = 10.0 + s as f64 * 7.0;
+         let mut a = vec![0u32; (W * H) as usize];
+         let (mut b, mut truth) = (a.clone(), a.clone());
++        let mut previous = a.clone();
++        scene.render_hud_slight(f - 1.0, 3.0, &mut previous);
+         scene.render_hud_slight(f, 3.0, &mut a);
+         scene.render_hud_slight(f + 1.0, 3.0, &mut b);
+         scene.render_hud_slight(f + 0.5, 3.0, &mut truth);
+         let blend: Vec<u32> = a.iter().zip(&b).map(|(p, q)| {
+-            let m = |sh: u32| ((((p >> sh) & 0xff) + ((q >> sh) & 0xff) + 1) / 2) << sh;
++            let m = |sh: u32| (((p >> sh) & 0xff) + ((q >> sh) & 0xff)).div_ceil(2) << sh;
+             0xff00_0000 | m(0) | m(8) | m(16)
+         }).collect();
+         add_slight("repeat", &a, &truth);
+         add_slight("crossfade", &blend, &truth);
+-        let (sa, sb) = (up(&a), up(&b));
+-        for c in &configs {
+-            let (flow, radius) = match c.as_str() {
+-                "b50" => (50, 8), "b25" => (25, 8), "perf25" => (25, 5), "low25" => (25, 4), _ => (100, 8),
+-            };
+-            let pipe = ComputePipeline::new_with_flow_scale(&ctx, W, H, flow).unwrap();
++        let (sp, sa, sb) = (up(&previous), up(&a), up(&b));
++        for (c, (pipe, radius)) in configs.iter().zip(&pipelines) {
+             let (out_tex, _, out_uav) = ctx.create_rw_texture(W, H, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+-            pipe.dispatch_motion_est(&ctx, &sa, &sb, W, H, radius).unwrap();
++            pipe.dispatch_motion_est(&ctx, &sp, &sa, W, H, *radius).unwrap();
++            pipe.dispatch_motion_est(&ctx, &sa, &sb, W, H, *radius).unwrap();
+             pipe.dispatch_frame_interp_ex(&ctx, &sa, &sb, &out_uav, W, H, 0.5, 0.5).unwrap();
+             let out = readback(&ctx, &out_tex);
+             add_slight(c, &out, &truth);
+diff --git a/flowscale-bench/src/bin/fg_real.rs b/flowscale-bench/src/bin/fg_real.rs
+--- a/flowscale-bench/src/bin/fg_real.rs
++++ b/flowscale-bench/src/bin/fg_real.rs
+@@ -73,7 +73,7 @@
+             .collect();
+         for (a, mid, b) in [(0, 1, 2), (1, 2, 3)] {
+             let (fa, fm, fb) = (&frames[a], &frames[mid], &frames[b]);
+-            let blend: Vec<u8> = fa.iter().zip(fb).map(|(p, q)| ((u16::from(*p) + u16::from(*q) + 1) / 2) as u8).collect();
++            let blend: Vec<u8> = fa.iter().zip(fb).map(|(p, q)| (u16::from(*p) + u16::from(*q)).div_ceil(2) as u8).collect();
+             add("repeat", sse(fa, fm));
+             add("crossfade", sse(&blend, fm));
+             let (sa, sb) = (up(fa), up(fb));
+diff --git a/flowscale-bench/src/bin/swapchain_probe.rs b/flowscale-bench/src/bin/swapchain_probe.rs
+--- a/flowscale-bench/src/bin/swapchain_probe.rs
++++ b/flowscale-bench/src/bin/swapchain_probe.rs
+@@ -57,7 +57,7 @@
+     let pipeline = ComputePipeline::new_with_flow_scale(&ctx, w, h, 50).unwrap();
+     let cfg = EngineConfig::default();
+     let fps_ov = FpsOverlay::from_config(&cfg.fps_counter).ok();
+-    println!("default flush={}, hdr={}", cfg.rendering.flush, false);
++    println!("default flush={}, hdr=false", cfg.rendering.flush);
+ 
+     for &(mode, lat, use_wait, label) in &[
+         (SyncMode::Default, 1u32, true,  "Default + lat=1 + wait(16)"),
+diff --git a/flowscale-bench/src/main.rs b/flowscale-bench/src/main.rs
+--- a/flowscale-bench/src/main.rs
++++ b/flowscale-bench/src/main.rs
+@@ -189,7 +189,7 @@
+             let in_hud = with_hud && (24..144).contains(&x) && (24..72).contains(&y);
+             let px = if in_hud {
+                 let border = x == 24 || x == 143 || y == 24 || y == 71;
+-                let bar = (x % 8 < 3) && (y >= 36 && y <= 58);
++                let bar = (x % 8 < 3) && (36..=58).contains(&y);
+                 if border {
+                     0xFF00_BF63
+                 } else if bar {
+diff --git a/flowscale-bench/src/scene.rs b/flowscale-bench/src/scene.rs
+--- a/flowscale-bench/src/scene.rs
++++ b/flowscale-bench/src/scene.rs
+@@ -74,13 +74,13 @@
+                 let px = wx.rem_euclid(period);
+                 if px < 72 {
+                     let t = self.tex[(y + 700) % TH * TW + (wx.rem_euclid(TW as i64) as usize + 1500) % TW];
+-                    let edge = px < 3 || px > 68;
++                    let edge = !(3..=68).contains(&px);
+                     out[y * W as usize + x] = if edge { 0xff10_1010 } else { 0xff00_0000 | (t & 0x00ff_ffff) | 0x0060_0000 };
+                 }
+             }
+         }
+         // HUD: opaque box with text bars.
+-        let text = |x: u32, y: u32| (x / 6 + (y / 10) * 7) % 5 != 0 && (x / 6) % 7 != 6 && (y % 20) < 12;
++        let text = |x: u32, y: u32| !(x / 6 + (y / 10) * 7).is_multiple_of(5) && (x / 6) % 7 != 6 && (y % 20) < 12;
+         fill(out, HUD_OPAQUE, |x, y, _| if text(x - HUD_OPAQUE.x, y - HUD_OPAQUE.y) && y > HUD_OPAQUE.y + 10 && y < HUD_OPAQUE.y + 80 && x > HUD_OPAQUE.x + 10 { 0xffe8_e8e8 } else { 0xff20_2028 });
+         // Translucent panel: 50% navy over the moving scene, white text on top.
+         fill(out, HUD_PANEL, |x, y, under| {
+@@ -107,10 +107,10 @@
+         for y in 0..H as usize {
+             let row = &self.tex[(y % TH) * TW..(y % TH + 1) * TW];
+             let orow = &mut out[y * W as usize..(y + 1) * W as usize];
+-            for x in 0..W as usize {
++            for (x, pixel) in orow.iter_mut().enumerate() {
+                 let x0 = (x as i64 + bx0).rem_euclid(TW as i64) as usize;
+                 let p0 = row[x0];
+-                orow[x] = if frac == 0.0 {
++                *pixel = if frac == 0.0 {
+                     p0
+                 } else {
+                     let p1 = row[(x0 + 1) % TW];
+@@ -157,13 +157,13 @@
+         &[(3., 1., 7., 1.), (7., 1., 9., 4.), (9., 4., 9., 14.), (9., 14., 7., 17.), (7., 17., 3., 17.), (3., 17., 1., 14.), (1., 14., 1., 4.), (1., 4., 3., 1.)], // 0
+     ];
+     let (ox, oy) = (px - (HUD_SLIGHT.x as f32 + 12.0), py - (HUD_SLIGHT.y as f32 + 10.0));
+-    if oy < -2.0 || oy > 21.0 || ox < -2.0 || ox > 96.0 {
++    if !(-2.0..=21.0).contains(&oy) || !(-2.0..=96.0).contains(&ox) {
+         return 0.0;
+     }
+     let mut d = 1e9f32;
+     for (i, segs) in GLYPHS.iter().enumerate() {
+         let gx = ox - i as f32 * 14.0;
+-        if gx < -2.5 || gx > 12.5 {
++        if !(-2.5..=12.5).contains(&gx) {
+             continue;
+         }
+         for &(ax, ay, bx, by) in *segs {

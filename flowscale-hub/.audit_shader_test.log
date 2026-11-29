@@ -1,0 +1,11 @@
+   Compiling flowscale-gpu v0.1.0 (D:\unlossless scale\crates\flowscale-gpu)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.01s
+     Running tests\shader_audit.rs (target\debug\deps\shader_audit-6b45c261b20da60a.exe)
+
+running 3 tests
+test hdr_overlay_preserves_exact_finite_black ... ok
+test anime4k_vrs_flag_reduces_restoration_iterations ... ok
+test upscale_kernels_preserve_negative_scrgb_channels ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
+

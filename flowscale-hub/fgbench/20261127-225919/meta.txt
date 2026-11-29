@@ -1,0 +1,1 @@
+﻿label=exp47-h22 source=D:\flowscale-ab\exp47 interp_hash=740CE2FA85F1 stamp=20261127-225919

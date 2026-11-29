@@ -1,0 +1,30 @@
+   Compiling flowscale-gpu v0.1.0 (D:\unlossless scale\crates\flowscale-gpu)
+error: failed to run custom build command for `flowscale-gpu v0.1.0 (D:\unlossless scale\crates\flowscale-gpu)`
+
+Caused by:
+  process didn't exit successfully: `D:\unlossless scale\target\release\build\flowscale-gpu-52898b635e90ddc3\build-script-build` (exit code: 101)
+  --- stdout
+  cargo:rerun-if-changed=build.rs
+  cargo:rerun-if-env-changed=FXC_PATH
+  cargo:rerun-if-changed=D:\unlossless scale\crates\flowscale-gpu\shaders\nearest.hlsl
+  cargo:rerun-if-changed=D:\unlossless scale\crates\flowscale-gpu\shaders\bilinear_sharp.hlsl
+  cargo:rerun-if-changed=D:\unlossless scale\crates\flowscale-gpu\shaders\bicubic_cas.hlsl
+  cargo:rerun-if-changed=D:\unlossless scale\crates\flowscale-gpu\shaders\spatial_easu.hlsl
+  cargo:rerun-if-changed=D:\unlossless scale\crates\flowscale-gpu\shaders\nis_sharpen.hlsl
+  cargo:rerun-if-changed=D:\unlossless scale\crates\flowscale-gpu\shaders\ls1_detail.hlsl
+  cargo:rerun-if-changed=D:\unlossless scale\crates\flowscale-gpu\shaders\anime4k_restore.hlsl
+  cargo:rerun-if-changed=D:\unlossless scale\crates\flowscale-gpu\shaders\sgsr_mobile.hlsl
+  cargo:rerun-if-changed=D:\unlossless scale\crates\flowscale-gpu\shaders\xbr_pixel.hlsl
+  cargo:rerun-if-changed=D:\unlossless scale\crates\flowscale-gpu\shaders\motion_est.hlsl
+
+  --- stderr
+
+  thread 'main' (33120) panicked at crates\flowscale-gpu\build.rs:84:13:
+  fxc failed for D:\unlossless scale\crates\flowscale-gpu\shaders\motion_est.hlsl:
+
+  D:\unlossless scale\crates\flowscale-gpu\shaders\motion_est.hlsl(181,5): error X3129: warning treated as error
+  D:\unlossless scale\crates\flowscale-gpu\shaders\motion_est.hlsl(181,5): error X4000: use of potentially uninitialized variable (WideSad)
+
+  compilation failed; no code produced
+
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

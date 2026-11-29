@@ -1,0 +1,326 @@
+diff --git a/crates/flowscale-gpu/shaders/global_motion.hlsl b/crates/flowscale-gpu/shaders/global_motion.hlsl
+--- a/crates/flowscale-gpu/shaders/global_motion.hlsl
++++ b/crates/flowscale-gpu/shaders/global_motion.hlsl
+@@ -17,8 +17,11 @@
+ Texture2D<float2> PreviousMotion : register(t2);
+ Texture2D<float2> LumaPair : register(t3); // quarter-res (prev, curr) luma: cache-friendly coarse search
+ SamplerState LinearClamp : register(s0);
+-// Row 0: camera; row 1: scroll. Coarse best, fine best, zero-motion cost, plain-history cost
+-// (cost << 15 | index), changed share, textured share of the changed, best vertical-only coarse (scroll).
++// Columns 0..3: coarse best, fine best, zero-motion cost, plain-history cost (camera).
++// Scores use bits 15..31 for cost and 0..14 for index. In the scroll row (y=1), column 1
++// uses bits 0..6 for the fine index and 7..14 for textured cost; column 3 holds the
++// textured still cost (high bits) and displaced sample count (low bits).
++// Scroll columns 4..6: changed share, displaced-texture share of changed, vertical-only coarse best.
+ RWTexture2D<uint> Votes : register(u0);
+ // (0, 0): camera (s, tx, ty, active). (1, 0): scroll layer (1 + changed share, tx, ty, w): w = 0 inactive,
+ // else 1 (tight), 2 (loose), or 3 (tight with sparse texture), plus the changed share.
+@@ -47,16 +50,22 @@
+ #define SCROLL_TALL 122u
+ #define SCROLL_FINE 98u // 9x9 around the coarse winner + 17 vertical (+-8: a whole 8 px coarse step) around the best vertical-only one
+ 
+-groupshared float4 SamplePosMv[SAMPLES];
++groupshared float4 SamplePosMv[SAMPLES]; // scroll reuses z for the displaced-texture flag
+ #define UNCHANGED -1e30f // scroll: an unchanged sample, not scored (FP16 scRGB luma can be negative)
+ groupshared float SamplePrev[SAMPLES];
+ groupshared uint ChangedCount;
+-groupshared uint ChangedTextured; // changed samples with texture: moving content, not a tint toggling in place
++groupshared uint ChangedTextured; // changed samples with displaced texture
+ groupshared uint StillCount; // unchanged samples with texture (flat ones are no evidence of standing still)
+ 
+ float Luma(float3 rgb)
+ {
+     return dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
++}
++
++uint DisplacedTap(float2 contrast)
++{
++    float delta = abs(contrast.y - contrast.x);
++    return delta > max(0.03f, 0.55f * max(abs(contrast.x), abs(contrast.y))) ? 1u : 0u;
+ }
+ 
+ // `luma`: quarter-res luma (coarse grid, 4 px steps); otherwise full-res colour (fine grid).
+@@ -81,6 +90,7 @@
+     {
+         uint2 p = uint2(0, 0);
+         float change = -1.0f;
++        float2 here = float2(0.0f, 0.0f);
+         [unroll] for (uint k = 0; k < (scroll ? 4u : 1u); ++k)
+         {
+             // Jittered strata (fixed hash) so a regular sample grid cannot lock onto a texture period.
+@@ -95,29 +105,43 @@
+             {
+                 change = abs(pair.x - pair.y);
+                 p = at;
++                here = pair;
+             }
+         }
+         uint2 cell = min(p * history / FrameSize, history - 1u);
+-        SamplePosMv[i] = float4(float2(p), scroll ? float2(0.0f, 0.0f) : PreviousMotion.Load(int3(cell, 0)));
+         bool moved = !scroll || change > 0.02f;
+-        SamplePrev[i] = !moved ? UNCHANGED : luma ? LumaPair.SampleLevel(LinearClamp, (float2(p) + 0.5f) / float2(FrameSize), 0).x
+-                                              : Luma(PrevFrame.Load(int3(p, 0)).rgb);
++        float2 uv = (float2(p) + 0.5f) / float2(FrameSize);
++        SamplePrev[i] = !moved ? UNCHANGED : luma ? (scroll ? here.x : LumaPair.SampleLevel(LinearClamp, uv, 0).x)
++            : Luma(PrevFrame.Load(int3(p, 0)).rgb);
++        uint movingTex = 0u;
+         if (scroll)
+         {
+-            float2 at = (float2(p) + 0.5f) / float2(FrameSize);
+-            float2 step = 4.0f / float2(FrameSize);
+-            float here = LumaPair.SampleLevel(LinearClamp, at, 0).x;
+-            float detail = abs(LumaPair.SampleLevel(LinearClamp, at + float2(step.x, 0.0f), 0).x - here)
+-                + abs(LumaPair.SampleLevel(LinearClamp, at + float2(0.0f, step.y), 0).x - here);
+             if (moved)
++                InterlockedAdd(ChangedCount, 1u);
++            if (!luma)
+             {
+-                InterlockedAdd(ChangedCount, 1u);
+-                if (detail > 0.03f)
+-                    InterlockedAdd(ChangedTextured, 1u);
++                float2 step = 4.0f / float2(FrameSize);
++                float2 dx = float2(step.x, 0.0f);
++                float2 dy = float2(0.0f, step.y);
++                float2 right = LumaPair.SampleLevel(LinearClamp, uv + dx, 0) - here;
++                float2 down = LumaPair.SampleLevel(LinearClamp, uv + dy, 0) - here;
++                if (moved)
++                {
++                    float2 left = LumaPair.SampleLevel(LinearClamp, uv - dx, 0) - here;
++                    float2 up = LumaPair.SampleLevel(LinearClamp, uv - dy, 0) - here;
++                    // Two taps must change contrast: a single crossing of a tint edge is not enough.
++                    uint taps = DisplacedTap(right) + DisplacedTap(down) + DisplacedTap(left) + DisplacedTap(up);
++                    if (taps >= 2u)
++                    {
++                        movingTex = 1u;
++                        InterlockedAdd(ChangedTextured, 1u);
++                    }
++                }
++                else if (abs(right.x) + abs(down.x) > 0.03f)
++                    InterlockedAdd(StillCount, 1u);
+             }
+-            else if (detail > 0.03f)
+-                InterlockedAdd(StillCount, 1u);
+-        }
++        }
++        SamplePosMv[i] = float4(float2(p), scroll ? float2(float(movingTex), 0.0f) : PreviousMotion.Load(int3(cell, 0)));
+     }
+     GroupMemoryBarrierWithGroupSync();
+ }
+@@ -127,36 +151,60 @@
+ #define SPLIT 8u
+ groupshared float PartSum[256];
+ groupshared uint PartCount[256];
+-
+-float Cost(float s, float2 t, bool luma, uint lane, bool live, bool scroll)
+-{
+-    float sum = 0.0f;
+-    uint count = 0u;
++groupshared float PartTexSum[256];
++groupshared uint PartTexCount[256];
++
++float Cost(float s, float2 t, bool luma, uint lane, bool live, bool scroll, out float texCost)
++{
++    bool textured = scroll && !luma;
++    float sum = 0.0f, texSum = 0.0f;
++    uint count = 0u, texCount = 0u;
+     float2 limit = float2(FrameSize) - 1.0f;
+     [loop] for (uint i = lane % SPLIT; live && i < SAMPLES; i += SPLIT)
+     {
+         float4 pm = SamplePosMv[i];
+         if (scroll && SamplePrev[i] == UNCHANGED)
+             continue;
+-        float2 q = pm.xy + s * pm.zw + t;
++        float2 q = scroll ? pm.xy + t : pm.xy + s * pm.zw + t;
+         if (any(q < 0.0f) || any(q > limit))
+             continue;
+         float2 uv = (q + 0.5f) / float2(FrameSize);
+         float curr = luma ? LumaPair.SampleLevel(LinearClamp, uv, 0).y : Luma(CurrFrame.SampleLevel(LinearClamp, uv, 0).rgb);
+-        sum += abs(curr - SamplePrev[i]);
++        float residual = abs(curr - SamplePrev[i]);
++        sum += residual;
+         count += 1u;
++        if (textured && pm.z != 0.0f)
++        {
++            texSum += residual;
++            texCount += 1u;
++        }
+     }
+     PartSum[lane] = sum;
+     PartCount[lane] = count;
++    if (textured)
++    {
++        PartTexSum[lane] = texSum;
++        PartTexCount[lane] = texCount;
++    }
+     GroupMemoryBarrierWithGroupSync();
+     uint first = lane - lane % SPLIT;
+     sum = 0.0f;
+     count = 0u;
++    texSum = 0.0f;
++    texCount = 0u;
+     [unroll] for (uint k = 0; k < SPLIT; ++k)
+     {
+         sum += PartSum[first + k];
+         count += PartCount[first + k];
+-    }
++        if (textured)
++        {
++            texSum += PartTexSum[first + k];
++            texCount += PartTexCount[first + k];
++        }
++    }
++    texCost = 1.0f;
++    if (textured && texCount >= max(16u, ChangedTextured / 4u))
++        texCost = texSum / float(texCount);
+     return count >= (scroll ? max(32u, ChangedCount / 4u) : SAMPLES / 4u) ? sum / float(count) : 1.0f;
+ }
+ 
+@@ -204,7 +252,8 @@
+     float s;
+     float2 t;
+     CoarseHypothesis(h, scroll, s, t);
+-    float cost = Cost(s, t, true, lane, live, scroll);
++    float unusedTexCost;
++    float cost = Cost(s, t, true, lane, live, scroll, unusedTexCost);
+     if (live && lane % SPLIT == 0u)
+     {
+         InterlockedMin(Votes[uint2(0, scroll ? 1u : 0u)], Pack(cost, h));
+@@ -228,15 +277,27 @@
+         t = float2(0.0f, 0.0f);
+     }
+     bool live = h < count + (scroll ? 1u : 2u);
+-    if (scroll && tid.x == 0u) // changed share of the informative samples; textured share of the changed; in 1/512
+-    {
+-        InterlockedMin(Votes[uint2(4, 1)], ChangedCount * SAMPLES / max(1u, ChangedCount + StillCount));
++    if (scroll && tid.x == 0u)
++    {
++        // Flat unchanged strata support stillness only when the textured evidence agrees.
++        float pStill = float(StillCount) / float(max(1u, ChangedTextured + StillCount));
++        float effStill = float(StillCount) + pStill * pStill * float(SAMPLES - ChangedCount - StillCount);
++        uint changedShare = (uint)(float(ChangedCount * SAMPLES) / max(1.0f, float(ChangedCount) + effStill) + 0.5f);
++        InterlockedMin(Votes[uint2(4, 1)], changedShare);
+         InterlockedMin(Votes[uint2(5, 1)], ChangedTextured * SAMPLES / max(1u, ChangedCount));
+     }
+-    float cost = Cost(s, t, false, lane, live, scroll);
++    float texCost;
++    float cost = Cost(s, t, false, lane, live, scroll, texCost);
+     uint slot = h < count ? 1u : h - count + 2u;
+     if (live && lane % SPLIT == 0u)
+-        InterlockedMin(Votes[uint2(slot, scroll ? 1u : 0u)], Pack(cost, h < count ? h : 0u));
++    {
++        uint index = h < count ? h : 0u;
++        if (scroll && h < count) // 98 hypotheses fit in bits 0..6.
++            index |= (uint)(saturate(texCost) * 255.0f + 0.5f) << 7;
++        InterlockedMin(Votes[uint2(slot, scroll ? 1u : 0u)], Pack(cost, index));
++        if (scroll && h == count)
++            InterlockedMin(Votes[uint2(3, 1)], Pack(texCost, ChangedTextured));
++    }
+ }
+ 
+ [numthreads(256, 1, 1)]
+@@ -893,9 +954,13 @@
+     // Scroll layer: tight = exact (scroll 0.1-0.2 of standing still). A fast scroll fits loosely (rows
+     // entering under the chrome and samples landing on it are outliers) but is still the layer's vector.
+     uint best = Votes[uint2(1, 1)];
+-    FineHypothesis(best & 32767u, true, s, t);
++    FineHypothesis(best & 127u, true, s, t);
+     float cost = float(best >> 15);
+     float still = float(Votes[uint2(2, 1)] >> 15);
++    float texCost = float((best >> 7) & 255u) / 255.0f;
++    uint texVote = Votes[uint2(3, 1)];
++    float texStill = float(texVote >> 15) / COST_SCALE;
++    uint texCount = texVote & 32767u;
+     // Scrolling content is textured where it changed; a highlight toggling between rows changes flat tint.
+     bool tight = cost < 0.3f * still;
+     // Large translucent panels leave many changed samples on smooth row fill even when the text aligns.
+@@ -907,9 +972,11 @@
+     bool wholeList = Votes[uint2(4, 1)] >= SAMPLES * 2u / 5u;
+     bool content = !sparse || (tight && textured >= SAMPLES * 3u / 8u)
+         || (wholeList && textured >= SAMPLES / 4u && cost < (tight ? 0.3f : 0.5f) * still);
+-    // x: 1 + changed share of the informative samples, whether or not a scroll fits (a still frame is
+-    // a paused scene under a menu); 0 = not measured.
+-    Model[uint2(1, 0)] = float4(1.0f + min(0.98f, float(Votes[uint2(4, 1)]) / float(SAMPLES)), t, cost >= 0.8f * still || !content ? 0.0f
+-        : (tight ? (sparse ? 3.0f : 1.0f) : 2.0f) + min(0.98f, float(Votes[uint2(4, 1)]) / float(SAMPLES)));
++    bool texFit = texCount >= 24u && texStill > 0.02f && texCost < (tight ? 0.5f : 0.65f) * texStill;
++    // x: 1 + changed share (with flat still strata weighted by textured evidence); 0 = not measured.
++    float changedShare = min(0.98f, float(Votes[uint2(4, 1)]) / float(SAMPLES));
++    float scrollWeight = cost >= 0.8f * still || !content || !texFit ? 0.0f
++        : (tight ? (sparse ? 3.0f : 1.0f) : 2.0f) + changedShare;
++    Model[uint2(1, 0)] = float4(1.0f + changedShare, t, scrollWeight);
+ }
+ 
+diff --git a/crates/flowscale-gpu/src/lib.rs b/crates/flowscale-gpu/src/lib.rs
+--- a/crates/flowscale-gpu/src/lib.rs
++++ b/crates/flowscale-gpu/src/lib.rs
+@@ -4291,6 +4291,71 @@
+     }
+ 
+     #[test]
++    fn hover_highlight_row_jump_on_near_flat_menu_crossfades_in_place() {
++        let Ok(ctx) = D3d11Context::new(0) else {
++            return;
++        };
++        const W: u32 = 512;
++        const H: u32 = 384;
++        const ROW: u32 = 24;
++        const TOP: u32 = 4 * ROW;
++        let pipeline = ComputePipeline::new_with_flow_scale(&ctx, W, H, 100).unwrap();
++        let frame = |hot: u32| -> Vec<u32> {
++            (0..W * H)
++                .map(|i| {
++                    let (x, y) = (i % W, i / W);
++                    let mut luma = 96 + ((x ^ (y * 3)) & 3);
++                    if (TOP..TOP + 6 * ROW).contains(&y) && (40..472).contains(&x) {
++                        let (row, ry) = ((y - TOP) / ROW, (y - TOP) % ROW);
++                        let tint = if row == hot { 60 } else { 20 };
++                        luma = (35 * luma + 65 * tint + 50) / 100;
++                        // Static glyphs have a different start and span in each row.
++                        let left = 64 + 11 * row;
++                        if (left..396 - 17 * row).contains(&x) && (6..18).contains(&ry) {
++                            let (gx, gy) = ((x - left) % 14, ry - 6);
++                            if gx < 8 && (gx < 2 || matches!(gy, 0 | 1 | 5 | 6) || (gx >= 6 && gy >= 6)) {
++                                luma = 225;
++                            }
++                        }
++                    }
++                    0xff00_0000 | (luma * 0x0001_0101)
++                })
++                .collect()
++        };
++        let upload = |pixels: &[u32]| {
++            let (tex, srv, _) = ctx.create_rw_texture(W, H, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
++            unsafe { ctx.context.UpdateSubresource(&tex, 0, None, pixels.as_ptr().cast(), W * 4, 0) };
++            srv
++        };
++        let (prev_pixels, curr_pixels) = (frame(2), frame(3));
++        let (older, prev, curr) = (upload(&prev_pixels), upload(&prev_pixels), upload(&curr_pixels));
++        pipeline.dispatch_motion_est(&ctx, &older, &prev, W, H, 8).unwrap();
++        pipeline.dispatch_motion_est(&ctx, &prev, &curr, W, H, 8).unwrap();
++
++        let model: ID3D11Texture2D =
++            unsafe { pipeline.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
++        let layers: Vec<[f32; 4]> = super::stage2_tests::read(&ctx, &model);
++        let layer = layers[1];
++        assert!(layer[0] > 1.0 && layer[0] < 1.25, "expected a mostly still menu: {layer:?}");
++        assert_eq!(layer[3], 0.0, "hover tint was classified as scroll: {layer:?}");
++
++        let (interp, _, uav) = ctx.create_rw_texture(W, H, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
++        pipeline.dispatch_frame_interp_ex(&ctx, &prev, &curr, &uav, W, H, 0.5, 0.5).unwrap();
++        let midpoint: Vec<[u8; 4]> = super::stage2_tests::read(&ctx, &interp);
++        let (mut se, mut count) = (0.0, 0);
++        for y in TOP + 2 * ROW..TOP + 4 * ROW {
++            for x in 40..472 {
++                let i = (y * W + x) as usize;
++                let fade = (f64::from(prev_pixels[i] as u8) + f64::from(curr_pixels[i] as u8)) / 2.0;
++                se += (f64::from(midpoint[i][0]) - fade).powi(2);
++                count += 1;
++            }
++        }
++        let psnr = 10.0 * (255.0f64.powi(2) / (se / f64::from(count)).max(1e-6)).log10();
++        assert!(psnr >= 33.0, "toggled band vs in-place crossfade: {psnr:.2} dB");
++    }
++
++    #[test]
+     #[ignore = "known issue: a flat interior gets zero vectors (aperture), 21.1 dB vs crossfade 18.8; see STATE C22"]
+     fn flat_icon_moving_on_still_screen_keeps_its_motion() {
+         use windows::Win32::Graphics::Direct3D11::{

@@ -1,7 +1,7 @@
 # FlowScale — Agent Guide
 
 Windows frame-generation + upscaling app. Rust workspace (`Cargo.toml`) + HLSL shaders + React/TS settings UI.
-Not a git repo. Live project state/bench refs: `flowscale-hub/STATE.md`.
+Git repo (baseline tag `c23-baseline`); work on `fix/*` / `feat/*` branches. Live project state/bench refs: `flowscale-hub/STATE.md`.
 
 ## Workspace map
 
@@ -46,7 +46,7 @@ npm --prefix apps/flowscale-ui run build                                        
 npm --prefix apps/flowscale-ui run dev                                            # browser preview (mock IPC)
 ```
 
-The Stop hook `.claude/hooks/verify-touched.mjs` runs `cargo check` / UI typecheck on touched areas automatically.
+Hooks: Stop runs `clippy -D warnings` (incl. `fxc /WX /O3` via build.rs) + UI `tsc --noEmit` on touched crates; the pre-commit gate (`.githooks/pre-commit`) also runs `cargo test --no-fail-fast`; `PreToolUse` `.claude/hooks/guard.mjs` blocks edits to baselines/bench scripts/hooks/settings and removal of `stage2_tests.rs` assertions. All exit 2 on failure.
 
 ## One-shot rules
 
@@ -65,4 +65,4 @@ Project skills in `.claude/skills/` load by path: `flowscale-engine-gpu` (core/c
 
 - Only Claude Code may modify files or run `cargo` / `tsc` builds inside `D:\flowscale`.
 - Codex and Antigravity are strictly read-only reviewers and planners unless the user explicitly reassigns them.
-- Cap `reason-network` exchanges to at most 1 review round-trip per task (`request -> review -> final fix`); never loop.
+- At most 1 external review round-trip per task (`request -> review -> final fix`); never loop.

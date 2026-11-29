@@ -1,0 +1,3 @@
+#!/bin/sh
+# Pre-commit gate: clippy -D warnings + cargo test --no-fail-fast on staged crates, tsc on staged UI.
+exec node "$(git rev-parse --show-toplevel)/.claude/hooks/verify-touched.mjs" --staged

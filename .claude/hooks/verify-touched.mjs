@@ -1,59 +1,49 @@
-// Stop hook: cargo check touched crates + UI typecheck. Silent exit 0 on pass; stderr + exit 2 on failure.
-// Change detection: `git status --porcelain`; when the project is not a git repo (D:\flowscale today),
-// fall back to files modified since the last passing run (stamp file). First run with no stamp just records it.
+// Verification gate. Silent exit 0 on pass; stderr + exit 2 on any failure (including git failure).
+//   Stop hook (no args): touched = `git status --porcelain --untracked-files=all`;
+//     runs `cargo clippy -p <crate> --all-targets -- -D warnings` (build.rs runs `fxc /WX /O3`) + UI `tsc --noEmit`.
+//   Pre-commit (`--staged`, via .githooks/pre-commit): touched = staged files; also runs `cargo test -p <crate> --no-fail-fast`.
+// A change to the root Cargo.toml / Cargo.lock counts as touching every crate.
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { join, relative, sep } from "node:path";
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import { homedir } from "node:os";
 
 const root = process.env.CLAUDE_PROJECT_DIR || process.cwd();
 const UI = "apps/flowscale-ui";
-const stamp = join(root, ".claude", "hooks", ".verify-stamp");
-const SKIP = new Set(["target", "node_modules", "dist", ".git"]);
+const staged = process.argv.includes("--staged");
 
-function gitChanged() {
-  try {
-    const out = execFileSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-    return out.split("\n").filter(Boolean).map((l) => l.slice(3).split(" -> ").pop().replace(/"/g, ""));
-  } catch {
-    return null; // git missing or not a repo
-  }
+function fail(msg) { process.stderr.write(msg); process.exit(2); }
+
+let changed;
+try {
+  const args = staged ? ["diff", "--cached", "--name-only", "-z"] : ["status", "--porcelain", "--untracked-files=all", "-z"];
+  const out = execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const parts = out.split("\0").filter(Boolean);
+  // porcelain -z: "XY path", renames add the source path as the next entry (no XY prefix).
+  changed = staged ? parts : parts.filter((p) => /^.. /.test(p)).map((p) => p.slice(3));
+} catch (e) {
+  fail(`## verify-touched: git failed, cannot resolve touched files\n${e.stderr || e.message}`);
 }
 
-function mtimeChanged() {
-  if (!existsSync(stamp)) return null;
-  const since = statSync(stamp).mtimeMs;
-  const hits = [];
-  const walk = (dir) => {
-    for (const e of readdirSync(dir, { withFileTypes: true })) {
-      if (SKIP.has(e.name)) continue;
-      const p = join(dir, e.name);
-      if (e.isDirectory()) walk(p);
-      else if (statSync(p).mtimeMs > since) hits.push(relative(root, p).split(sep).join("/"));
-    }
-  };
-  for (const d of ["crates", UI]) if (existsSync(join(root, d))) walk(join(root, d));
-  return hits;
-}
-
-const usingGit = gitChanged();
-const changed = usingGit ?? mtimeChanged();
-if (changed === null) { writeFileSync(stamp, ""); process.exit(0); }
-
-const crates = [...new Set(changed.map((f) => f.match(/^crates\/([^/]+)\//)?.[1]).filter(Boolean))];
+const allCrates = readdirSync(join(root, "crates")).filter((c) => existsSync(join(root, "crates", c, "Cargo.toml")));
+const workspaceTouched = changed.some((f) => f === "Cargo.toml" || f === "Cargo.lock");
+const crates = workspaceTouched ? allCrates
+  : [...new Set(changed.map((f) => f.match(/^crates\/([^/]+)\//)?.[1]).filter((c) => c && allCrates.includes(c)))];
 const uiTouched = changed.some((f) => f.startsWith(UI + "/") && !/\/(node_modules|dist)\//.test(f));
-if (!crates.length && !uiTouched) { if (!usingGit) writeFileSync(stamp, ""); process.exit(0); }
+if (!crates.length && !uiTouched) process.exit(0);
 
 const env = { ...process.env, PATH: join(homedir(), ".cargo", "bin") + (process.platform === "win32" ? ";" : ":") + process.env.PATH };
 const failures = [];
 const run = (label, cmd, args) => {
   const r = spawnSync(cmd, args, { cwd: root, env, encoding: "utf8", maxBuffer: 64 << 20 });
-  if (r.status !== 0) failures.push(`## ${label} failed\n${r.error ? r.error.message : ""}${r.stdout}${r.stderr}`);
+  if (r.status !== 0) failures.push(`## ${label} failed (exit ${r.status})\n${r.error ? r.error.message : ""}${r.stdout}${r.stderr}`);
 };
 
-for (const c of crates) if (existsSync(join(root, "crates", c, "Cargo.toml"))) run(`cargo check -p ${c}`, "cargo", ["check", "-p", c, "--all-targets", "--quiet"]);
+for (const c of crates) {
+  run(`cargo clippy -p ${c}`, "cargo", ["clippy", "-p", c, "--all-targets", "--quiet", "--", "-D", "warnings"]);
+  if (staged) run(`cargo test -p ${c}`, "cargo", ["test", "-p", c, "--no-fail-fast"]);
+}
 if (uiTouched) run("UI typecheck", process.execPath, [join(root, UI, "node_modules/typescript/bin/tsc"), "-p", join(root, UI), "--noEmit"]);
 
-if (failures.length) { process.stderr.write(failures.join("\n\n")); process.exit(2); }
-if (!usingGit) writeFileSync(stamp, "");
+if (failures.length) fail(failures.join("\n\n"));
 process.exit(0);

@@ -2,7 +2,7 @@
 
 - **Stack:** FlowScale (`flowscale.exe`, Rust/HLSL, `flowscale-hub/*.ps1`)
 - **Verify & Bench:** `flowscale-hub/verify.ps1`; full gate `flowscale-hub/loop.ps1` (`-Baseline` / `-Quick`) vs `bench/baseline.json`; `fg_quality.exe`, `fg_session_sim --attach simflick`, `flowscale.exe --bench`.
-- **Roles:** Claude codes; Codex (`gpt-6.2-sol medium`, prompt via stdin, writes patches only to `flowscale-hub/patches/`) bug-hunts; **NO Gemini**.
+- **Roles:** Claude codes; Codex (`gpt-6.2-sol medium`) and Antigravity are read-only reviewers (patches only to `flowscale-hub/patches/`); no automated `quota_resume.ps1` / reason-network orchestration.
 - **Locked Rules:** Never print API keys; stop `flowscale.exe` before tests/builds; zero compiler warnings; keep F9 dump hotkey (`FLOWSCALE_FRAME_DUMP_DIR`).
 - **Latest Shipped (C17, 2026-11-23):** `global_motion.hlsl` (`s` geometric `0.3..16`); flick b100 `28.26 -> 29.64 dB`, avatar `26.31 dB`; ref `20261123-162935`; `simflick` pacing clean.
 - **Recent History:** Low-end iGPU ladder + perf passes + C11–C16 shipped (reports in `flowscale-hub/OVERNIGHT_REPORT.md`, `OVERNIGHT_REPORT_2.md`, `lowend_bench.md`, `dxgi_bench.md`; snapshots in `D:/flowscale-snapshots/`).

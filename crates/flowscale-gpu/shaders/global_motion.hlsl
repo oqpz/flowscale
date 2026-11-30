@@ -314,14 +314,14 @@ void scroll_coarse(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
 [numthreads(256, 1, 1)]
 void scroll_fine(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupIndex) { Fine(tid, lane, true); }
 
-// Plane model: a homography q = H p fitted from scratch each pair (no motion history), coarse to fine on
+// Plane model: a homography q = H p fitted coarse to fine on
 // box-filtered luma (1/16 -> 1/8 -> 1/4) with robust Gauss-Newton. Periodic texture (stud floors) aliases
 // block matching even at moderate speeds; one perspective map of the whole ground plane does not.
 // Parameters are in normalised coordinates n = (p - centre) / (width / 2):
 // X = (1 + h0) n.x + h1 n.y + h2, Y = h3 n.x + (1 + h4) n.y + h5, Z = h6 n.x + h7 n.y + 1.
 #define PLANE_STARTS 31u    // 3x3 translations (+-24 px), the coarse field's near and wide vectors on a 3x3 grid, 3 history starts, 1 from 1/32
 #define HIST_FIRST 27u     // PlaneCandidates rows of the history starts (plane_history)
-#define PLANE_PYR32 30u    // row of the standing-still start that descends from 1/32 (plane_fit_pyr32)
+#define PLANE_PYR32 30u    // row of the standing-still start that descends from 1/32 (plane_fit)
 #define HIST_LAST 31u      // row of the last pair's map (plane_history)
 #define HIST_SCAN 32u      // rows of the scanned scales (plane_history_scan), one per lane of a group
 #define PLANE_DELTA 0.06f   // Huber threshold (luma)
@@ -330,7 +330,7 @@ groupshared float PlaneH[8];
 groupshared float PlaneRed[9 * PLANE_THREADS];
 groupshared float PlaneSum[45];
 
-// `pyr32` (compile-time): level 3 exists (1/32); without it PlaneLuma32 stays unbound.
+// Level 3 is used only by the 1/32 start.
 float2 PlaneSample(uint level, float2 fullPos, bool pyr32)
 {
     uint2 size;
@@ -572,7 +572,9 @@ void PlaneFit(uint3 gid, uint lane, bool near, bool scan, bool pyr32)
         PlaneH[lane] = lane == 2u ? start.x / k : lane == 5u ? start.y / k : 0.0f;
     // History starts: the last pair's map rescaled (scan), or the r-th best scanned scale refined in full.
     // Without a last map they fit standing still and are not used.
-    bool unused = PlaneCandidates[uint2(2, HIST_LAST)].w < 0.5f;
+    bool unused = false;
+    [branch] if (scan || gid.x >= HIST_FIRST)
+        unused = PlaneCandidates[uint2(2, HIST_LAST)].w < 0.5f;
     uint row = scan ? HIST_SCAN + gid.x : pyr32 ? PLANE_PYR32 : gid.x;
     if (scan)
     {
@@ -702,15 +704,17 @@ void PlaneFit(uint3 gid, uint lane, bool near, bool scan, bool pyr32)
 }
 
 [numthreads(PLANE_THREADS, 1, 1)]
-void plane_fit(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) { PlaneFit(gid, lane, false, false, false); }
+void plane_fit(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    // The last group runs the 1/32 standing-still start alongside the 27 independent starts.
+    bool pyr32 = gid.x == HIST_FIRST;
+    bool near = gid.x >= 9u && !pyr32;
+    PlaneFit(pyr32 ? uint3(4, 0, 0) : gid, lane, near, false, pyr32);
+}
 
-// One group: the standing-still start (gid 4 of the 3x3 translations) from 1/32, into row PLANE_PYR32.
+// Only the history-dependent starts run after the scale scan.
 [numthreads(PLANE_THREADS, 1, 1)]
-void plane_fit_pyr32(uint lane : SV_GroupIndex) { PlaneFit(uint3(4, 0, 0), lane, false, false, true); }
-
-// Coarse-field starts: groups 9.. of the candidate list.
-[numthreads(PLANE_THREADS, 1, 1)]
-void plane_fit_near(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) { PlaneFit(gid + uint3(9, 0, 0), lane, true, false, false); }
+void plane_fit_near(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) { PlaneFit(gid + uint3(HIST_FIRST, 0, 0), lane, true, false, false); }
 
 // History starts: one homography fitted to the last pair's motion field (4-point RANSAC, then least
 // squares on its inliers), rescaled. A flick reaches its peak within a frame or two: the turn part of the

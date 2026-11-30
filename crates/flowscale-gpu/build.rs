@@ -78,7 +78,6 @@ fn main() {
                 ("global_motion_plane_pyramid16", "plane_pyramid16"),
                 ("global_motion_plane_pyramid32", "plane_pyramid32"),
                 ("global_motion_plane_fit", "plane_fit"),
-                ("global_motion_plane_fit_pyr32", "plane_fit_pyr32"),
                 ("global_motion_plane_fit_near", "plane_fit_near"),
                 ("global_motion_plane_history", "plane_history"),
                 ("global_motion_plane_history_scan", "plane_history_scan"),

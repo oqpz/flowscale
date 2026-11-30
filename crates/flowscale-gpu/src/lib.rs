@@ -90,18 +90,13 @@ const GLOBAL_MOTION_PLANE_PYRAMID8_DXBC: &[u8] = include_bytes!(concat!(env!("OU
 const GLOBAL_MOTION_PLANE_PYRAMID16_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_pyramid16.cso"));
 const GLOBAL_MOTION_PLANE_PYRAMID32_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_pyramid32.cso"));
 const GLOBAL_MOTION_PLANE_FIT_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_fit.cso"));
-const GLOBAL_MOTION_PLANE_FIT_PYR32_DXBC: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_fit_pyr32.cso"));
 const GLOBAL_MOTION_PLANE_FIT_NEAR_DXBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_fit_near.cso"));
-/// Starts of the plane-model fit (global_motion.hlsl `PLANE_STARTS`), one thread group each: the first
-/// `PLANE_PYRAMID_STARTS` descend from 1/16 resolution (`plane_fit`), the next 21 refine at 1/4 (`plane_fit_near`),
-/// of which the last 3 refine the best of `PLANE_HISTORY_SCALES` rescalings of the last pair's map (`plane_history`,
-/// `plane_history_scan`); the last one descends from 1/32 (`plane_fit_pyr32`). The history rows follow: the last
-/// map, then one per scale.
+/// Plane-fit candidates, one thread group each. Three starts depend on `plane_history_scan`.
+/// The remaining texture rows hold the last map and one candidate per history scale.
 const PLANE_STARTS: u32 = 31;
 const PLANE_HISTORY_SCALES: u32 = 128;
-const PLANE_PYRAMID_STARTS: u32 = 9;
+const PLANE_HISTORY_STARTS: u32 = 3;
 const GLOBAL_MOTION_PLANE_HISTORY_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_history.cso"));
 const GLOBAL_MOTION_PLANE_HISTORY_SCAN_DXBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_history_scan.cso"));
@@ -1738,7 +1733,6 @@ struct GlobalMotion {
     plane_pyramid16: ID3D11ComputeShader,
     plane_pyramid32: ID3D11ComputeShader,
     plane_fit: ID3D11ComputeShader,
-    plane_fit_pyr32: ID3D11ComputeShader,
     plane_fit_near: ID3D11ComputeShader,
     plane_history: ID3D11ComputeShader,
     plane_history_scan: ID3D11ComputeShader,
@@ -1876,7 +1870,6 @@ impl ComputePipeline {
             plane_pyramid16: ctx.create_compute_shader(GLOBAL_MOTION_PLANE_PYRAMID16_DXBC)?,
             plane_pyramid32: ctx.create_compute_shader(GLOBAL_MOTION_PLANE_PYRAMID32_DXBC)?,
             plane_fit: ctx.create_compute_shader(GLOBAL_MOTION_PLANE_FIT_DXBC)?,
-            plane_fit_pyr32: ctx.create_compute_shader(GLOBAL_MOTION_PLANE_FIT_PYR32_DXBC)?,
             plane_fit_near: ctx.create_compute_shader(GLOBAL_MOTION_PLANE_FIT_NEAR_DXBC)?,
             plane_history: ctx.create_compute_shader(GLOBAL_MOTION_PLANE_HISTORY_DXBC)?,
             plane_history_scan: ctx.create_compute_shader(GLOBAL_MOTION_PLANE_HISTORY_SCAN_DXBC)?,
@@ -2268,18 +2261,16 @@ impl ComputePipeline {
                     Some(&[Some(self.coarse_motion_srv.clone()), Some(gm.plane_luma32_srv.clone())]),
                 );
                 ctx.context.CSSetShader(&gm.plane_fit, None);
-                self.dispatch_fg(ctx, PLANE_PYRAMID_STARTS, 1);
-                ctx.context.CSSetShader(&gm.plane_fit_pyr32, None);
-                self.dispatch_fg(ctx, 1, 1);
+                self.dispatch_fg(ctx, PLANE_STARTS - PLANE_HISTORY_STARTS, 1);
                 ctx.context.CSSetShaderResources(7, Some(&[None]));
                 // History starts: the last pair's map (plane_history), rescaled and briefly refined per scale
-                // (plane_history_scan); the best three refine in full with the coarse-field starts.
+                // (plane_history_scan); the best three refine after the scan.
                 ctx.context.CSSetShader(&gm.plane_history, None);
                 self.dispatch_fg(ctx, 1, 1);
                 ctx.context.CSSetShader(&gm.plane_history_scan, None);
                 self.dispatch_fg(ctx, PLANE_HISTORY_SCALES, 1);
                 ctx.context.CSSetShader(&gm.plane_fit_near, None);
-                self.dispatch_fg(ctx, PLANE_STARTS - PLANE_PYRAMID_STARTS - 1, 1);
+                self.dispatch_fg(ctx, PLANE_HISTORY_STARTS, 1);
                 if use_global {
                     ctx.context.CSSetShader(&gm.coarse, None);
                     // 8 lanes per hypothesis: 72x13x13 coarse grid, then 891 fine + 2 reference hypotheses.

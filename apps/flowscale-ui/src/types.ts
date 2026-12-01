@@ -205,6 +205,7 @@ export interface TelemetryState {
 export interface EngineCounters {
   active_profile_id: string;
   presented_1pct_low_fps: number;
+  active_content_1pct_low_fps?: number;
   cap_ms: number;
   gpu_ms: number;
   gpu_ms_min: number;

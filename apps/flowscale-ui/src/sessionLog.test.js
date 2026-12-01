@@ -32,7 +32,7 @@ test('run tracks stability, missed frames, drops and generation-time extremes', 
   recordTick(log, tick(60, 120, engine({submitted_outputs: 220})), profile, 1000);
   // 1 s at 96 FPS against a 120 target: ~24 frames missed, a dip, 4 drops and a 9 ms frame.
   recordTick(log, tick(60, 96, engine({submitted_outputs: 316, dropped_outputs: 4, last_output_drop_reason: 'late', gpu_ms_max: 9})), profile, 2000);
-  recordTick(log, tick(60, 120, engine({submitted_outputs: 436, dropped_outputs: 4})), profile, 3000);
+  recordTick(log, tick(60, 120, engine({submitted_outputs: 436, dropped_outputs: 4, active_content_1pct_low_fps: 118})), profile, 3000);
 
   const s = summarize(log, profile, 3000);
   assert.equal(row(s, 'Frame rate', 'Stable at target (±5%)'), '66.7%');
@@ -40,6 +40,8 @@ test('run tracks stability, missed frames, drops and generation-time extremes', 
   // First tick is the baseline (submitted 100 is from before this run): 336 submitted + 4 dropped.
   assert.equal(row(s, 'Frames lost', 'Dropped outputs'), '4 of 340 (1.2%)');
   assert.equal(row(s, 'Frames lost', 'Last drop reason'), 'late');
+  assert.match(row(s, 'Frame rate', '1% low'), /110\.0 FPS worst/);
+  assert.match(row(s, 'Frame rate', 'Active-content 1% low'), /118\.0 FPS worst/);
   assert.match(row(s, 'Generation time (GPU)', 'Total per frame'), /1\.50 ms fastest · 9\.00 ms slowest/);
   assert.equal(row(s, 'Generation time (GPU)', 'Slowest frame at'), '9.00 ms @ 00:02');
   const texts = log.events.map((e) => e.text);

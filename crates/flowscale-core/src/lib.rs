@@ -81,6 +81,8 @@ pub struct EngineTelemetry {
     #[serde(default)]
     pub presented_1pct_low_fps: f32,
     #[serde(default)]
+    pub active_content_1pct_low_fps: f32,
+    #[serde(default)]
     pub cap_ms: f32,
     #[serde(default)]
     pub gpu_ms: f32,
@@ -153,6 +155,7 @@ impl Default for EngineTelemetry {
             captured_fps: 0.0,
             presented_fps: 0.0,
             presented_1pct_low_fps: 0.0,
+            active_content_1pct_low_fps: 0.0,
             cap_ms: 0.0,
             gpu_ms: 0.0, gpu_ms_min: 0.0, gpu_ms_max: 0.0, gpu_timing_generation: 0, gpu_stage_ms: [None;3],
             present_ms: 0.0,
@@ -1464,6 +1467,7 @@ fn draw_and_present(
 ) -> Result<Option<(f64, f32)>, GpuError> {
     let render_start = trace.as_ref().map(|_| pacer.now_sec());
     let bb_uav = sc.back_buffer_uav(ctx)?;
+    let upscale_start = trace.as_ref().map(|_| pacer.now_sec());
     pipeline.dispatch_upscale_ex(
         ctx,
         profile.scaling_type,
@@ -1478,6 +1482,8 @@ fn draw_and_present(
         profile.scaling_subtype.max(0) as u32,
         profile.vrs,
     )?;
+
+    let overlay_start = trace.as_ref().map(|_| pacer.now_sec());
 
     // Queue cursor/FPS overlay before Flush() and HybridPacer sleep so no post-sleep GPU/D2D
     // submission jitter occurs between waking and Present().
@@ -1549,8 +1555,9 @@ fn draw_and_present(
             Err(_) => "error",
         };
         trace.event("present", present_end, format_args!(
-            "output={} source={} render_start={:.9} flush_start={:.9} pace_start={:.9} start={present_start:.9} result={result}",
+            "output={} source={} render_start={:.9} upscale_start={:.9} overlay_start={:.9} flush_start={:.9} pace_start={:.9} start={present_start:.9} result={result}",
             ticket.output_id, ticket.source_id, render_start.unwrap_or_default(),
+            upscale_start.unwrap_or_default(), overlay_start.unwrap_or_default(),
             flush_start.unwrap_or_default(), pace_start.unwrap_or_default(),
         ));
     }
@@ -1675,7 +1682,61 @@ enum CapturePoll {
     Error(CaptureError),
 }
 
+// Allow a missing probe or scheduling jitter at 60 Hz, while retaining longer silent gaps.
+const DUPLICATE_PROBE_GAP_SEC: f64 = 0.050;
+
+#[derive(Default)]
+struct DuplicateSource {
+    current: Option<(f64, f64)>,
+    recent: Option<(f64, f64)>,
+}
+
+impl DuplicateSource {
+    fn observe(&mut self, timestamp: f64, confirmed_duplicate: bool) {
+        if confirmed_duplicate {
+            if let Some((_, last)) = self.current.as_mut() {
+                if timestamp > *last && timestamp - *last <= DUPLICATE_PROBE_GAP_SEC {
+                    *last = timestamp;
+                    return;
+                }
+            }
+        }
+        if let Some((first, last)) = self.current.take() {
+            if last - first >= DUPLICATE_PROBE_GAP_SEC {
+                self.recent = Some((first, last));
+            }
+        }
+        if confirmed_duplicate {
+            self.current = Some((timestamp, timestamp));
+        }
+    }
+
+    fn covers(&self, start: f64, end: f64) -> bool {
+        [self.current, self.recent].into_iter().flatten().any(|(first, last)| {
+            last - first >= DUPLICATE_PROBE_GAP_SEC
+                && first <= start + DUPLICATE_PROBE_GAP_SEC
+                && last >= end - DUPLICATE_PROBE_GAP_SEC
+                && (last.min(end) - first.max(start)) >= (end - start) * 0.5
+        })
+    }
+}
+
+fn record_active_present(
+    profiler: &mut FrametimeProfiler,
+    presented_at: f64,
+    interval: Option<f64>,
+    confirmed_idle: impl FnOnce(f64, f64) -> bool,
+) {
+    if interval.is_none_or(|dt| {
+        dt > DUPLICATE_PROBE_GAP_SEC && confirmed_idle(presented_at - dt, presented_at)
+    }) {
+        profiler.break_sequence();
+    }
+    let _ = profiler.record_present_timestamp(presented_at, 0.0, 0.0, 0.0);
+}
+
 struct CaptureMailboxState {
+    duplicate_source: DuplicateSource,
     latest: Option<CapturedSlot>,
     recycle_bin: Vec<ID3D11Texture2D>,
     discontinuity: bool,
@@ -1697,6 +1758,7 @@ impl CaptureMailbox {
     fn new(cursor_embedded: bool) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(CaptureMailboxState {
+                duplicate_source: DuplicateSource::default(),
                 latest: None,
                 recycle_bin: Vec::new(),
                 discontinuity: false,
@@ -1739,7 +1801,7 @@ struct CaptureProducer {
 }
 
 impl CaptureProducer {
-    fn spawn(mut capture: Box<dyn CaptureBackend>) -> Self {
+    fn spawn(mut capture: Box<dyn CaptureBackend>, qpc_tick_sec: f64) -> Self {
         let api = capture.api();
         eprintln!("FlowScale capture backend: {api:?}");
         let recycler = capture.frame_recycler();
@@ -1799,6 +1861,16 @@ impl CaptureProducer {
                                 guard.cursor_embedded = cursor_emb;
                                 guard.superseded_count =
                                     guard.superseded_count.saturating_add(backend_superseded);
+                                if disc || paused_bg.load(Ordering::Acquire) {
+                                    guard.duplicate_source = DuplicateSource::default();
+                                } else if api == CaptureApi::Dxgi
+                                    && (!frame.is_duplicate || frame.probe_confirmed_duplicate)
+                                {
+                                    guard.duplicate_source.observe(
+                                        frame.timestamp_qpc as f64 * qpc_tick_sec,
+                                        frame.probe_confirmed_duplicate,
+                                    );
+                                }
                                 if !frame.is_duplicate && frame.texture.is_some() {
                                     let superseded = guard.latest.replace(CapturedSlot {
                                         frame,
@@ -1840,6 +1912,9 @@ impl CaptureProducer {
                             guard.cursor_embedded = cursor_emb;
                             guard.superseded_count =
                                 guard.superseded_count.saturating_add(backend_superseded);
+                            if disc {
+                                guard.duplicate_source = DuplicateSource::default();
+                            }
                             if api == CaptureApi::Gdi {
                                 drop(guard);
                                 thread::sleep(Duration::from_millis(4));
@@ -1848,6 +1923,7 @@ impl CaptureProducer {
                         Err(err) => {
                             let transient = matches!(err, CaptureError::DxgiDesktopUnavailable);
                             let mut guard = mailbox_bg.state.lock().unwrap();
+                            guard.duplicate_source = DuplicateSource::default();
                             guard.last_error = Some(err);
                             mailbox_bg.frame_cv.notify_one();
                             if transient {
@@ -1896,7 +1972,9 @@ impl CaptureProducer {
     }
 
     fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Release);
+        if self.paused.swap(paused, Ordering::AcqRel) != paused && paused {
+            self.mailbox.state.lock().unwrap().duplicate_source = DuplicateSource::default();
+        }
         self.mailbox.control_cv.notify_all();
     }
 
@@ -1910,6 +1988,10 @@ impl CaptureProducer {
         } else {
             self.mailbox.state.lock().unwrap().recycle_bin.push(texture);
         }
+    }
+
+    fn confirmed_idle(&self, start: f64, end: f64) -> bool {
+        self.mailbox.state.lock().unwrap().duplicate_source.covers(start, end)
     }
 
     fn has_fresh_frame(&self) -> bool {
@@ -2286,7 +2368,7 @@ fn render_loop(
                 return Err("no capture backend could start".into());
             }
         };
-    let mut producer = CaptureProducer::spawn(initial_capture);
+    let mut producer = CaptureProducer::spawn(initial_capture, pacer.qpc_seconds(1));
 
 
     let mut refresh_hz = get_refresh_rate_for_rect(
@@ -2300,6 +2382,7 @@ fn render_loop(
         config.capture.frametime_buffer_reset_multiplier,
     );
     let mut profiler = FrametimeProfiler::new();
+    let mut active_profiler = FrametimeProfiler::new();
     let mut csv_logger = FrametimeCsvLogger::from_env();
     let mut drain = QueueDrainingController::new(
         config.capture.queue_draining_momentum,
@@ -2512,7 +2595,7 @@ fn render_loop(
                     &ctx, hwnd, new_client, new_region, &profile, &config, dxgi_ok,
                 )
                 .ok_or("capture backend could not restart for the new target bounds")?;
-                producer = CaptureProducer::spawn(next_cap);
+                producer = CaptureProducer::spawn(next_cap, pacer.qpc_seconds(1));
 
                 region = new_region;
                 previous = None;
@@ -2662,7 +2745,7 @@ fn render_loop(
                     &ctx, hwnd, client, region, &profile, &config, false,
                 )
                 .ok_or_else(|| error.to_string())?;
-                producer = CaptureProducer::spawn(next_cap);
+                producer = CaptureProducer::spawn(next_cap, pacer.qpc_seconds(1));
 
                 previous = None;
                 tracker.break_capture_sequence();
@@ -2718,7 +2801,7 @@ fn render_loop(
                     })
                 };
                 if let Some(next_cap) = fallback {
-                    producer = CaptureProducer::spawn(next_cap);
+                    producer = CaptureProducer::spawn(next_cap, pacer.qpc_seconds(1));
 
                     previous = None;
                     tracker.break_capture_sequence();
@@ -2755,7 +2838,7 @@ fn render_loop(
                     .ok_or(
                     "DXGI may embed the visible pointer and cursor-free capture could not start",
                 )?;
-            producer = CaptureProducer::spawn(next_cap);
+            producer = CaptureProducer::spawn(next_cap, pacer.qpc_seconds(1));
 
             previous = None;
             tracker.break_capture_sequence();
@@ -3010,9 +3093,11 @@ fn render_loop(
                     .last_gpu_timings()
                     .map(|(m, i, u)| m + i + u)
                     .unwrap_or(0.0);
-                let out_dt_ms = profiler
-                    .record_present_timestamp(presented_at, cap_ms, gpu_ms, present_ms)
-                    .map_or(0.0, |d| d * 1_000.0);
+                let interval = profiler.record_present_timestamp(presented_at, cap_ms, gpu_ms, present_ms);
+                record_active_present(&mut active_profiler, presented_at, interval, |start, end| {
+                    producer.confirmed_idle(start, end)
+                });
+                let out_dt_ms = interval.map_or(0.0, |d| d * 1_000.0);
                 let measured = profiler.average_fps();
                 if measured > 0.0 {
                     presented_fps = measured;
@@ -3051,9 +3136,11 @@ fn render_loop(
                 .last_gpu_timings()
                 .map(|(m, i, u)| m + i + u)
                 .unwrap_or(0.0);
-            let out_dt_ms = profiler
-                .record_present_timestamp(presented_at, cap_ms, gpu_ms, present_ms)
-                .map_or(0.0, |d| d * 1_000.0);
+            let interval = profiler.record_present_timestamp(presented_at, cap_ms, gpu_ms, present_ms);
+            record_active_present(&mut active_profiler, presented_at, interval, |start, end| {
+                producer.confirmed_idle(start, end)
+            });
+            let out_dt_ms = interval.map_or(0.0, |d| d * 1_000.0);
             let measured = profiler.average_fps();
             if measured > 0.0 {
                 presented_fps = measured;
@@ -3097,6 +3184,7 @@ fn render_loop(
         telemetry.captured_fps = cap_fps;
         telemetry.presented_fps = presented_fps;
         telemetry.presented_1pct_low_fps = profiler.one_percent_low_fps();
+        telemetry.active_content_1pct_low_fps = active_profiler.one_percent_low_fps();
         telemetry.cap_ms = profiler.cap_ms();
         telemetry.gpu_ms = profiler.gpu_ms();
         (telemetry.gpu_ms_min, telemetry.gpu_ms_max) = profiler.gpu_ms_range();
@@ -3303,6 +3391,72 @@ mod tests {
         assert_eq!(admission_wait_budget(0.0, 0.0, dt, expiry), Ok(2));
         assert_eq!(admission_wait_budget(0.0, dt, dt, expiry), Err("SupersededExpiredSource"));
         assert_eq!(admission_wait_budget(0.003, 0.0, dt, expiry), Err("SupersededExpiredSource"));
+    }
+
+    #[test]
+    fn active_content_low_excludes_confirmed_duplicate_replay() {
+        let mut duplicates = DuplicateSource::default();
+        let source_start = 51.991;
+        let source_end = 61.3247;
+        duplicates.observe(source_start, false);
+        for index in 1..=559 {
+            duplicates.observe(source_start + (source_end - source_start) * f64::from(index) / 560.0, true);
+        }
+        duplicates.observe(source_end, false);
+
+        let mut full = FrametimeProfiler::new();
+        let mut active = FrametimeProfiler::new();
+        let resumed = 61.3273;
+        let prev = resumed - 9.32572;
+        for timestamp in [prev - 0.006944, prev, resumed, resumed + 0.013888] {
+            let interval = full.record_present_timestamp(timestamp, 0.0, 0.0, 0.0);
+            record_active_present(&mut active, timestamp, interval, |start, end| {
+                duplicates.covers(start, end)
+            });
+        }
+        assert!((full.one_percent_low_fps() - 0.10723).abs() < 0.00001);
+        assert!((active.one_percent_low_fps() - 72.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn active_content_low_keeps_silent_readback_and_startup_stalls() {
+        for (duration, timeout_endpoints) in [(0.6028, false), (0.6028, true), (0.10192, false)] {
+            let mut duplicates = DuplicateSource::default();
+            let start = 1.0;
+            if timeout_endpoints {
+                // A probe still pending supplies no observation. Successful duplicates on
+                // both sides cannot establish that the source was idle during the timeout.
+                for timestamp in [0.93, 0.95, 0.97, 0.99, start + duration - 0.005] {
+                    duplicates.observe(timestamp, true);
+                }
+            }
+            let mut active = FrametimeProfiler::new();
+            record_active_present(&mut active, start, None, |_, _| false);
+            record_active_present(&mut active, start + duration, Some(duration), |from, to| {
+                duplicates.covers(from, to)
+            });
+            assert!((active.one_percent_low_fps() - (1.0 / duration) as f32).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn expired_endpoint_leaves_the_next_slot_for_the_fresh_source() {
+        let mut timeline = OutputTimeline::default();
+        let interval = 1.0 / 144.0;
+        let source_at = 4.259536;
+        let prior = timeline.schedule(4.278115 - interval, interval, 1, source_at, 1.0).unwrap();
+        timeline.record_submission(prior.deadline);
+        let mut rejected = timeline.clone();
+        let now = 4.278209;
+        let stale = rejected.schedule(now, interval, 1, source_at, 1.0).unwrap();
+        let expiry = Some(source_at + 1.5 / 60.0);
+        assert_eq!(admission_wait_budget(now, stale.deadline, interval, expiry), Err("SupersededExpiredSource"));
+        let fresh = timeline.schedule(4.278226, interval, 2, 4.276709, 0.393341).unwrap();
+        assert_eq!(fresh.output_id, stale.output_id);
+        assert_eq!(fresh.deadline, stale.deadline);
+        assert!((fresh.deadline - 4.285060).abs() < 0.000001);
+        assert!(admission_wait_budget(4.278226, fresh.deadline, interval, None).is_ok());
+        assert_eq!(timeline.expired_slots, 0);
     }
 
     #[test]
@@ -4128,7 +4282,7 @@ mod tests {
             tex_b: Some(tex_b),
             produced: 0,
             stopped: Arc::clone(&stopped),
-        }));
+        }), 0.0);
         producer.set_paused(false);
 
         let pacer = HybridPacer::new().unwrap();
@@ -4282,7 +4436,7 @@ mod tests {
         let producer = CaptureProducer::spawn(Box::new(ScriptedBackend {
             queue: Arc::clone(&queue),
             pending: Arc::clone(&pending),
-        }));
+        }), 0.0);
         producer.set_paused(false);
 
         // Wait until both f1 and f2 are processed so f1 is superseded and recycled.
@@ -4387,7 +4541,7 @@ mod tests {
             unavailable: Arc::clone(&unavailable),
             backend_superseded: Arc::clone(&backend_superseded),
             pending: Arc::clone(&pending),
-        }));
+        }), 0.0);
         producer.set_paused(false);
 
         let (err_poll, _, _, _, _) = producer.wait_for_latest(Duration::from_secs(1));
@@ -4445,7 +4599,7 @@ mod tests {
             fn stop(&mut self) {}
         }
 
-        let producer = CaptureProducer::spawn(Box::new(IdleBackend));
+        let producer = CaptureProducer::spawn(Box::new(IdleBackend), 0.0);
 
         // Case 1: Empty first poll has disc=true, sup=2; wait_for_latest times out with Empty.
         {
@@ -4557,7 +4711,7 @@ mod tests {
             fn stop(&mut self) {}
         }
 
-        let producer = CaptureProducer::spawn(Box::new(IdleBackend));
+        let producer = CaptureProducer::spawn(Box::new(IdleBackend), 0.0);
         let pacer = HybridPacer::new().expect("HybridPacer");
         let (tex, _, _) = ctx
             .create_rw_texture(16, 16, DXGI_FORMAT_B8G8R8A8_UNORM)

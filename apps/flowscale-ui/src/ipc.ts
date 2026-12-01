@@ -314,6 +314,7 @@ export function createIpcClient(): FlowScaleIpcClient {
               engine: {
                 active_profile_id: active.id,
                 presented_1pct_low_fps: dip ? presented * 0.7 : presented * 0.94,
+                active_content_1pct_low_fps: dip ? presented * 0.7 : presented * 0.94,
                 cap_ms: 1000 / captured,
                 gpu_ms: gen,
                 gpu_ms_min: gen - 0.4,

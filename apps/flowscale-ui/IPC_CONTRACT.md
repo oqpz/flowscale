@@ -55,7 +55,7 @@ Every event envelope pushed by the host has the form:
 | Event `type` | Payload schema | Description |
 | --- | --- | --- |
 | `state_sync` | `{ settings, profiles, telemetry, hardware, engine_config, is_admin?, windows_build? }` | Full application snapshot replacing local UI state. |
-| `telemetry_tick` | `TelemetryState` | Live status (`idle`, `countdown`, `active`, `paused`, `error`), target/foreground title, input/output resolution, `scale_factor`, `captured_fps`, `presented_fps`, and optional `error_message`. |
+| `telemetry_tick` | `TelemetryState` | Live status (`idle`, `countdown`, `active`, `paused`, `error`), target/foreground title, input/output resolution, `scale_factor`, `captured_fps`, `presented_fps`, and optional `error_message`. Optional `engine.active_content_1pct_low_fps` uses the rolling present window with confirmed DXGI duplicate-source gaps excluded. Zero means no sample yet. The existing `engine.presented_1pct_low_fps` includes those gaps. |
 | `countdown_tick` | `{ "seconds": number }` | Optional host-driven countdown synchronization; the UI also runs a local cancelable 5-second countdown before dispatching `activate_scaling`. |
 | `picked_executable` | `{ "path": string }` | Returns the selected `.exe` path from `pick_executable`. |
 | `profile_upserted` | `{ id, revision, ok, profile?, message? }` | Acknowledges the matching profile revision after its settings save completes; failures include a message and cannot acknowledge newer revisions. |

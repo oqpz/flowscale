@@ -39,7 +39,7 @@ function newRun() {
     worstLow: {fps: Infinity, at: 0},
     worstGen: {ms: -Infinity, at: 0},
     stats: {
-      captured: newStat(), presented: newStat(), target: newStat(), low1: newStat(),
+      captured: newStat(), presented: newStat(), target: newStat(), low1: newStat(), activeLow1: newStat(),
       gen: newStat(), cap: newStat(), present: newStat(), queue: newStat(), latencyWait: newStat(),
       motion: newStat(), interp: newStat(), upscale: newStat(),
     },
@@ -160,6 +160,7 @@ export function recordTick(log, t, profile, now) {
 
   if (!e) return;
   push(s.low1, e.presented_1pct_low_fps);
+  if (e.active_content_1pct_low_fps > 0) push(s.activeLow1, e.active_content_1pct_low_fps);
   push(s.cap, e.cap_ms);
   push(s.present, e.present_ms);
   push(s.queue, e.queue_depth);
@@ -229,6 +230,7 @@ export function summarize(log, profile, now) {
         ['Target output', s.target.n ? num(avg(s.target), 1, ' FPS') : dash],
         ['Stable at target (±5%)', pct(run.stableMs, run.sampledMs)],
         ['1% low', s.low1.n ? `${num(avg(s.low1), 1, ' FPS')} avg · ${num(s.low1.min, 1, ' FPS')} worst` : dash],
+        ['Active-content 1% low', s.activeLow1.n ? `${num(avg(s.activeLow1), 1, ' FPS')} avg · ${num(s.activeLow1.min, 1, ' FPS')} worst` : dash],
         ['Worst 1% low at', Number.isFinite(run.worstLow.fps) ? `${num(run.worstLow.fps, 1, ' FPS')} @ ${formatClock(run.worstLow.at)}` : dash],
       ],
     },

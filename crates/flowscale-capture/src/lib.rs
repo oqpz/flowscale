@@ -146,6 +146,8 @@ pub struct CapturedFrame {
     pub height: u32,
     pub timestamp_qpc: i64,
     pub is_duplicate: bool,
+    /// The DXGI pixel probe confirmed that sampled source pixels were unchanged.
+    pub probe_confirmed_duplicate: bool,
 }
 
 impl CapturedFrame {
@@ -164,6 +166,7 @@ impl CapturedFrame {
             height,
             timestamp_qpc,
             is_duplicate,
+            probe_confirmed_duplicate: false,
         }
     }
 }
@@ -691,6 +694,7 @@ impl DxgiDuplicationCapture {
         if readback.map_err(|e| CaptureError::DeviceError(e.to_string()))? == Some(false) {
             self.queue.recycle_texture(frame.texture.take().expect("probed capture texture"));
             frame.is_duplicate = true;
+            frame.probe_confirmed_duplicate = true;
         } else if let Some(tex) = &frame.texture {
             self.maybe_dump_frame(tex, frame.width, frame.height);
         }
@@ -1102,6 +1106,7 @@ impl CaptureBackend for DxgiDuplicationCapture {
                     height,
                     timestamp_qpc,
                     is_duplicate: false,
+                    probe_confirmed_duplicate: false,
                 }, info)?;
                 // The probe reads the copy: wait for it after ReleaseFrame, not while holding the desktop.
                 Ok(None)
@@ -1676,6 +1681,7 @@ impl CaptureBackend for WgcCapture {
                                                 height,
                                                 timestamp_qpc,
                                                 is_duplicate: false,
+                                                probe_confirmed_duplicate: false,
                                             }))
                                         })();
                                     if resized {
@@ -2343,6 +2349,7 @@ impl CaptureBackend for GdiCapture {
             height: h,
             timestamp_qpc: qpc,
             is_duplicate: false,
+            probe_confirmed_duplicate: false,
         }))
     }
 
@@ -3404,6 +3411,7 @@ mod tests {
                         height: 64,
                         timestamp_qpc: ts,
                         is_duplicate: false,
+                        probe_confirmed_duplicate: false,
                     });
                     thread::sleep(Duration::from_millis(2));
                 }
@@ -3547,6 +3555,7 @@ mod tests {
                 height: 64,
                 timestamp_qpc: ts,
                 is_duplicate: false,
+                probe_confirmed_duplicate: false,
             });
         }
         let latest = wgc

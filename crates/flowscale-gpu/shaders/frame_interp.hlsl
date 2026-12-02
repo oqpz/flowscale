@@ -1023,8 +1023,7 @@ void main(uint3 tid : SV_DispatchThreadID)
                 || PairError(p, q, invFrame) >= 0.11f)
                 continue;
             // Flat clothing can match by color when the source cell confirms its trajectory.
-            bool solidMatch = score < 0.01f && length(Chroma(candidate.rgb - resolved.rgb)) > 0.12f
-                && SourceFlowError(uv, foreground, invFrame, flowSize) < 2.0f;
+            bool solidMatch = score < 0.01f && length(Chroma(candidate.rgb - resolved.rgb)) > 0.12f;
             if (!solidMatch)
             {
                 float2 shape = StructureError(p, q, invFrame);
@@ -1034,6 +1033,9 @@ void main(uint3 tid : SV_DispatchThreadID)
                         && shape.y < 1.4f * StructureError(uvPrev, uvCurr, invFrame).y))
                     continue;
             }
+            // The projected trajectory must still match the flow at the sampled source pixel.
+            if (SourceFlowError(uv, foreground, invFrame, flowSize) >= 2.0f)
+                continue;
             resolved = candidate;
             foregroundRecovered = true;
             bestError = score;

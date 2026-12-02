@@ -136,6 +136,9 @@ fn stage2_translation_range_and_grid_phases() {
                 for d in [0,1,7,8,15,24,32,48,64] {
                     shifts.extend([(d,0),(-d,0),(0,d),(0,-d)]);
                 }
+                if pct == 75 && radius == 5 {
+                    shifts.push((0, -104));
+                }
                 shifts.extend([(48,48),(-48,-48),(64,64),(-64,-64),(68,0),(-68,0)]);
                 for (dx,dy) in shifts {
                     let curr = upload(&ctx,w,h,&image(w,h,dx as f32,dy as f32,0.0));
@@ -1021,6 +1024,39 @@ fn stage2_fast_foreground_survives_an_agreeing_background() {
                 "{speed} px/frame, {label}: error {error:.0} vs crossfade {fade_error:.0}");
         }
     }
+}
+
+#[test]
+fn tight_scroll_recovers_text_without_still_flow_witnesses() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (128, 112);
+    let frame = |top| {
+        (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let glyph = ((48..64).contains(&x) && (top..top + 3).contains(&y))
+                    || ((54..58).contains(&x) && (top..top + 12).contains(&y));
+                if glyph { 0xfff0_f0f0 } else { 0xff18_1818 }
+            })
+            .collect::<Vec<_>>()
+    };
+    let prev = upload(&ctx, w, h, &frame(28));
+    let curr = upload(&ctx, w, h, &frame(68));
+    let (out, _, uav) = ctx.create_rw_texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    let pipe = ComputePipeline::new_with_flow_scale(&ctx, w, h, 100).unwrap();
+    pipe.dispatch_motion_est(&ctx, &prev, &curr, w, h, 5).unwrap();
+    // Supply an exact, tight scroll fit and a near-static field that contributes zero still votes.
+    let model_tex: ID3D11Texture2D = unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
+    let mut model = [[0.0f32; 4]; 5];
+    model[1] = [1.4, 0.0, 40.0, 1.4];
+    let flow = vec![[0.0f32, 1.0]; (pipe.flow_width * pipe.flow_height) as usize];
+    unsafe {
+        ctx.context.UpdateSubresource(&model_tex, 0, None, model.as_ptr().cast(), 5 * 16, 0);
+        ctx.context.UpdateSubresource(&pipe.motion_tex, 0, None, flow.as_ptr().cast(), pipe.flow_width * 8, 0);
+    }
+    pipe.dispatch_frame_interp_ex(&ctx, &prev, &curr, &uav, w, h, 0.5, 0.5).unwrap();
+    let actual: Vec<u32> = read(&ctx, &out);
+    assert_eq!(actual[(48 * w + 52) as usize], 0xfff0_f0f0, "midpoint stroke missing");
 }
 
 /// Roblox-style translucent settings list with opaque bars over a still scene.

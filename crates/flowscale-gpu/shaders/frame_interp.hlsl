@@ -470,7 +470,8 @@ void main(uint3 tid : SV_DispatchThreadID)
     float2 scrollCurr = uv + v * (1.0f - Alpha);
     float layerErr = 1.0f;
     bool texturedMatch = false;
-    [branch] if (stillCells >= 2u || (scrollActive && sparseScroll))
+    // A tight fit can cover the entire local flow grid; corroborate it with text structure.
+    [branch] if (stillCells >= 2u || (scrollActive && (layer.w < 2.0f || sparseScroll)))
     {
         layerErr = PairError(scrollPrev, scrollCurr, invFrame);
         // A whole row can scroll with no still flow cells nearby. Require text structure as corroboration.

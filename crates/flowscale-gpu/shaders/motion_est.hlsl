@@ -261,7 +261,7 @@ void Estimate(uint3 tid, uint3 groupId, uint3 groupThreadId, uint mode, bool all
         {
             const uint squareCount = 35u * 35u;
             // Sparse axial extensions reach fast layers without growing the dense search.
-            uint candidateCount = squareCount + (radius >= 8 && FrameSize.x <= 18u * FlowSize.x ? 144u : 0u);
+            uint candidateCount = squareCount + (radius >= 5 && FrameSize.x <= 18u * FlowSize.x ? 144u : 0u);
             [loop] for (uint candidate = laneInSeed; candidate < candidateCount; candidate += 16u)
             {
                 int2 offset;

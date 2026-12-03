@@ -97,6 +97,7 @@ const GLOBAL_MOTION_PLANE_FIT_NEAR_DXBC: &[u8] =
 const PLANE_STARTS: u32 = 31;
 const PLANE_HISTORY_SCALES: u32 = 128;
 const PLANE_HISTORY_STARTS: u32 = 3;
+const GLOBAL_MODEL_TEXELS: usize = 15; // Matches global_motion.hlsl Model layout.
 const GLOBAL_MOTION_PLANE_HISTORY_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_history.cso"));
 const GLOBAL_MOTION_PLANE_HISTORY_SCAN_DXBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_history_scan.cso"));
@@ -1849,7 +1850,8 @@ impl ComputePipeline {
         // Row 0 camera, row 1 scroll layer; model texel 0 camera (motion_est), texel 1 scroll (frame_interp),
         // texels 2-4 plane model (motion_est).
         let (_, _, votes_uav) = ctx.create_rw_texture(7, 2, DXGI_FORMAT_R32_UINT)?;
-        let (_, model_srv, model_uav) = ctx.create_rw_texture(6, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?;
+        let (_, model_srv, model_uav) =
+            ctx.create_rw_texture(GLOBAL_MODEL_TEXELS as u32, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?;
         // The first pyramid pass reads both history inputs before producing either one.
         unsafe {
             ctx.context.ClearUnorderedAccessViewFloat(&motion_uav, &[0.0; 4]);

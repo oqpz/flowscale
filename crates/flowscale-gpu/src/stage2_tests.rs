@@ -1,5 +1,6 @@
 use super::*;
 use flowscale_abi::FrameGenerationSize;
+use std::mem::size_of_val;
 use windows::Win32::Graphics::Direct3D11::{D3D11_USAGE_STAGING,D3D11_CPU_ACCESS_READ,D3D11_MAP_READ};
 
 fn upload(ctx: &D3d11Context, w: u32, h: u32, pixels: &[u32]) -> ID3D11ShaderResourceView {
@@ -789,32 +790,40 @@ fn stage2_replay_recorded_pans() {
 }
 
 #[test]
-fn plane_backoff_probes_periodically_and_resets_on_a_new_pair_chain() {
+fn plane_backoff_stays_asleep_until_motion_or_pair_chain_changes() {
     let side = 128;
     let ctx = D3d11Context::new(0).expect("hardware GPU required");
     let mut pipe = ComputePipeline::new_with_flow_scale(&ctx, side, side, 60).unwrap();
     pipe.plane_backoff = true;
-    let pixels = vec![0xff606060; (side * side) as usize];
+    let pixel = |x: u32, y: u32| {
+        let tile = (x / 4 + (y / 4) * 257).wrapping_mul(747_796_405);
+        0xff000000 | (((tile ^ (tile >> 13)) & 255) * 0x010101)
+    };
+    let make_frame = |shift: u32| {
+        (0..side * side).map(|i| pixel((i % side + side - shift) % side, i / side)).collect::<Vec<_>>()
+    };
+    let pixels = make_frame(0);
     let frame = upload(&ctx, side, side, &pixels);
     let discontinuity = upload(&ctx, side, side, &pixels);
     let model: ID3D11Texture2D =
         unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
     let radius = search_radius_for_fg_size(FrameGenerationSize::Performance);
-    let step = |previous| {
-        pipe.dispatch_motion_est(&ctx, previous, &frame, side, side, radius).unwrap();
+    let moved = upload(&ctx, side, side, &make_frame(24));
+    let step = |previous, current| {
+        pipe.dispatch_motion_est(&ctx, previous, current, side, side, radius).unwrap();
         let layers: Vec<[f32; 4]> = read(&ctx, &model);
         assert_eq!(layers[4][0], 0.0);
         [layers[5][0], layers[5][1]]
     };
     for inactive in 1..8 {
-        assert_eq!(step(&frame), [inactive as f32, 0.0]);
+        assert_eq!(step(&frame, &frame), [inactive as f32, 0.0]);
     }
-    assert_eq!(step(&frame), [8.0, 23.0]);
-    for remaining in (0..23).rev() {
-        assert_eq!(step(&frame), [8.0, remaining as f32]);
+    for _ in 0..48 {
+        assert_eq!(step(&frame, &frame), [8.0, 1.0]);
     }
-    assert_eq!(step(&frame), [8.0, 23.0]);
-    assert_eq!(step(&discontinuity), [1.0, 0.0]);
+    assert_eq!(step(&frame, &moved), [8.0, 0.0]);
+    assert_eq!(step(&moved, &moved), [8.0, 1.0]);
+    assert_eq!(step(&discontinuity, &frame), [1.0, 0.0]);
 }
 
 #[test]
@@ -847,12 +856,12 @@ fn plane_backoff_model_keeps_opaque_hud_boxes_unchanged() {
             }).collect();
             let model: ID3D11Texture2D =
                 unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
-            let mut layers = [[0.0f32; 4]; 6];
+            let mut layers = [[0.0f32; 4]; GLOBAL_MODEL_TEXELS];
             layers[1][0] = 1.97;
-            layers[5] = [8.0, 23.0, 0.0, 0.0];
+            layers[5] = [8.0, 1.0, 0.0, 0.0];
             unsafe {
                 ctx.context.UpdateSubresource(&pipe.motion_tex, 0, None, flow.as_ptr().cast(), fw * 8, 0);
-                ctx.context.UpdateSubresource(&model, 0, None, layers.as_ptr().cast(), 6 * 16, 0);
+                ctx.context.UpdateSubresource(&model, 0, None, layers.as_ptr().cast(), size_of_val(&layers) as u32, 0);
             }
             pipe.dispatch_frame_interp_ex(&ctx, &prev, &curr, &uav, w, h, 0.5, 0.5).unwrap();
             let pixels: Vec<u32> = read(&ctx, &midpoint);
@@ -1137,11 +1146,11 @@ fn tight_scroll_recovers_text_without_still_flow_witnesses() {
     pipe.dispatch_motion_est(&ctx, &prev, &curr, w, h, 5).unwrap();
     // Supply an exact, tight scroll fit and a near-static field that contributes zero still votes.
     let model_tex: ID3D11Texture2D = unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
-    let mut model = [[0.0f32; 4]; 5];
+    let mut model = [[0.0f32; 4]; GLOBAL_MODEL_TEXELS];
     model[1] = [1.4, 0.0, 40.0, 1.4];
     let flow = vec![[0.0f32, 1.0]; (pipe.flow_width * pipe.flow_height) as usize];
     unsafe {
-        ctx.context.UpdateSubresource(&model_tex, 0, None, model.as_ptr().cast(), 5 * 16, 0);
+        ctx.context.UpdateSubresource(&model_tex, 0, None, model.as_ptr().cast(), size_of_val(&model) as u32, 0);
         ctx.context.UpdateSubresource(&pipe.motion_tex, 0, None, flow.as_ptr().cast(), pipe.flow_width * 8, 0);
     }
     pipe.dispatch_frame_interp_ex(&ctx, &prev, &curr, &uav, w, h, 0.5, 0.5).unwrap();

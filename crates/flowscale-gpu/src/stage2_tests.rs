@@ -933,6 +933,51 @@ fn stage2_replay_f9_burst() {
 }
 
 #[test]
+fn fast_yaw_starts_from_the_current_pair_and_can_show_a_sharp_source() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (960, 540);
+    let mut pipe = ComputePipeline::new_with_flow_scale(&ctx, w, h, 60).unwrap();
+    pipe.plane_backoff = true;
+    let (output, _, uav) = ctx.create_rw_texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    let model: ID3D11Texture2D =
+        unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
+    let yaw = 0.17_f32;
+    let pixels = |moved: bool| {
+        (0..w * h).map(|i| {
+            let u = 2.0 * (i % w) as f32 / w as f32 - 1.0;
+            let v = 2.0 * (i / w) as f32 / h as f32 - 1.0;
+            let x = if moved { (u - yaw) / (1.0 + yaw * u) } else { u };
+            let y = if moved { v * (1.0 - yaw * x) / (1.0 + yaw * yaw).sqrt() } else { v };
+            let x = (x + 1.0) * w as f32 * 0.5;
+            let y = (y + 1.0) * h as f32 * 0.5;
+            let luma = (scene(x, y) + 0.15 * (x * 0.027 - y * 0.046).sin()).clamp(0.0, 1.0);
+            0xff00_0000 | ((luma * 255.0).round() as u32 * 0x0001_0101)
+        }).collect::<Vec<_>>()
+    };
+    let previous = pixels(false);
+    let current = pixels(true);
+    let a = upload(&ctx, w, h, &previous);
+    let b = upload(&ctx, w, h, &current);
+    let radius = search_radius_for_fg_size(FrameGenerationSize::Performance);
+    for _ in 0..8 {
+        pipe.dispatch_motion_est(&ctx, &a, &a, w, h, radius).unwrap();
+    }
+    assert!(read::<[f32; 4]>(&ctx, &model)[0][3] < 2.0);
+    pipe.dispatch_motion_est(&ctx, &a, &b, w, h, radius).unwrap();
+    let mut state = read::<[f32; 4]>(&ctx, &model);
+    assert_eq!(state[0][3], 2.0, "expected an accepted yaw: {state:?}");
+    assert!((state[0][1] - yaw).abs() * (w as f32 * 0.5) <= 3.0, "{state:?}");
+
+    state[0][3] = 3.0;
+    let pitch = size_of_val(state.as_slice()) as u32;
+    unsafe { ctx.context.UpdateSubresource(&model, 0, None, state.as_ptr().cast(), pitch, 0) };
+    for (alpha, source) in [(0.25, previous), (0.75, current)] {
+        pipe.dispatch_frame_interp_ex(&ctx, &a, &b, &uav, w, h, alpha, 0.5).unwrap();
+        assert_eq!(read::<u32>(&ctx, &output), source, "sharp source at alpha {alpha}");
+    }
+}
+
+#[test]
 fn stage2_large_pitch_locks_onto_the_stud_floor_homography() {
     let ctx = D3d11Context::new(0).expect("hardware GPU required");
     let (w, h) = (960u32, 544u32);

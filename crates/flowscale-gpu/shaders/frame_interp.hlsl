@@ -13,7 +13,7 @@ Texture2D<float4> CurrFrame : register(t1);
 Texture2D<float2> MotionVectors : register(t2);
 Texture2D<float> OcclusionMask : register(t3);
 Texture2D<uint> ProjectedFlow : register(t4);
-Texture2D<float4> GlobalModel : register(t5); // global_motion.hlsl; texel 1 = scroll layer (0, tx, ty, w); zero when unused
+Texture2D<float4> GlobalModel : register(t5); // texel 0 w=3 selects a sharp source; texel 1 stores the scroll layer
 Texture2D<uint> OutlineMask : register(t6);
 RWTexture2D<uint> Projection : register(u1);
 RWTexture2D<float4> OutputFrame : register(u0);
@@ -263,9 +263,10 @@ void main(uint3 tid : SV_DispatchThreadID)
     if (tid.x >= FrameSize.x || tid.y >= FrameSize.y)
         return;
 
-    if (Alpha <= 0.0f || Alpha >= 1.0f)
+    bool sharpSource = GlobalModel.Load(int3(0, 0, 0)).w == 3.0f;
+    if (Alpha <= 0.0f || Alpha >= 1.0f || sharpSource)
     {
-        OutputFrame[tid.xy] = Alpha <= 0.0f ? PrevFrame.Load(int3(tid.xy, 0)) : CurrFrame.Load(int3(tid.xy, 0));
+        OutputFrame[tid.xy] = Alpha < 0.5f ? PrevFrame.Load(int3(tid.xy, 0)) : CurrFrame.Load(int3(tid.xy, 0));
         return;
     }
 

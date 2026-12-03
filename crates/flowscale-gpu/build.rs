@@ -18,6 +18,7 @@ const SHADERS: &[&str] = &[
     "motion_refine.hlsl",
     "motion_coherence.hlsl",
     "global_motion.hlsl",
+    "wide_yaw.hlsl",
     "outline_classify.hlsl",
     "outline_reach.hlsl",
     "frame_interp.hlsl",

@@ -84,6 +84,7 @@ const MOTION_EST_COARSE_LAYER_DXBC: &[u8] =
 const GLOBAL_MOTION_COARSE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_coarse.cso"));
 const GLOBAL_MOTION_FINE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_fine.cso"));
 const GLOBAL_MOTION_RESOLVE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_resolve.cso"));
+const WIDE_YAW_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wide_yaw.cso"));
 const GLOBAL_MOTION_SCROLL_COARSE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_scroll_coarse.cso"));
 const GLOBAL_MOTION_SCROLL_FINE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_scroll_fine.cso"));
 const GLOBAL_MOTION_PLANE_PYRAMID8_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_pyramid8.cso"));
@@ -1727,6 +1728,7 @@ struct GlobalMotion {
     scroll_coarse: ID3D11ComputeShader,
     scroll_fine: ID3D11ComputeShader,
     resolve: ID3D11ComputeShader,
+    wide_yaw: ID3D11ComputeShader,
     votes_uav: ID3D11UnorderedAccessView,
     model_srv: ID3D11ShaderResourceView,
     model_uav: ID3D11UnorderedAccessView,
@@ -1848,7 +1850,8 @@ impl ComputePipeline {
         }
         let timer_ring = Mutex::new(GpuTimerRing::new(&ctx.device)?);
         // Row 0 camera, row 1 scroll layer; model texel 0 camera (motion_est), texel 1 scroll (frame_interp),
-        // texels 2-4 plane model (motion_est).
+        // Texel 0 also carries current-pair yaw (w=2) or sharp-source fallback (w=3).
+        // Texels 2-4 plane model (motion_est), texel 5 plane backoff state.
         let (_, _, votes_uav) = ctx.create_rw_texture(7, 2, DXGI_FORMAT_R32_UINT)?;
         let (_, model_srv, model_uav) =
             ctx.create_rw_texture(GLOBAL_MODEL_TEXELS as u32, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?;
@@ -1891,6 +1894,7 @@ impl ComputePipeline {
             scroll_coarse: ctx.create_compute_shader(GLOBAL_MOTION_SCROLL_COARSE_DXBC)?,
             scroll_fine: ctx.create_compute_shader(GLOBAL_MOTION_SCROLL_FINE_DXBC)?,
             resolve: ctx.create_compute_shader(GLOBAL_MOTION_RESOLVE_DXBC)?,
+            wide_yaw: ctx.create_compute_shader(WIDE_YAW_DXBC)?,
             votes_uav,
             model_srv,
             model_uav,
@@ -2289,6 +2293,8 @@ impl ComputePipeline {
                 ctx.context.CSSetShader(&gm.scroll_fine, None);
                 self.dispatch_fg(ctx, (99u32 * 8).div_ceil(256), 1);
                 ctx.context.CSSetShader(&gm.resolve, None);
+                self.dispatch_fg(ctx, 1, 1);
+                ctx.context.CSSetShader(&gm.wide_yaw, None);
                 self.dispatch_fg(ctx, 1, 1);
                 ctx.context.CSSetShaderResources(0, Some(&[None, None, None, None, None, None, None]));
                 let null_uavs = [None, None, None, None, None];

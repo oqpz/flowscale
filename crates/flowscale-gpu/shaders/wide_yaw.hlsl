@@ -1,0 +1,168 @@
+cbuffer MotionParams : register(b0)
+{
+    uint2 FrameSize;
+    uint2 FlowSize;
+    int SearchRadius;
+    uint BlockRadius;
+    uint PassMode;
+    uint CoarseStride;
+};
+
+Texture2D<float2> LumaPair : register(t3);
+Texture2D<float4> CoarseMotion : register(t6);
+SamplerState LinearClamp : register(s0);
+RWTexture2D<float4> Model : register(u1);
+
+static const uint SampleCount = 128u;
+static const uint CoarseCount = 205u;
+static const uint StillIndex = 102u;
+groupshared float3 Samples[SampleCount];
+groupshared float Costs[256];
+groupshared uint Best;
+groupshared uint Search;
+groupshared float Still;
+groupshared float2 Centre;
+groupshared float2 FinalShift;
+groupshared float YawError;
+groupshared float2 PanCentre;
+
+float2 PanSeed(uint i)
+{
+    uint2 size;
+    CoarseMotion.GetDimensions(size.x, size.y);
+    size = min(size, max(4u, FlowSize / 2u));
+    uint index = i % 9u;
+    uint2 cell = min(uint2((float2(index % 3u, index / 3u) + 0.5f) / 3.0f * float2(size)), size - 1u);
+    float4 motion = CoarseMotion.Load(int3(cell, 0));
+    return (i < 9u ? motion.xy : motion.zw) / (0.5f * float2(FrameSize));
+}
+
+float2 CoarseShift(uint i)
+{
+    return (float2(i % 41u, i / 41u) - float2(20.0f, 2.0f)) / float2(60.0f, 33.75f);
+}
+
+float2 FineShift(uint i)
+{
+    return Centre + (float2(i % 17u, i / 17u) - float2(8.0f, 6.0f)) / float2(480.0f, 270.0f);
+}
+
+float YawCost(float2 shift, bool perspective)
+{
+    float error = 0.0f;
+    uint count = 0u;
+    float yScale = sqrt(1.0f + shift.x * shift.x);
+    [loop] for (uint i = 0u; i < SampleCount; ++i)
+    {
+        float3 p = Samples[i];
+        float inv = perspective ? rcp(1.0f - shift.x * p.x) : 1.0f;
+        float2 q = float2(p.x + shift.x, p.y * (perspective ? yScale : 1.0f)) * inv + float2(0.0f, shift.y);
+        if (any(abs(q) >= 1.0f))
+            continue;
+        float luma = LumaPair.SampleLevel(LinearClamp, q * 0.5f + 0.5f, 0).y;
+        error += min(0.2f, abs(luma - p.z));
+        ++count;
+    }
+    return count >= 90u ? error / float(count) : 1.0f;
+}
+
+// Fast yaw needs a current-pair seed when the preceding field is still and the
+// block search cannot see the new displacement. Keep the plane fit authoritative.
+[numthreads(256, 1, 1)]
+void main(uint lane : SV_GroupIndex)
+{
+    if (lane == 0u)
+        Search = Model[uint2(4, 0)].x < 0.5f ? 1u : 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (Search == 0u)
+        return;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane < SampleCount)
+    {
+        uint hash = lane * 747796405u + 2891336453u;
+        hash ^= hash >> 16u;
+        hash *= 2246822519u;
+        hash ^= hash >> 13u;
+        float2 jitter = float2(hash & 1023u, (hash >> 10u) & 1023u) / 1024.0f;
+        float2 uv = (float2(lane % 16u, lane / 16u) + jitter) / float2(16.0f, 8.0f);
+        // Use world evidence across the view above the weapon and lower HUD.
+        uv.y = 0.10f + 0.64f * uv.y;
+        float2 pair = LumaPair.SampleLevel(LinearClamp, uv, 0);
+        Samples[lane] = float3(uv * 2.0f - 1.0f, pair.x);
+        Costs[lane] = min(0.2f, abs(pair.x - pair.y));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u)
+    {
+        if (lane < stride)
+            Costs[lane] += Costs[lane + stride];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lane == 0u)
+        Still = Costs[0] / float(SampleCount);
+    GroupMemoryBarrierWithGroupSync();
+    if (Still < 0.035f)
+        return;
+    GroupMemoryBarrierWithGroupSync();
+
+    Costs[lane] = lane < CoarseCount ? YawCost(CoarseShift(lane), true) : 1.0f;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u)
+    {
+        Best = StillIndex;
+        for (uint i = 0u; i < CoarseCount; ++i)
+            if (Costs[i] < Costs[Best])
+                Best = i;
+        Centre = CoarseShift(Best);
+        float rival = 1.0f;
+        for (uint j = 0u; j < CoarseCount; ++j)
+            if (abs(CoarseShift(j).x - Centre.x) > 0.05f)
+                rival = min(rival, Costs[j]);
+        Search = abs(Centre.x) >= 0.10f && Costs[Best] < 0.80f * Still && Costs[Best] < 0.85f * rival ? 1u : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (Search == 0u)
+        return;
+    GroupMemoryBarrierWithGroupSync();
+
+    Costs[lane] = lane < 221u ? YawCost(FineShift(lane), true) : 1.0f;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u)
+    {
+        Best = 110u;
+        for (uint k = 0u; k < 221u; ++k)
+            if (Costs[k] < Costs[Best])
+                Best = k;
+        FinalShift = FineShift(Best);
+        YawError = Costs[Best];
+    }
+    GroupMemoryBarrierWithGroupSync();
+    Costs[lane] = lane < 18u ? YawCost(PanSeed(lane), false) : 1.0f;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u)
+    {
+        Best = 0u;
+        for (uint p = 1u; p < 18u; ++p)
+            if (Costs[p] < Costs[Best])
+                Best = p;
+        PanCentre = PanSeed(Best);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    Costs[lane] = lane < 221u ? YawCost(PanCentre + FineShift(lane) - Centre, false) : 1.0f;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u)
+    {
+        float pan = 1.0f;
+        for (uint j = 0u; j < 221u; ++j)
+            pan = min(pan, Costs[j]);
+        // A pan already has a local translation model. The yaw path must explain
+        // perspective variation before it may change that model or select a source.
+        if (pan <= 1.1f * YawError)
+            return;
+        // 2 selects the yaw seed. 3 selects the nearest sharp source frame when
+        // the coarse turn is distinct but the refined alignment is still poor.
+        float fitRatio = YawError / Still;
+        Model[uint2(0, 0)] = float4(fitRatio, FinalShift, fitRatio < 0.45f ? 2.0f : 3.0f);
+    }
+}

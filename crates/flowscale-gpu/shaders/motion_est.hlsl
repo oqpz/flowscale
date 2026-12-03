@@ -15,7 +15,7 @@ Texture2D<float4> CoarseMotion : register(t2);
 Texture2D<float2> LumaPair : register(t3);
 Texture2D<float2> PreviousMotion : register(t4);
 Texture2D<float> PreviousOcclusion : register(t5);
-Texture2D<float4> GlobalModel : register(t6); // global_motion.hlsl: (s, tx, ty, active), v = s * v_prev + t
+Texture2D<float4> GlobalModel : register(t6); // texel 0: history model (w=1), current-pair yaw (w=2), sharp source (w=3)
 SamplerState LinearClamp : register(s0);
 RWTexture2D<float2> MotionVectors : register(u0);
 RWTexture2D<float> OcclusionMask : register(u1);
@@ -721,9 +721,20 @@ void Estimate(uint3 tid, uint3 groupId, uint3 groupThreadId, uint mode, bool all
             // texture. The model vector wins when it matches about as well (the aliases match too). Not over an
             // active plane model: that one is fitted to this pair over the whole frame, while s * v_prev
             // scales the last field's sub-pixel errors by s (4.5x on a flick's peak frame).
-            float4 model = (mode & 16u) != 0u ? GlobalModel.Load(int3(0, 0, 0)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
-            int2 globalSeed = int2(round(model.x * PreviousMotion.Load(int3(tid.xy, 0)) + model.yz));
-            if (model.w > 0.5f && dot(globalSeed, globalSeed) > 576 && planeState.x < 0.5f)
+            float4 model = (mode & 32u) != 0u ? GlobalModel.Load(int3(0, 0, 0)) : 0.0f;
+            float2 seed = 0.0f;
+            if (model.w == 1.0f && (mode & 16u) != 0u)
+                seed = model.x * PreviousMotion.Load(int3(tid.xy, 0)) + model.yz;
+            else if (model.w == 2.0f)
+            {
+                float2 halfSize = 0.5f * float2(FrameSize);
+                float2 p = (float2(center) + 0.5f) / halfSize - 1.0f;
+                float2 q = float2(p.x + model.y, p.y * sqrt(1.0f + model.y * model.y))
+                    / (1.0f - model.y * p.x) + float2(0.0f, model.z);
+                seed = (q - p) * halfSize;
+            }
+            int2 globalSeed = int2(round(seed));
+            if (dot(globalSeed, globalSeed) > 576 && planeState.x < 0.5f)
             {
                 int2 globalOffset = globalSeed;
                 float globalSad = 1e30f;

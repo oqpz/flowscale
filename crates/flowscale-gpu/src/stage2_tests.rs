@@ -790,7 +790,7 @@ fn stage2_replay_recorded_pans() {
 }
 
 #[test]
-fn plane_backoff_probes_periodically_and_resets_on_a_new_pair_chain() {
+fn plane_backoff_grows_caps_and_resets_on_a_new_pair_chain() {
     let side = 128;
     let ctx = D3d11Context::new(0).expect("hardware GPU required");
     let mut pipe = ComputePipeline::new_with_flow_scale(&ctx, side, side, 60).unwrap();
@@ -805,17 +805,23 @@ fn plane_backoff_probes_periodically_and_resets_on_a_new_pair_chain() {
         pipe.dispatch_motion_est(&ctx, previous, &frame, side, side, radius).unwrap();
         let layers: Vec<[f32; 4]> = read(&ctx, &model);
         assert_eq!(layers[4][0], 0.0);
-        [layers[5][0], layers[5][1]]
+        [layers[5][0], layers[5][1], layers[5][2]]
     };
     for inactive in 1..8 {
-        assert_eq!(step(&frame), [inactive as f32, 0.0]);
+        assert_eq!(step(&frame), [inactive as f32, 0.0, 0.0]);
     }
-    assert_eq!(step(&frame), [8.0, 23.0]);
-    for remaining in (0..23).rev() {
-        assert_eq!(step(&frame), [8.0, remaining as f32]);
+    for period in [24, 64, 160, 300, 300] {
+        assert_eq!(step(&frame), [8.0, (period - 1) as f32, period as f32]);
+        for remaining in (0..period - 1).rev() {
+            assert_eq!(step(&frame), [8.0, remaining as f32, period as f32]);
+        }
     }
-    assert_eq!(step(&frame), [8.0, 23.0]);
-    assert_eq!(step(&discontinuity), [1.0, 0.0]);
+    assert_eq!(step(&frame), [8.0, 299.0, 300.0]);
+    assert_eq!(step(&discontinuity), [1.0, 0.0, 0.0]);
+    for inactive in 2..8 {
+        assert_eq!(step(&frame), [inactive as f32, 0.0, 0.0]);
+    }
+    assert_eq!(step(&frame), [8.0, 23.0, 24.0]);
 }
 
 #[test]

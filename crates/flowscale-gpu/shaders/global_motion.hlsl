@@ -27,7 +27,7 @@ RWTexture2D<uint> Votes : register(u0);
 // else 1 (tight), 2 (loose), or 3 (tight with sparse texture), plus the changed share.
 // (2, 0), (3, 0): plane model h0..h7; (4, 0): (active, cost, standing-still cost, 0).
 RWTexture2D<float4> Model : register(u1);
-// Texel 5 stores the inactive streak and the number of pairs left before the next probe.
+// Texel 5 stores the inactive streak, remaining skipped pairs, and current probe interval.
 static const uint PLANE_BACKOFF = 64u; // MotionParams.pass_mode bit 6.
 static const uint MOTION_HISTORY = 4u;
 static const uint PLANE_BACKOFF_HISTORY = PLANE_BACKOFF | MOTION_HISTORY;
@@ -1010,16 +1010,21 @@ void resolve()
     }
     if ((PassMode & PLANE_BACKOFF) != 0u)
     {
-        float2 probe = Model[uint2(5, 0)].xy;
+        float3 probe = (PassMode & MOTION_HISTORY) != 0u ? Model[uint2(5, 0)].xyz : 0.0f;
         if (skipped)
             probe.y -= 1.0f;
+        else if (plane.x > 0.5f)
+            probe = 0.0f;
         else
         {
-            float priorInactive = (PassMode & MOTION_HISTORY) != 0u ? probe.x : 0.0f;
-            probe.x = plane.x > 0.5f ? 0.0f : min(priorInactive + 1.0f, 8.0f);
-            probe.y = probe.x >= 8.0f ? 23.0f : 0.0f;
+            probe.x = min(probe.x + 1.0f, 8.0f);
+            if (probe.x >= 8.0f)
+            {
+                probe.z = probe.z < 24.0f ? 24.0f : probe.z < 64.0f ? 64.0f : probe.z < 160.0f ? 160.0f : 300.0f;
+                probe.y = probe.z - 1.0f;
+            }
         }
-        Model[uint2(5, 0)] = float4(probe, 0.0f, 0.0f);
+        Model[uint2(5, 0)] = float4(probe, 0.0f);
     }
 
     float s;

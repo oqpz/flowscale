@@ -27,6 +27,26 @@ RWTexture2D<uint> Votes : register(u0);
 // else 1 (tight), 2 (loose), or 3 (tight with sparse texture), plus the changed share.
 // (2, 0), (3, 0): plane model h0..h7; (4, 0): (active, cost, standing-still cost, 0).
 RWTexture2D<float4> Model : register(u1);
+// Texel 5 stores the inactive streak and the number of pairs left before the next probe.
+static const uint PLANE_BACKOFF = 64u; // MotionParams.pass_mode bit 6.
+static const uint MOTION_HISTORY = 4u;
+static const uint PLANE_BACKOFF_HISTORY = PLANE_BACKOFF | MOTION_HISTORY;
+bool SkipPlaneSearch()
+{
+    return (PassMode & PLANE_BACKOFF_HISTORY) == PLANE_BACKOFF_HISTORY && Model[uint2(5, 0)].y > 0.0f;
+}
+
+groupshared uint SkipPlaneGroup;
+bool SkipPlaneSearchForGroup(uint lane)
+{
+    if ((PassMode & PLANE_BACKOFF_HISTORY) != PLANE_BACKOFF_HISTORY) return false;
+    if (lane == 0u)
+        SkipPlaneGroup = SkipPlaneSearch() ? 1u : 0u;
+    GroupMemoryBarrierWithGroupSync();
+    bool skip = SkipPlaneGroup != 0u;
+    GroupMemoryBarrierWithGroupSync();
+    return skip;
+}
 // Plane model: (prev, curr) luma at 1/8, 1/16 and 1/32 resolution, and per-start candidates (h0..3, h4..7, cost);
 // after the PLANE_STARTS rows: the last pair's map (HIST_LAST), then the scanned scales (HIST_SCAN).
 Texture2D<float2> PlaneLuma8 : register(t4);
@@ -376,6 +396,7 @@ uint2 PlaneLevelSize(uint level, bool pyr32)
 [numthreads(8, 8, 1)]
 void plane_pyramid8(uint3 tid : SV_DispatchThreadID)
 {
+    if (SkipPlaneSearch()) return;
     uint2 size, fine;
     PlaneOut8.GetDimensions(size.x, size.y);
     LumaPair.GetDimensions(fine.x, fine.y);
@@ -386,6 +407,7 @@ void plane_pyramid8(uint3 tid : SV_DispatchThreadID)
 [numthreads(8, 8, 1)]
 void plane_pyramid16(uint3 tid : SV_DispatchThreadID)
 {
+    if (SkipPlaneSearch()) return;
     uint2 size, fine;
     PlaneOut16.GetDimensions(size.x, size.y);
     PlaneLuma8.GetDimensions(fine.x, fine.y);
@@ -396,6 +418,7 @@ void plane_pyramid16(uint3 tid : SV_DispatchThreadID)
 [numthreads(8, 8, 1)]
 void plane_pyramid32(uint3 tid : SV_DispatchThreadID)
 {
+    if (SkipPlaneSearch()) return;
     uint2 size, fine;
     PlaneOut32.GetDimensions(size.x, size.y);
     PlaneLuma16.GetDimensions(fine.x, fine.y);
@@ -553,6 +576,7 @@ float HistScale(uint lane)
 groupshared uint HistPick;
 void PlaneFit(uint3 gid, uint lane, bool near, bool scan, bool pyr32)
 {
+    if (SkipPlaneSearchForGroup(lane)) return;
     float k = 0.5f * float(FrameSize.x);
     float2 centre = 0.5f * float2(FrameSize);
     float2 limit = float2(FrameSize) - 2.0f;
@@ -804,6 +828,7 @@ bool HistInlier(float h[8], float4 c, float tolerance)
 [numthreads(PLANE_THREADS, 1, 1)]
 void plane_history(uint lane : SV_GroupIndex)
 {
+    if (SkipPlaneSearchForGroup(lane)) return;
     float k = 0.5f * float(FrameSize.x);
     float2 centre = 0.5f * float2(FrameSize);
     float tolerance = HIST_INLIER / k;
@@ -905,8 +930,7 @@ void plane_history(uint lane : SV_GroupIndex)
 [numthreads(PLANE_THREADS, 1, 1)]
 void plane_history_scan(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) { PlaneFit(gid, lane, true, true, false); }
 
-[numthreads(1, 1, 1)]
-void resolve()
+float4 ResolvePlane()
 {
     // Plane model: the best start, active when it clearly beats standing still. On an evenly studded floor a
     // whole-floor shift by one stud is itself a perspective map and fits about as well as the true motion:
@@ -967,7 +991,36 @@ void resolve()
         && all(abs(planeA) < 4.0f) && all(abs(planeB) < 4.0f);
     Model[uint2(2, 0)] = planeA;
     Model[uint2(3, 0)] = planeB;
-    Model[uint2(4, 0)] = float4(planeActive ? 1.0f : 0.0f, planeCost.x, planeCost.y, 0.0f);
+    return float4(planeActive ? 1.0f : 0.0f, planeCost.x, planeCost.y, 0.0f);
+}
+
+[numthreads(1, 1, 1)]
+void resolve()
+{
+    bool skipped = SkipPlaneSearch();
+    float4 plane = 0.0f;
+    [branch] if (skipped)
+    {
+        Model[uint2(2, 0)] = 0.0f;
+        Model[uint2(3, 0)] = 0.0f;
+    }
+    else
+    {
+        plane = ResolvePlane();
+    }
+    if ((PassMode & PLANE_BACKOFF) != 0u)
+    {
+        float2 probe = Model[uint2(5, 0)].xy;
+        if (skipped)
+            probe.y -= 1.0f;
+        else
+        {
+            float priorInactive = (PassMode & MOTION_HISTORY) != 0u ? probe.x : 0.0f;
+            probe.x = plane.x > 0.5f ? 0.0f : min(priorInactive + 1.0f, 8.0f);
+            probe.y = probe.x >= 8.0f ? 23.0f : 0.0f;
+        }
+        Model[uint2(5, 0)] = float4(probe, 0.0f, 0.0f);
+    }
 
     float s;
     float2 t;
@@ -1013,6 +1066,6 @@ void resolve()
     // the strata) and almost none of the change is displaced texture. Model texel 4 .w (unused before).
     bool pureTint = scrollWeight == 0.0f && Votes[uint2(4, 1)] >= 8u && Votes[uint2(4, 1)] < SAMPLES / 4u
         && texCount < 16u && textured < SAMPLES * 3u / 20u;
-    Model[uint2(4, 0)] = float4(planeActive ? 1.0f : 0.0f, planeCost.x, planeCost.y, pureTint ? 1.0f : 0.0f);
+    Model[uint2(4, 0)] = float4(plane.xyz, pureTint ? 1.0f : 0.0f);
 }
 

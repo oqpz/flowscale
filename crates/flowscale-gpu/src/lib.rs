@@ -1716,6 +1716,7 @@ pub struct ComputePipeline {
     timer_ring: Mutex<GpuTimerRing>,
     /// `FLOWSCALE_EMULATE_IGPU`: repeat factor for motion/interpolation dispatches (1 = off).
     emulate_repeat: u32,
+    plane_backoff: bool,
 }
 
 /// Frame-wide camera-turn model `v = s * v_prev + t` (global_motion.hlsl) for flicks past the local search.
@@ -1848,7 +1849,7 @@ impl ComputePipeline {
         // Row 0 camera, row 1 scroll layer; model texel 0 camera (motion_est), texel 1 scroll (frame_interp),
         // texels 2-4 plane model (motion_est).
         let (_, _, votes_uav) = ctx.create_rw_texture(7, 2, DXGI_FORMAT_R32_UINT)?;
-        let (_, model_srv, model_uav) = ctx.create_rw_texture(5, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?;
+        let (_, model_srv, model_uav) = ctx.create_rw_texture(6, 1, DXGI_FORMAT_R32G32B32A32_FLOAT)?;
         // The first pyramid pass reads both history inputs before producing either one.
         unsafe {
             ctx.context.ClearUnorderedAccessViewFloat(&motion_uav, &[0.0; 4]);
@@ -1939,6 +1940,7 @@ impl ComputePipeline {
             interp_cb: ctx.create_constant_buffer::<InterpParams>()?,
             linear_clamp: ctx.create_linear_clamp_sampler()?,
             emulate_repeat: emulate_igpu_repeat(std::env::var("FLOWSCALE_EMULATE_IGPU").ok().as_deref()),
+            plane_backoff: std::env::var_os("FLOWSCALE_PLANE_BACKOFF").is_some_and(|value| value == "1"),
             luma_srv,
             luma_uav,
             luma_width,
@@ -2208,7 +2210,8 @@ impl ComputePipeline {
                 | (u32::from(use_history) << 2)
                 | (u32::from(use_low_seed) << 3)
                 | (u32::from(use_global) << 4)
-                | (u32::from(use_pyramid) << 5),
+                | (u32::from(use_pyramid) << 5)
+                | (u32::from(self.plane_backoff) << 6),
             coarse_stride,
         };
         if !use_pyramid {
@@ -2233,16 +2236,16 @@ impl ComputePipeline {
                 );
                 ctx.context.CSSetSamplers(0, Some(&[Some(self.linear_clamp.clone())]));
                 // Plane model (history-free): 1/8, 1/16 and 1/32 luma pairs from the quarter-res pair, then the fit.
-                let uavs = [None, None, Some(gm.plane_luma8_uav.clone())];
+                let uavs = [None, Some(gm.model_uav.clone()), Some(gm.plane_luma8_uav.clone())];
                 ctx.context.CSSetUnorderedAccessViews(0, 3, Some(uavs.as_ptr()), None);
                 ctx.context.CSSetShader(&gm.plane_pyramid8, None);
                 self.dispatch_fg(ctx, gm.plane_size8[0].div_ceil(8), gm.plane_size8[1].div_ceil(8));
-                let uavs = [None, None, None, Some(gm.plane_luma16_uav.clone())];
+                let uavs = [None, Some(gm.model_uav.clone()), None, Some(gm.plane_luma16_uav.clone())];
                 ctx.context.CSSetUnorderedAccessViews(0, 4, Some(uavs.as_ptr()), None);
                 ctx.context.CSSetShaderResources(4, Some(&[Some(gm.plane_luma8_srv.clone())]));
                 ctx.context.CSSetShader(&gm.plane_pyramid16, None);
                 self.dispatch_fg(ctx, gm.plane_size16[0].div_ceil(8), gm.plane_size16[1].div_ceil(8));
-                let uavs = [None, None, None, None, None, Some(gm.plane_luma32_uav.clone())];
+                let uavs = [None, Some(gm.model_uav.clone()), None, None, None, Some(gm.plane_luma32_uav.clone())];
                 ctx.context.CSSetUnorderedAccessViews(0, 6, Some(uavs.as_ptr()), None);
                 ctx.context.CSSetShaderResources(5, Some(&[Some(gm.plane_luma16_srv.clone())]));
                 ctx.context.CSSetShader(&gm.plane_pyramid32, None);

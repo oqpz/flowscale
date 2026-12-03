@@ -789,6 +789,83 @@ fn stage2_replay_recorded_pans() {
 }
 
 #[test]
+fn plane_backoff_probes_periodically_and_resets_on_a_new_pair_chain() {
+    let side = 128;
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let mut pipe = ComputePipeline::new_with_flow_scale(&ctx, side, side, 60).unwrap();
+    pipe.plane_backoff = true;
+    let pixels = vec![0xff606060; (side * side) as usize];
+    let frame = upload(&ctx, side, side, &pixels);
+    let discontinuity = upload(&ctx, side, side, &pixels);
+    let model: ID3D11Texture2D =
+        unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
+    let radius = search_radius_for_fg_size(FrameGenerationSize::Performance);
+    let step = |previous| {
+        pipe.dispatch_motion_est(&ctx, previous, &frame, side, side, radius).unwrap();
+        let layers: Vec<[f32; 4]> = read(&ctx, &model);
+        assert_eq!(layers[4][0], 0.0);
+        [layers[5][0], layers[5][1]]
+    };
+    for inactive in 1..8 {
+        assert_eq!(step(&frame), [inactive as f32, 0.0]);
+    }
+    assert_eq!(step(&frame), [8.0, 23.0]);
+    for remaining in (0..23).rev() {
+        assert_eq!(step(&frame), [8.0, remaining as f32]);
+    }
+    assert_eq!(step(&frame), [8.0, 23.0]);
+    assert_eq!(step(&discontinuity), [1.0, 0.0]);
+}
+
+#[test]
+fn plane_backoff_model_keeps_opaque_hud_boxes_unchanged() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (640u32, 240u32);
+    let (midpoint, _, uav) = ctx.create_rw_texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    let inside_hud = |x, y| (24..74).contains(&y)
+        && [(36, 84), (106, 154), (176, 224)].iter().any(|&(left, right)| (left..right).contains(&x));
+    for (dx, dy) in [(0, 68), (40, 90)] {
+        let frame = |dx, dy| (0..w * h).map(|index| {
+            let (x, y) = ((index % w) as i32, (index / w) as i32);
+            let (world_x, world_y): (i32, i32) = (x - dx, y - dy);
+            let gray = if inside_hud(x, y) { 28 } else if world_y < -20 { 205 }
+                else { 100 + ((world_x.div_euclid(6) * 7 + world_y.div_euclid(6) * 13) & 15) as u32 };
+            0xff000000 | (gray * 0x010101)
+        }).collect::<Vec<_>>();
+        let prev = upload(&ctx, w, h, &frame(0, 0));
+        let curr = upload(&ctx, w, h, &frame(dx, dy));
+        for (scale, radius) in [(70, 5), (100, 8)] {
+            let pipe = ComputePipeline::new_with_flow_scale(&ctx, w, h, scale).unwrap();
+            pipe.motion_radius.store(radius, Ordering::Relaxed);
+            let (fw, fh) = (pipe.flow_width, pipe.flow_height);
+            let flow: Vec<_> = (0..fw * fh).map(|index| {
+                let (x, y) = (index % fw, index / fw);
+                let covered = (y * h / fh..((y + 1) * h).div_ceil(fh)).any(|iy| {
+                    (x * w / fw..((x + 1) * w).div_ceil(fw)).any(|ix| inside_hud(ix as i32, iy as i32))
+                });
+                if covered { [0.0, 0.0] } else { [dx as f32, dy as f32] }
+            }).collect();
+            let model: ID3D11Texture2D =
+                unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
+            let mut layers = [[0.0f32; 4]; 6];
+            layers[1][0] = 1.97;
+            layers[5] = [8.0, 23.0, 0.0, 0.0];
+            unsafe {
+                ctx.context.UpdateSubresource(&pipe.motion_tex, 0, None, flow.as_ptr().cast(), fw * 8, 0);
+                ctx.context.UpdateSubresource(&model, 0, None, layers.as_ptr().cast(), 6 * 16, 0);
+            }
+            pipe.dispatch_frame_interp_ex(&ctx, &prev, &curr, &uav, w, h, 0.5, 0.5).unwrap();
+            let pixels: Vec<u32> = read(&ctx, &midpoint);
+            let changed = pixels.iter().enumerate().filter(|&(index, &color)| {
+                inside_hud((index as u32 % w) as i32, (index as u32 / w) as i32)
+                    && color & 255 != 28
+            }).count();
+            assert_eq!(changed, 0, "{scale}% flow, pan ({dx}, {dy})");
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires a four-frame F9 capture burst"]
 fn stage2_replay_f9_burst() {
     let first = std::path::PathBuf::from(std::env::var_os("FLOWSCALE_FG_REPLAY_INPUT").unwrap());
@@ -800,7 +877,11 @@ fn stage2_replay_f9_burst() {
     std::fs::create_dir_all(&output).unwrap();
 
     let ctx = D3d11Context::new(0).expect("hardware GPU required");
-    let pipe = ComputePipeline::new_with_flow_scale(&ctx, w, h, 100).unwrap();
+    let flow_scale = std::env::var("FLOWSCALE_FG_REPLAY_SCALE")
+        .map_or(100, |value| value.parse().expect("invalid replay flow scale"));
+    let warmup = std::env::var("FLOWSCALE_FG_REPLAY_WARMUP")
+        .map_or(0, |value| value.parse().expect("invalid replay warmup count"));
+    let pipe = ComputePipeline::new_with_flow_scale(&ctx, w, h, flow_scale).unwrap();
     let (midpoint, _, uav) = ctx.create_rw_texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
     let model: ID3D11Texture2D =
         unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
@@ -815,12 +896,21 @@ fn stage2_replay_f9_burst() {
         upload(&ctx, w, h, &pixels)
     }).collect();
 
+    for _ in 0..warmup {
+        pipe.dispatch_motion_est(&ctx, &frames[0], &frames[0], w, h, radius).unwrap();
+    }
+    pipe.timer_ring.lock().unwrap().finish_frame_and_poll(&ctx.context);
+    let _: Vec<[f32; 4]> = read(&ctx, &model);
+
     for (index, pair) in frames.windows(2).enumerate() {
         pipe.dispatch_motion_est(&ctx, &pair[0], &pair[1], w, h, radius).unwrap();
         pipe.dispatch_frame_interp_ex(&ctx, &pair[0], &pair[1], &uav, w, h, 0.5, 0.5).unwrap();
+        pipe.timer_ring.lock().unwrap().finish_frame_and_poll(&ctx.context);
         let pixels: Vec<[u8; 4]> = read(&ctx, &midpoint);
         let layers: Vec<[f32; 4]> = read(&ctx, &model);
         let flow: Vec<[f32; 2]> = read(&ctx, &pipe.motion_tex);
+        pipe.timer_ring.lock().unwrap().finish_frame_and_poll(&ctx.context);
+        eprintln!("{name} {index}: motion_ms={:?} probe={:?}", pipe.last_gpu_timing_sample().and_then(|sample| sample.motion_ms), &layers[5][..2]);
         eprintln!("{name} {index}->{}: camera {:?}, scroll {:?}, plane {:?} h {:?} {:?}", index + 1, layers[0], layers[1], layers[4], layers[2], layers[3]);
         if layers[1][0] != 0.0 {
             let scores: Vec<u32> = read(&ctx, &votes);

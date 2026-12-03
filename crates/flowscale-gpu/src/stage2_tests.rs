@@ -790,40 +790,32 @@ fn stage2_replay_recorded_pans() {
 }
 
 #[test]
-fn plane_backoff_stays_asleep_until_motion_or_pair_chain_changes() {
+fn plane_backoff_probes_periodically_and_resets_on_a_new_pair_chain() {
     let side = 128;
     let ctx = D3d11Context::new(0).expect("hardware GPU required");
     let mut pipe = ComputePipeline::new_with_flow_scale(&ctx, side, side, 60).unwrap();
     pipe.plane_backoff = true;
-    let pixel = |x: u32, y: u32| {
-        let tile = (x / 4 + (y / 4) * 257).wrapping_mul(747_796_405);
-        0xff000000 | (((tile ^ (tile >> 13)) & 255) * 0x010101)
-    };
-    let make_frame = |shift: u32| {
-        (0..side * side).map(|i| pixel((i % side + side - shift) % side, i / side)).collect::<Vec<_>>()
-    };
-    let pixels = make_frame(0);
+    let pixels = vec![0xff606060; (side * side) as usize];
     let frame = upload(&ctx, side, side, &pixels);
     let discontinuity = upload(&ctx, side, side, &pixels);
     let model: ID3D11Texture2D =
         unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
     let radius = search_radius_for_fg_size(FrameGenerationSize::Performance);
-    let moved = upload(&ctx, side, side, &make_frame(24));
-    let step = |previous, current| {
-        pipe.dispatch_motion_est(&ctx, previous, current, side, side, radius).unwrap();
+    let step = |previous| {
+        pipe.dispatch_motion_est(&ctx, previous, &frame, side, side, radius).unwrap();
         let layers: Vec<[f32; 4]> = read(&ctx, &model);
         assert_eq!(layers[4][0], 0.0);
         [layers[5][0], layers[5][1]]
     };
     for inactive in 1..8 {
-        assert_eq!(step(&frame, &frame), [inactive as f32, 0.0]);
+        assert_eq!(step(&frame), [inactive as f32, 0.0]);
     }
-    for _ in 0..48 {
-        assert_eq!(step(&frame, &frame), [8.0, 1.0]);
+    assert_eq!(step(&frame), [8.0, 23.0]);
+    for remaining in (0..23).rev() {
+        assert_eq!(step(&frame), [8.0, remaining as f32]);
     }
-    assert_eq!(step(&frame, &moved), [8.0, 0.0]);
-    assert_eq!(step(&moved, &moved), [8.0, 1.0]);
-    assert_eq!(step(&discontinuity, &frame), [1.0, 0.0]);
+    assert_eq!(step(&frame), [8.0, 23.0]);
+    assert_eq!(step(&discontinuity), [1.0, 0.0]);
 }
 
 #[test]
@@ -858,7 +850,7 @@ fn plane_backoff_model_keeps_opaque_hud_boxes_unchanged() {
                 unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
             let mut layers = [[0.0f32; 4]; GLOBAL_MODEL_TEXELS];
             layers[1][0] = 1.97;
-            layers[5] = [8.0, 1.0, 0.0, 0.0];
+            layers[5] = [8.0, 23.0, 0.0, 0.0];
             unsafe {
                 ctx.context.UpdateSubresource(&pipe.motion_tex, 0, None, flow.as_ptr().cast(), fw * 8, 0);
                 ctx.context.UpdateSubresource(&model, 0, None, layers.as_ptr().cast(), size_of_val(&layers) as u32, 0);

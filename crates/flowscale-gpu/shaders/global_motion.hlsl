@@ -27,8 +27,7 @@ RWTexture2D<uint> Votes : register(u0);
 // else 1 (tight), 2 (loose), or 3 (tight with sparse texture), plus the changed share.
 // (2, 0), (3, 0): plane model h0..h7; (4, 0): (active, cost, standing-still cost, 0).
 RWTexture2D<float4> Model : register(u1);
-// Texel 5 stores the inactive streak and whether the next pair can skip the plane search.
-// Texels 6–14 store the 3x3 coarse flow grid at the start of backoff.
+// Texel 5 stores the inactive streak and the number of pairs left before the next probe.
 static const uint PLANE_BACKOFF = 64u; // MotionParams.pass_mode bit 6.
 static const uint MOTION_HISTORY = 4u;
 static const uint PLANE_BACKOFF_HISTORY = PLANE_BACKOFF | MOTION_HISTORY;
@@ -995,26 +994,6 @@ float4 ResolvePlane()
     return float4(planeActive ? 1.0f : 0.0f, planeCost.x, planeCost.y, 0.0f);
 }
 
-bool PlaneMotionChanged(bool remember)
-{
-    uint2 size;
-    CoarseMotion.GetDimensions(size.x, size.y);
-    size = min(size, max(4u, FlowSize / 2u));
-    uint changed = 0u;
-    [unroll] for (uint i = 0u; i < 9u; ++i)
-    {
-        uint2 cell = min(uint2((float2(i % 3u, i / 3u) + 0.5f) * float2(size) / 3.0f), size - 1u);
-        float2 motion = CoarseMotion.Load(int3(cell, 0)).xy;
-        uint2 reference = uint2(6u + i, 0);
-        if (remember)
-            Model[reference] = float4(motion, 0.0f, 0.0f);
-        else
-            changed += any(abs(motion - Model[reference].xy) >= 8.0f) ? 1u : 0u;
-    }
-    // A majority of tiles must move away from the motion that put the plane to sleep.
-    return changed >= 5u;
-}
-
 [numthreads(1, 1, 1)]
 void resolve()
 {
@@ -1033,17 +1012,12 @@ void resolve()
     {
         float2 probe = Model[uint2(5, 0)].xy;
         if (skipped)
-        {
-            if (PlaneMotionChanged(false))
-                probe.y = 0.0f;
-        }
+            probe.y -= 1.0f;
         else
         {
             float priorInactive = (PassMode & MOTION_HISTORY) != 0u ? probe.x : 0.0f;
             probe.x = plane.x > 0.5f ? 0.0f : min(priorInactive + 1.0f, 8.0f);
-            probe.y = probe.x >= 8.0f ? 1.0f : 0.0f;
-            if (probe.y > 0.0f)
-                PlaneMotionChanged(true);
+            probe.y = probe.x >= 8.0f ? 23.0f : 0.0f;
         }
         Model[uint2(5, 0)] = float4(probe, 0.0f, 0.0f);
     }

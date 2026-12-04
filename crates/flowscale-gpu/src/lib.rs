@@ -1721,7 +1721,7 @@ pub struct ComputePipeline {
     plane_backoff: bool,
 }
 
-/// Frame-wide camera-turn model `v = s * v_prev + t` (global_motion.hlsl) for flicks past the local search.
+/// Camera models for turns beyond the local search: history scaling/translation and current-pair yaw/roll.
 struct GlobalMotion {
     coarse: ID3D11ComputeShader,
     fine: ID3D11ComputeShader,

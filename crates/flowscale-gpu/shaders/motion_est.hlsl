@@ -15,7 +15,7 @@ Texture2D<float4> CoarseMotion : register(t2);
 Texture2D<float2> LumaPair : register(t3);
 Texture2D<float2> PreviousMotion : register(t4);
 Texture2D<float> PreviousOcclusion : register(t5);
-Texture2D<float4> GlobalModel : register(t6); // texel 0: history model (w=1), current-pair yaw (w=2), sharp source (w=3)
+Texture2D<float4> GlobalModel : register(t6); // texel 0: history (w=1), roll/yaw/vertical shift (w=2), sharp source (w=3)
 SamplerState LinearClamp : register(s0);
 RWTexture2D<float2> MotionVectors : register(u0);
 RWTexture2D<float> OcclusionMask : register(u1);
@@ -730,7 +730,11 @@ void Estimate(uint3 tid, uint3 groupId, uint3 groupThreadId, uint mode, bool all
                 float2 halfSize = 0.5f * float2(FrameSize);
                 float2 p = (float2(center) + 0.5f) / halfSize - 1.0f;
                 float2 q = float2(p.x + model.y, p.y * sqrt(1.0f + model.y * model.y))
-                    / (1.0f - model.y * p.x) + float2(0.0f, model.z);
+                    / (1.0f - model.y * p.x);
+                float s, c;
+                sincos(model.x, s, c);
+                float aspect = float(FrameSize.x) / float(FrameSize.y);
+                q = float2(c * q.x + s * q.y / aspect, -s * q.x * aspect + c * q.y) + float2(0.0f, model.z);
                 seed = (q - p) * halfSize;
             }
             int2 globalSeed = int2(round(seed));

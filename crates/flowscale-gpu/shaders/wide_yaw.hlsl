@@ -24,6 +24,7 @@ groupshared float Still;
 groupshared float2 Centre;
 groupshared float2 FinalShift;
 groupshared float YawError;
+groupshared float FinalRoll;
 groupshared float2 PanCentre;
 
 float2 PanSeed(uint i)
@@ -47,16 +48,22 @@ float2 FineShift(uint i)
     return Centre + (float2(i % 17u, i / 17u) - float2(8.0f, 6.0f)) / float2(480.0f, 270.0f);
 }
 
-float YawCost(float2 shift, bool perspective)
+float YawCost(float2 shift, bool perspective, float roll = 0.0f)
 {
     float error = 0.0f;
     uint count = 0u;
     float yScale = sqrt(1.0f + shift.x * shift.x);
+    float s, c;
+    sincos(roll, s, c);
+    float aspect = float(FrameSize.x) / float(FrameSize.y);
     [loop] for (uint i = 0u; i < SampleCount; ++i)
     {
         float3 p = Samples[i];
         float inv = perspective ? rcp(1.0f - shift.x * p.x) : 1.0f;
-        float2 q = float2(p.x + shift.x, p.y * (perspective ? yScale : 1.0f)) * inv + float2(0.0f, shift.y);
+        float2 q = float2(p.x + shift.x, p.y * (perspective ? yScale : 1.0f)) * inv;
+        if (perspective)
+            q = float2(c * q.x + s * q.y / aspect, -s * q.x * aspect + c * q.y);
+        q += float2(0.0f, shift.y);
         if (any(abs(q) >= 1.0f))
             continue;
         float luma = LumaPair.SampleLevel(LinearClamp, q * 0.5f + 0.5f, 0).y;
@@ -139,6 +146,31 @@ void main(uint lane : SV_GroupIndex)
         YawError = Costs[Best];
     }
     GroupMemoryBarrierWithGroupSync();
+    // A small camera roll can put the correct vector beyond the fine pass's local search.
+    Costs[lane] = lane < 9u ? YawCost(FinalShift, true, (float(lane) - 4.0f) * 0.005f) : 1.0f;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u)
+    {
+        Best = 4u;
+        for (uint r = 0u; r < 9u; ++r)
+            if (Costs[r] < Costs[Best]) Best = r;
+        FinalRoll = (float(Best) - 4.0f) * 0.005f;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float2 shiftOffset = (float2(lane % 3u, (lane / 3u) % 3u) - 1.0f) / float2(480.0f, 270.0f);
+    float rollOffset = (float(lane / 9u) - 1.0f) * 0.0025f;
+    Costs[lane] = lane < 27u ? YawCost(FinalShift + shiftOffset, true, FinalRoll + rollOffset) : 1.0f;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u)
+    {
+        Best = 13u;
+        for (uint r = 0u; r < 27u; ++r)
+            if (Costs[r] < Costs[Best]) Best = r;
+        FinalShift += (float2(Best % 3u, (Best / 3u) % 3u) - 1.0f) / float2(480.0f, 270.0f);
+        FinalRoll += (float(Best / 9u) - 1.0f) * 0.0025f;
+        YawError = Costs[Best];
+    }
+    GroupMemoryBarrierWithGroupSync();
     Costs[lane] = lane < 18u ? YawCost(PanSeed(lane), false) : 1.0f;
     GroupMemoryBarrierWithGroupSync();
     if (lane == 0u)
@@ -161,9 +193,9 @@ void main(uint lane : SV_GroupIndex)
         // perspective variation before it may change that model or select a source.
         if (pan <= 1.1f * YawError)
             return;
-        // 2 selects the yaw seed. 3 selects the nearest sharp source frame when
+        // 2 stores roll in x and yaw/vertical shift in yz. 3 selects a sharp source when
         // the coarse turn is distinct but the refined alignment is still poor.
         float fitRatio = YawError / Still;
-        Model[uint2(0, 0)] = float4(fitRatio, FinalShift, fitRatio < 0.45f ? 2.0f : 3.0f);
+        Model[uint2(0, 0)] = float4(fitRatio < 0.45f ? FinalRoll : fitRatio, FinalShift, fitRatio < 0.45f ? 2.0f : 3.0f);
     }
 }

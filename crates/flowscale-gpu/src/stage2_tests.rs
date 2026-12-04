@@ -978,6 +978,50 @@ fn fast_yaw_starts_from_the_current_pair_and_can_show_a_sharp_source() {
 }
 
 #[test]
+fn moderate_diagonal_turn_after_stillness_keeps_world_flow() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (1920, 1080);
+    let (yaw, pitch) = (0.065_f32, 0.03_f32);
+    let mut pipe = ComputePipeline::new_with_flow_scale(&ctx, w, h, 60).unwrap();
+    pipe.plane_backoff = true;
+    let frame = |moved: bool| {
+        let pixels: Vec<_> = (0..w * h).map(|i| {
+            let u = 2.0 * (i % w) as f32 / w as f32 - 1.0;
+            let v = 2.0 * (i / w) as f32 / h as f32 - 1.0;
+            let x = if moved { (u - yaw) / (1.0 + yaw * u) } else { u };
+            let y = if moved { (v - pitch) * (1.0 - yaw * x) / (1.0 + yaw * yaw).sqrt() } else { v };
+            let x = (x + 1.0) * w as f32 * 0.5;
+            let y = (y + 1.0) * h as f32 * 0.5;
+            let luma = (scene(x, y) + 0.15 * (x * 0.027 - y * 0.046).sin()).clamp(0.0, 1.0);
+            0xff00_0000 | ((luma * 255.0).round() as u32 * 0x0001_0101)
+        }).collect();
+        upload(&ctx, w, h, &pixels)
+    };
+    let (previous, current) = (frame(false), frame(true));
+    let radius = search_radius_for_fg_size(FrameGenerationSize::Performance);
+    for _ in 0..8 {
+        pipe.dispatch_motion_est(&ctx, &previous, &previous, w, h, radius).unwrap();
+    }
+    pipe.dispatch_motion_est(&ctx, &previous, &current, w, h, radius).unwrap();
+    let flow = read::<[f32; 2]>(&ctx, &pipe.motion_tex);
+    let mut errors = Vec::new();
+    for row in 16..pipe.flow_height - 16 {
+        for col in 16..pipe.flow_width - 16 {
+            let x = 2.0 * (col as f32 + 0.5) / pipe.flow_width as f32 - 1.0;
+            let y = 2.0 * (row as f32 + 0.5) / pipe.flow_height as f32 - 1.0;
+            let u = (x + yaw) / (1.0 - yaw * x);
+            let v = y * (1.0 + yaw * yaw).sqrt() / (1.0 - yaw * x) + pitch;
+            let expected = [(u - x) * w as f32 * 0.5, (v - y) * h as f32 * 0.5];
+            let got = flow[(row * pipe.flow_width + col) as usize];
+            errors.push((got[0] - expected[0]).hypot(got[1] - expected[1]));
+        }
+    }
+    errors.sort_by(f32::total_cmp);
+    let p90 = errors[errors.len() * 9 / 10];
+    assert!(p90 <= 4.0, "moderate turn p90 flow error: {p90:.2} px");
+}
+
+#[test]
 fn stage2_large_pitch_locks_onto_the_stud_floor_homography() {
     let ctx = D3d11Context::new(0).expect("hardware GPU required");
     let (w, h) = (960u32, 544u32);

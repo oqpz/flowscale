@@ -119,7 +119,8 @@ void main(uint lane : SV_GroupIndex)
         for (uint j = 0u; j < CoarseCount; ++j)
             if (abs(CoarseShift(j).x - Centre.x) > 0.05f)
                 rival = min(rival, Costs[j]);
-        Search = abs(Centre.x) >= 0.10f && Costs[Best] < 0.80f * Still && Costs[Best] < 0.85f * rival ? 1u : 0u;
+        // The local pyramid can lose a turn before its horizontal shift reaches 0.10.
+        Search = abs(Centre.x) >= 0.05f && Costs[Best] < 0.80f * Still && Costs[Best] < 0.85f * rival ? 1u : 0u;
     }
     GroupMemoryBarrierWithGroupSync();
     if (Search == 0u)

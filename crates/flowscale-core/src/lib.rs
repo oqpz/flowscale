@@ -1514,6 +1514,7 @@ fn draw_and_present(
             None
         };
 
+    let overlay_draw_start = trace.as_ref().map(|_| pacer.now_sec());
     if let Some(overlay_2d) = fps_overlay.filter(|_| profile.draw_fps || cursor_snap.is_some()) {
         let fps_arg = profile.draw_fps.then_some((
             cap_fps,
@@ -1533,6 +1534,7 @@ fn draw_and_present(
             sdr_white_scale,
         );
     }
+    let uav_release_start = trace.as_ref().map(|_| pacer.now_sec());
     drop(bb_uav);
 
     let flush_start = trace.as_ref().map(|_| pacer.now_sec());
@@ -1554,11 +1556,15 @@ fn draw_and_present(
             Ok(PresentOutcome::Occluded) => "occluded",
             Err(_) => "error",
         };
+        let (requested_sync, requested_flags) =
+            flowscale_gpu::OverlaySwapChain::present_params(profile.sync_mode, sc.tearing_supported());
         trace.event("present", present_end, format_args!(
-            "output={} source={} render_start={:.9} upscale_start={:.9} overlay_start={:.9} flush_start={:.9} pace_start={:.9} start={present_start:.9} result={result}",
+            "output={} source={} render_start={:.9} upscale_start={:.9} overlay_start={:.9} overlay_draw_start={:.9} uav_release_start={:.9} flush_start={:.9} pace_start={:.9} start={present_start:.9} requested_sync={requested_sync} requested_flags={} tearing_supported={} result={result}",
             ticket.output_id, ticket.source_id, render_start.unwrap_or_default(),
             upscale_start.unwrap_or_default(), overlay_start.unwrap_or_default(),
+            overlay_draw_start.unwrap_or_default(), uav_release_start.unwrap_or_default(),
             flush_start.unwrap_or_default(), pace_start.unwrap_or_default(),
+            requested_flags.0, sc.tearing_supported(),
         ));
     }
     let outcome = outcome?;

@@ -3004,6 +3004,7 @@ fn render_loop(
                 .map_err(|e| e.to_string())
             };
 
+        let mut submitted = false;
         if generate {
             let (_, interp_srv, interp_uav) = interpolation.as_ref().unwrap();
             let (prev, _, _) = previous.as_ref().unwrap();
@@ -3094,6 +3095,7 @@ fn render_loop(
                     ticket,
                     output_trace.as_mut(),
                 )? else { continue; };
+                submitted = true;
                 timeline.record_submission(presented_at - f64::from(present_ms) / 1000.0);
                 let gpu_ms = pipeline
                     .last_gpu_timings()
@@ -3135,6 +3137,7 @@ fn render_loop(
                 &producer, dt, &mut latency_ready, output_trace.as_mut(),
             ).map_err(|e| e.to_string())?;
             if let Some((presented_at, present_ms)) = ticket.map(|ticket|present(src,presented_fps,ticket,output_trace.as_mut())).transpose()?.flatten() {
+            submitted = true;
             if fg_requested {
                 timeline.record_submission(presented_at - f64::from(present_ms) / 1000.0);
             }
@@ -3166,10 +3169,12 @@ fn render_loop(
             }
             }
         }
-        if back_buffer_needs_frame || previous.is_none() {
-            overlay.set_visible(true);
-        }
-        back_buffer_needs_frame = false;
+        finish_overlay_frame(
+            &overlay,
+            &mut back_buffer_needs_frame,
+            previous.is_none(),
+            submitted,
+        );
         if let Some((srv, tex)) = current {
             previous_source_id = source_id;
             if let Some(old_tex) =
@@ -3219,6 +3224,19 @@ fn render_loop(
     }
     producer.stop();
     Ok(SessionExit::Stopped)
+}
+
+fn finish_overlay_frame(
+    overlay: &OverlayWindow,
+    back_buffer_needs_frame: &mut bool,
+    first_source: bool,
+    submitted: bool,
+) {
+    // Retain the pending reveal when the first output expires or is occluded.
+    *back_buffer_needs_frame |= first_source;
+    if submitted && std::mem::take(back_buffer_needs_frame) {
+        overlay.set_visible(true);
+    }
 }
 
 fn global_runtime() -> &'static Arc<Mutex<EngineRuntime>> {
@@ -3678,6 +3696,37 @@ mod tests {
             )
             .as_bool());
         }
+    }
+
+    #[test]
+    fn hidden_overlay_stays_hidden_until_a_frame_is_submitted() {
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
+        let _dpi = PhysicalWindowCoordinates::enter();
+        let rect = RECT { left: -30_000, top: -30_000, right: -29_936, bottom: -29_936 };
+        let window = OverlayWindow::create(rect, false, false).unwrap();
+        let mut needs_frame = false;
+
+        // Capture recovery can clear the source history without requesting a separate repaint.
+        finish_overlay_frame(&window, &mut needs_frame, true, false);
+        assert!(!unsafe { IsWindowVisible(window.hwnd()) }.as_bool());
+        assert!(needs_frame);
+        finish_overlay_frame(&window, &mut needs_frame, false, false);
+        assert!(!unsafe { IsWindowVisible(window.hwnd()) }.as_bool());
+        assert!(needs_frame);
+
+        let ctx = D3d11Context::new(0).unwrap();
+        let swapchain = OverlaySwapChain::new(&ctx, window.hwnd(), 64, 64, 2, false).unwrap();
+        let back_buffer = swapchain.back_buffer().unwrap();
+        let pixels = [0xff36_783cu32; 64 * 64];
+        unsafe {
+            ctx.context.UpdateSubresource(&back_buffer, 0, None, pixels.as_ptr().cast(), 64 * 4, 0);
+        }
+        drop(back_buffer);
+        assert_eq!(swapchain.present_outcome(SyncMode::Vsync1).unwrap(), PresentOutcome::Presented);
+        finish_overlay_frame(&window, &mut needs_frame, false, true);
+        assert!(unsafe { IsWindowVisible(window.hwnd()) }.as_bool());
+        assert!(!needs_frame);
     }
 
     #[test]

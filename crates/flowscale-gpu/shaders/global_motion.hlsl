@@ -378,6 +378,20 @@ float2 PlaneSample(uint level, float2 fullPos, bool pyr32)
     return value;
 }
 
+// The residual and its gradient use six taps from the same luma level.
+void PlaneTaps(Texture2D<float2> luma, float2 p, float2 q, float f, out float2 residualTaps, out float4 gradientTaps)
+{
+    uint2 size;
+    luma.GetDimensions(size.x, size.y);
+    float2 denom = f * float2(size);
+    residualTaps = float2(luma.SampleLevel(LinearClamp, q / denom, 0).y, luma.SampleLevel(LinearClamp, p / denom, 0).x);
+    gradientTaps = float4(
+        luma.SampleLevel(LinearClamp, (q + float2(f, 0.0f)) / denom, 0).y,
+        luma.SampleLevel(LinearClamp, (q - float2(f, 0.0f)) / denom, 0).y,
+        luma.SampleLevel(LinearClamp, (q + float2(0.0f, f)) / denom, 0).y,
+        luma.SampleLevel(LinearClamp, (q - float2(0.0f, f)) / denom, 0).y);
+}
+
 uint2 PlaneLevelSize(uint level, bool pyr32)
 {
     uint2 size;
@@ -566,6 +580,14 @@ float HistScale(uint lane)
     return ((lane & 32u) != 0u ? -1.0f : 1.0f) * 0.3f * pow(10.0f / 0.3f, float(lane % 32u) / 31.0f);
 }
 
+float PlaneCostCutoff(float lowest)
+{
+    return 1.25f * lowest + 0.002f;
+}
+
+groupshared uint HistPick;
+groupshared uint SkipUnusedNear;
+groupshared uint ScanHasHistory;
 // One group per start: Gauss-Newton (Huber IRLS, Levenberg damping) at 1/16, 1/8, then 1/4 resolution.
 // `near`: a coarse-field start, already near the motion, refines at 1/4 only (a fine periodic texture,
 // ~13 px studs, aliases at 1/8 and 1/16 and would drag it off).
@@ -573,10 +595,46 @@ float HistScale(uint lane)
 // cost only, into row HIST_SCAN + gid.
 // `pyr32`: the standing-still start (gid 4) descends from 1/32 instead, into row PLANE_PYR32 (a steep pitch
 // moves the floor's far edge further than 1/16 can lock onto).
-groupshared uint HistPick;
-void PlaneFit(uint3 gid, uint lane, bool near, bool scan, bool pyr32)
+void PlaneFit(uint3 gid, uint lane, bool near, bool scan, bool pyr32, bool refineHistory)
 {
     if (SkipPlaneSearchForGroup(lane)) return;
+
+    if (scan)
+    {
+        if (lane == 0u)
+            ScanHasHistory = PlaneCandidates[uint2(2, HIST_LAST)].w >= 0.5f ? 1u : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        if (ScanHasHistory == 0u)
+        {
+            // Keep the invalid costs used by the fallback ranking, without fitting 128 unusable maps.
+            if (lane == 0u)
+            {
+                uint row = HIST_SCAN + gid.x;
+                PlaneCandidates[uint2(0, row)] = 0.0f;
+                PlaneCandidates[uint2(1, row)] = 0.0f;
+                PlaneCandidates[uint2(2, row)] = float4(1.0f, 0.0f, 0.0f, 0.0f);
+            }
+            return;
+        }
+    }
+    if (refineHistory)
+    {
+        if (lane == 0u)
+        {
+            float standingStart = PlaneCandidates[uint2(2, 4)].x;
+            bool noHistory = PlaneCandidates[uint2(2, HIST_LAST)].w < 0.5f;
+            // A missing history start costs 1. The cutoff based on any completed fit
+            // bounds ResolvePlane's cutoff, which uses the lowest cost.
+            SkipUnusedNear = noHistory && PlaneCostCutoff(standingStart) < 1.0f ? 1u : 0u;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (SkipUnusedNear != 0u)
+        {
+            if (lane == 0u)
+                PlaneCandidates[uint2(2, gid.x)] = float4(1.0f, 0.0f, 0.0f, 0.0f);
+            return;
+        }
+    }
     float k = 0.5f * float(FrameSize.x);
     float2 centre = 0.5f * float2(FrameSize);
     float2 limit = float2(FrameSize) - 2.0f;
@@ -661,9 +719,19 @@ void PlaneFit(uint3 gid, uint lane, bool near, bool scan, bool pyr32)
                 float3 w = PlaneWarp(h, n);
                 float2 q = w.xy / w.z * k + centre;
                 bool inside = s < grid.x * grid.y && w.z > 0.0f && all(q > 2.0f) && all(q < limit);
-                float r = PlaneSample(uint(level), q, pyr32).y - PlaneSample(uint(level), p, pyr32).x;
-                float gx = (PlaneSample(uint(level), q + float2(f, 0.0f), pyr32).y - PlaneSample(uint(level), q - float2(f, 0.0f), pyr32).y) / (2.0f * f);
-                float gy = (PlaneSample(uint(level), q + float2(0.0f, f), pyr32).y - PlaneSample(uint(level), q - float2(0.0f, f), pyr32).y) / (2.0f * f);
+                float2 residualTaps;
+                float4 gradientTaps;
+                [branch] if (level == 0)
+                    PlaneTaps(LumaPair, p, q, f, residualTaps, gradientTaps);
+                else if (level == 1)
+                    PlaneTaps(PlaneLuma8, p, q, f, residualTaps, gradientTaps);
+                else if (!pyr32 || level == 2)
+                    PlaneTaps(PlaneLuma16, p, q, f, residualTaps, gradientTaps);
+                else
+                    PlaneTaps(PlaneLuma32, p, q, f, residualTaps, gradientTaps);
+                float r = residualTaps.x - residualTaps.y;
+                float gx = (gradientTaps.x - gradientTaps.y) / (2.0f * f);
+                float gy = (gradientTaps.z - gradientTaps.w) / (2.0f * f);
                 float weight = !inside ? 0.0f : abs(r) < PLANE_DELTA ? 1.0f : PLANE_DELTA / abs(r);
                 r = inside ? r : 0.0f;
                 gx = inside ? gx : 0.0f;
@@ -733,12 +801,12 @@ void plane_fit(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
     // The last group runs the 1/32 standing-still start alongside the 27 independent starts.
     bool pyr32 = gid.x == HIST_FIRST;
     bool near = gid.x >= 9u && !pyr32;
-    PlaneFit(pyr32 ? uint3(4, 0, 0) : gid, lane, near, false, pyr32);
+    PlaneFit(pyr32 ? uint3(4, 0, 0) : gid, lane, near, false, pyr32, false);
 }
 
 // Only the history-dependent starts run after the scale scan.
 [numthreads(PLANE_THREADS, 1, 1)]
-void plane_fit_near(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) { PlaneFit(gid + uint3(HIST_FIRST, 0, 0), lane, true, false, false); }
+void plane_fit_near(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) { PlaneFit(gid + uint3(HIST_FIRST, 0, 0), lane, true, false, false, true); }
 
 // History starts: one homography fitted to the last pair's motion field (4-point RANSAC, then least
 // squares on its inliers), rescaled. A flick reaches its peak within a frame or two: the turn part of the
@@ -928,7 +996,7 @@ void plane_history(uint lane : SV_GroupIndex)
 // One group per scale (HistScale): a short sparse descent from the rescaled last map. Start costs alone
 // cannot tell the true scale (its basin is a narrow dip in a noise floor); after the descent it stands out.
 [numthreads(PLANE_THREADS, 1, 1)]
-void plane_history_scan(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) { PlaneFit(gid, lane, true, true, false); }
+void plane_history_scan(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) { PlaneFit(gid, lane, true, true, false, false); }
 
 float4 ResolvePlane()
 {
@@ -949,7 +1017,7 @@ float4 ResolvePlane()
     float last[8] = { lastA.x, lastA.y, lastA.z, lastA.w, lastB.x, lastB.y, lastB.z, lastB.w };
     [loop] for (uint g = 0u; g < PLANE_STARTS; ++g)
     {
-        if (PlaneCandidates[uint2(2, g)].x > 1.25f * lowest + 0.002f)
+        if (PlaneCandidates[uint2(2, g)].x > PlaneCostCutoff(lowest))
             continue;
         float4 a = PlaneCandidates[uint2(0, g)];
         float4 b = PlaneCandidates[uint2(1, g)];

@@ -68,29 +68,41 @@ fn main() {
         println!("cargo:rerun-if-changed={}", src.display());
 
         let stem = Path::new(shader).file_stem().unwrap().to_str().unwrap();
-        let mut entries = vec![(stem, "main")];
+        // (output stem, entry point, preprocessor defines passed as /DNAME=VALUE)
+        const NONE: &[(&str, &str)] = &[];
+        const FAST_PLANE: &[(&str, &str)] = &[("FLOWSCALE_FAST_PLANE", "1")];
+        const FAST_YAW: &[(&str, &str)] = &[("FLOWSCALE_FAST_YAW", "1")];
+        let mut entries = vec![(stem, "main", NONE)];
         if stem == "global_motion" {
             entries = vec![
-                ("global_motion_coarse", "coarse"),
-                ("global_motion_fine", "fine"),
-                ("global_motion_scroll_coarse", "scroll_coarse"),
-                ("global_motion_scroll_fine", "scroll_fine"),
-                ("global_motion_plane_pyramid8", "plane_pyramid8"),
-                ("global_motion_plane_pyramid16", "plane_pyramid16"),
-                ("global_motion_plane_pyramid32", "plane_pyramid32"),
-                ("global_motion_plane_fit", "plane_fit"),
-                ("global_motion_plane_fit_near", "plane_fit_near"),
-                ("global_motion_plane_history", "plane_history"),
-                ("global_motion_plane_history_scan", "plane_history_scan"),
-                ("global_motion_resolve", "resolve"),
+                ("global_motion_coarse", "coarse", NONE),
+                ("global_motion_fine", "fine", NONE),
+                ("global_motion_scroll_coarse", "scroll_coarse", NONE),
+                ("global_motion_scroll_fine", "scroll_fine", NONE),
+                ("global_motion_plane_pyramid8", "plane_pyramid8", NONE),
+                ("global_motion_plane_pyramid16", "plane_pyramid16", NONE),
+                ("global_motion_plane_pyramid32", "plane_pyramid32", NONE),
+                ("global_motion_plane_fit", "plane_fit", NONE),
+                ("global_motion_plane_fit_near", "plane_fit_near", NONE),
+                ("global_motion_plane_history", "plane_history", NONE),
+                ("global_motion_plane_history_scan", "plane_history_scan", NONE),
+                ("global_motion_resolve", "resolve", NONE),
+                ("global_motion_plane_fit_fast", "plane_fit_fast", FAST_PLANE),
+                ("global_motion_resolve_fast", "resolve_fast", FAST_PLANE),
             ];
         }
-        if stem == "motion_est" {
-            entries.push(("motion_est_full_low", "full_low"));
-            entries.push(("motion_est_coarse", "coarse"));
-            entries.push(("motion_est_coarse_layer", "coarse_layer"));
+        if stem == "wide_yaw" {
+            entries.push(("wide_yaw_fast", "main", FAST_YAW));
         }
-        for (stem, entry) in entries {
+        if stem == "frame_interp" {
+            entries.push(("frame_interp_project_flow", "project_flow", NONE));
+        }
+        if stem == "motion_est" {
+            entries.push(("motion_est_full_low", "full_low", NONE));
+            entries.push(("motion_est_coarse", "coarse", NONE));
+            entries.push(("motion_est_coarse_layer", "coarse_layer", NONE));
+        }
+        for (stem, entry, defines) in entries {
             let dst = out_dir.join(format!("{stem}.cso"));
             let output = Command::new(&fxc)
                 .args([
@@ -103,8 +115,9 @@ fn main() {
                     "/O3",
                     "/Fo",
                     dst.to_str().unwrap(),
-                    src.to_str().unwrap(),
                 ])
+                .args(defines.iter().map(|(name, value)| format!("/D{name}={value}")))
+                .arg(src.to_str().unwrap())
                 .output()
                 .unwrap_or_else(|e| panic!("failed to invoke fxc ({}): {e}", fxc.display()));
 

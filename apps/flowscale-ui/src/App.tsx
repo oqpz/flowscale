@@ -3,13 +3,15 @@ import {ChevronDoubleRightIcon} from '@heroicons/react/24/outline';
 import {Theme} from '@astryxdesign/core/theme';
 import {ToastViewport, useToast} from '@astryxdesign/core/Toast';
 import {AppHeader} from './components/AppHeader';
-import {AsciiDuckBackdrop, HonkCornerSignature} from './components/AsciiDuckBackdrop';
+import {ChristmasSnow} from './components/ChristmasSnow';
+import {AsciiDuckBackdrop, HonkCornerSignature, SnowmanCorner} from './components/AsciiDuckBackdrop';
 import {FlowButton, FlowCrossfade} from './components/ui/FlowControls';
 import {GlobalSettingsView} from './components/GlobalSettingsView';
 import {ConfigsView} from './components/ConfigsView';
 import {ManualAboutView} from './components/ManualAboutView';
 import {ProfileEditor} from './components/ProfileEditor';
 import {ProfileSidebar} from './components/ProfileSidebar';
+import {ResourceMonitorModal} from './components/ResourceMonitorModal';
 import {SessionLogModal} from './components/SessionLogModal';
 import {createSessionLog, recordTick} from './sessionLog.js';
 import {defaultThemeSlug, themes} from '../astryx-themes.js';
@@ -39,6 +41,7 @@ const NAV_ORDER: Record<NavSection, number> = {
   configs: 3,
 };
 
+// `resources` is deliberately not compared: recordTick feeds it to the session log and the Stats modal polls that.
 function isSameTelemetry(a: TelemetryState, b: TelemetryState): boolean {
   return (
     a.status === b.status &&
@@ -93,6 +96,24 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
   // Session log is fed every tick but kept out of React state so ticks never re-render the app.
   const sessionLogRef = useRef(createSessionLog());
   const [isLogOpen, setLogOpen] = useState(false);
+  const [isStatsOpen, setStatsOpen] = useState(false);
+  const [christmasTheme, setChristmasTheme] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('flowscale.christmasTheme') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const toggleChristmasTheme = useCallback(() => {
+    setChristmasTheme((on) => {
+      try {
+        window.localStorage.setItem('flowscale.christmasTheme', String(!on));
+      } catch {
+        /* storage unavailable: toggle stays session-only */
+      }
+      return !on;
+    });
+  }, []);
   const stateRef = useRef(state);
   stateRef.current = state;
   const runningProfileIdRef = useRef<string | null>(null);
@@ -515,6 +536,7 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
 
   return (
     <div className="fs-shell">
+      {christmasTheme && <ChristmasSnow />}
       <div className="fs-foreground">
         <AppHeader
           activeNav={activeNav}
@@ -542,10 +564,20 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
             sendCommand({type: 'stop_scaling', payload: {}});
           }}
           onOpenLog={() => setLogOpen(true)}
+          onOpenStats={() => setStatsOpen(true)}
+          christmasTheme={christmasTheme}
+          onToggleChristmas={toggleChristmasTheme}
         />
         <SessionLogModal
           isOpen={isLogOpen}
           onClose={() => setLogOpen(false)}
+          log={sessionLogRef.current}
+          getProfile={runningProfile}
+          onReset={() => Object.assign(sessionLogRef.current, createSessionLog())}
+        />
+        <ResourceMonitorModal
+          isOpen={isStatsOpen}
+          onClose={() => setStatsOpen(false)}
           log={sessionLogRef.current}
           getProfile={runningProfile}
           onReset={() => Object.assign(sessionLogRef.current, createSessionLog())}
@@ -564,7 +596,8 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
           )}
 
           <div className="fs-stage">
-            <AsciiDuckBackdrop />
+            <AsciiDuckBackdrop christmas={christmasTheme} />
+            {christmasTheme && <SnowmanCorner />}
             <main className="fs-content-scroll">
               <div className="fs-content-inner">
                 {activeNav === 'profiles' && isSidebarCollapsed && (
@@ -598,7 +631,7 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
           </div>
         </div>
       </div>
-      <HonkCornerSignature />
+      <HonkCornerSignature christmas={christmasTheme} />
     </div>
   );
 }

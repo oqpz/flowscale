@@ -42,7 +42,12 @@ function newRun() {
       captured: newStat(), presented: newStat(), target: newStat(), low1: newStat(), activeLow1: newStat(),
       gen: newStat(), cap: newStat(), present: newStat(), queue: newStat(), latencyWait: newStat(),
       motion: newStat(), interp: newStat(), upscale: newStat(),
+      cpu: newStat(), ram: newStat(), ramPrivate: newStat(), vram: newStat(),
     },
+    worstCpu: {pct: -Infinity, at: 0},
+    worstRam: {mb: -Infinity, at: 0},
+    worstVram: {mb: -Infinity, at: 0},
+    vramBudget: 0,
     counters: Object.fromEntries(COUNTERS.map((k) => [k, 0])),
     lastCounters: null,
     backend: '',
@@ -51,7 +56,7 @@ function newRun() {
 }
 
 export function createSessionLog() {
-  return {status: 'idle', lastAt: null, runs: 0, run: newRun(), events: []};
+  return {status: 'idle', lastAt: null, runs: 0, run: newRun(), events: [], latestResources: null, latestPresentedFps: 0};
 }
 
 /** Output FPS the active profile asks for, given the measured capture rate. */
@@ -77,6 +82,18 @@ function addEvent(log, now, level, text) {
 
 const fps = (v) => `${v.toFixed(1)} FPS`;
 
+function recordResources(run, r, at) {
+  const s = run.stats;
+  push(s.cpu, r.cpu_percent);
+  push(s.ram, r.ram_mb);
+  push(s.ramPrivate, r.ram_private_mb);
+  push(s.vram, r.vram_mb);
+  if (r.cpu_percent > run.worstCpu.pct) run.worstCpu = {pct: r.cpu_percent, at};
+  if (r.ram_mb > run.worstRam.mb) run.worstRam = {mb: r.ram_mb, at};
+  if (r.vram_mb > run.worstVram.mb) run.worstVram = {mb: r.vram_mb, at};
+  run.vramBudget = r.vram_budget_mb;
+}
+
 /** Folds one telemetry tick into the log. `now` is a monotonic ms clock (performance.now()). */
 export function recordTick(log, t, profile, now) {
   const wasRunning = RUNNING.has(log.status);
@@ -97,9 +114,13 @@ export function recordTick(log, t, profile, now) {
     else if (!isRunning && wasRunning) addEvent(log, now, 'info', 'Scaling stopped');
     log.status = t.status;
   }
+  // Live values follow every tick (idle too); min/avg/max below only accumulate while a run is going.
+  if (t.resources) log.latestResources = t.resources;
+  log.latestPresentedFps = t.status === 'active' ? t.presented_fps ?? 0 : 0;
   if (!isRunning) return;
 
   const run = log.run;
+  if (t.resources) recordResources(run, t.resources, now - run.startedAt);
   if (t.status === 'paused') {
     run.pausedMs += gap;
     run.inDip = false;
@@ -159,7 +180,7 @@ export function recordTick(log, t, profile, now) {
   run.inDip = dipping;
 
   if (!e) return;
-  push(s.low1, e.presented_1pct_low_fps);
+  if (e.presented_1pct_low_fps > 0) push(s.low1, e.presented_1pct_low_fps);
   if (e.active_content_1pct_low_fps > 0) push(s.activeLow1, e.active_content_1pct_low_fps);
   push(s.cap, e.cap_ms);
   push(s.present, e.present_ms);
@@ -189,10 +210,12 @@ export function formatClock(ms) {
   return h > 0 ? `${h}:${m}:${sec}` : `${m}:${sec}`;
 }
 
+const RESOURCES = 'Resources (FlowScale)';
 const dash = '—';
 const avg = (s) => (s.n ? s.sum / s.n : NaN);
 const num = (v, digits = 1, unit = '') => (Number.isFinite(v) ? `${v.toFixed(digits)}${unit}` : dash);
 const triple = (s, digits, unit) => (s.n ? `${num(avg(s), digits, unit)} avg · ${num(s.min, digits)} min · ${num(s.max, digits)} max` : dash);
+const statLine = (st, digits, unit) => `${num(avg(st), digits, unit)} avg · ${num(st.min, digits, unit)} min · ${num(st.max, digits, unit)} max`;
 const pct = (part, whole) => (whole > 0 ? `${((part / whole) * 100).toFixed(1)}%` : dash);
 const onOff = (v) => (v ? 'On' : 'Off');
 
@@ -267,6 +290,14 @@ export function summarize(log, profile, now) {
       ],
     },
     {
+      title: RESOURCES,
+      rows: [
+        ['CPU', s.cpu.n ? `${statLine(s.cpu, 1, '%')} (peak @ ${formatClock(run.worstCpu.at)})` : dash],
+        ['RAM (working set)', s.ram.n ? `${statLine(s.ram, 0, ' MB')} (peak @ ${formatClock(run.worstRam.at)}, ${num(avg(s.ramPrivate), 0, ' MB')} private avg)` : dash],
+        ['VRAM (dedicated)', run.vramBudget > 0 && s.vram.n ? `${statLine(s.vram, 0, ' MB')} (peak @ ${formatClock(run.worstVram.at)}, of ${num(run.vramBudget, 0, ' MB')} budget)` : dash],
+      ],
+    },
+    {
       title: 'Active settings',
       rows: [
         ['Profile', profile.title],
@@ -320,4 +351,23 @@ export function formatReport(log, profile, now) {
   lines.push('[Events]');
   for (const ev of currentRunEvents(log)) lines.push(`${formatClock(ev.at)}  ${ev.level.toUpperCase().padEnd(5)}  ${ev.text}`);
   return lines.join('\n');
+}
+
+/** Short pasteable summary: live + run CPU/RAM/VRAM, FPS / 1% low, lost frames and GPU time. */
+export function formatResourceSummary(log, profile, now) {
+  const sections = summarize(log, profile, now);
+  const get = (title, label) => sections.find((sec) => sec.title === title).rows.find(([l]) => l === label)[1];
+  const r = log.latestResources;
+  const fpsLive = log.latestPresentedFps > 0 ? num(log.latestPresentedFps, 1, ' FPS') : dash;
+  return [
+    `FlowScale stats (run ${log.runs || 0}, elapsed ${get('Run', 'Elapsed')})`,
+    `CPU: ${num(r?.cpu_percent, 1, '%')} live · ${get(RESOURCES, 'CPU')}`,
+    `RAM: ${num(r?.ram_mb, 0, ' MB')} live (${num(r?.ram_private_mb, 0, ' MB')} private) · ${get(RESOURCES, 'RAM (working set)')}`,
+    `VRAM: ${num(r?.vram_mb, 0, ' MB')} live (budget ${num(r?.vram_budget_mb, 0, ' MB')}) · ${get(RESOURCES, 'VRAM (dedicated)')}`,
+    `Output FPS: ${fpsLive} live · ${get('Frame rate', 'Output (generated)')}`,
+    `1% low: ${get('Frame rate', '1% low')} · worst ${get('Frame rate', 'Worst 1% low at')}`,
+    `Active-content 1% low: ${get('Frame rate', 'Active-content 1% low')}`,
+    `Dropped outputs: ${get('Frames lost', 'Dropped outputs')} · missed vs target: ${get('Frames lost', 'Missed vs target (est.)')}`,
+    `GPU frame time: ${get('Generation time (GPU)', 'Total per frame')}`,
+  ].join('\n');
 }

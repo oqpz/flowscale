@@ -85,6 +85,14 @@ const GLOBAL_MOTION_COARSE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"),
 const GLOBAL_MOTION_FINE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_fine.cso"));
 const GLOBAL_MOTION_RESOLVE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_resolve.cso"));
 const WIDE_YAW_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wide_yaw.cso"));
+const WIDE_YAW_FAST_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wide_yaw_fast.cso"));
+const GLOBAL_MOTION_PLANE_FIT_FAST_DXBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_fit_fast.cso"));
+const GLOBAL_MOTION_RESOLVE_FAST_DXBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_resolve_fast.cso"));
+/// `plane_fit_fast` groups: the 3x3 translation starts, the 1/32 standing-still start and 8 warm starts
+/// from the last Fast map (one wave: at most one group per SM on a 24-SM GPU).
+const PLANE_FAST_STARTS: u32 = 18;
 const GLOBAL_MOTION_SCROLL_COARSE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_scroll_coarse.cso"));
 const GLOBAL_MOTION_SCROLL_FINE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_scroll_fine.cso"));
 const GLOBAL_MOTION_PLANE_PYRAMID8_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/global_motion_plane_pyramid8.cso"));
@@ -108,6 +116,8 @@ pub const MOTION_SMOOTH_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/
 const OUTLINE_CLASSIFY_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/outline_classify.cso"));
 const OUTLINE_REACH_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/outline_reach.cso"));
 pub const FRAME_INTERP_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/frame_interp.cso"));
+const FRAME_INTERP_PROJECT_FLOW_DXBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/frame_interp_project_flow.cso"));
 pub const SDR_TO_SCRGB_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sdr_to_scrgb.cso"));
 pub const OVERLAY_BLEND_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay_blend.cso"));
 
@@ -1353,6 +1363,30 @@ pub fn search_radius_for_fg_size(size: FrameGenerationSize) -> i32 {
     }
 }
 
+/// Plane (homography) solver run by the motion pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaneMode {
+    Disabled,
+    Fast,
+    Full,
+}
+
+impl PlaneMode {
+    /// Shared live runtime plane policy by effective motion search radius:
+    /// - `1..=4`: `Disabled` (low-end budget rungs)
+    /// - `5..=7`: `Fast` (Performance 1-wave 256-thread solver + fast yaw rescue)
+    /// - `8..=16`: `Full` (Balanced 7-pass solver + legacy yaw)
+    pub fn for_live_radius(search_radius: i32) -> Self {
+        if search_radius >= search_radius_for_fg_size(FrameGenerationSize::Balanced) {
+            Self::Full
+        } else if search_radius >= search_radius_for_fg_size(FrameGenerationSize::Performance) {
+            Self::Fast
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
 /// Low-end radius: use fine + smooth in steady state, with a wide seed pass on the first pair.
 pub const LOW_END_SEARCH_RADIUS: i32 = 4;
 
@@ -1389,7 +1423,9 @@ pub fn measure_fg_stages(ctx: &D3d11Context, w: u32, h: u32, flow_scale_pct: i32
     let mut timings: Vec<FgStageTiming> = Vec::new();
     let (mut last_generation, mut wait_ms) = (0, 4.0f32);
     for frame in 0..frames {
-        pipeline.dispatch_motion_est(ctx, &prev, &curr, w, h, search_radius)?;
+        pipeline.dispatch_motion_est_ex(
+            ctx, &prev, &curr, w, h, search_radius, PlaneMode::for_live_radius(search_radius),
+        )?;
         pipeline.dispatch_frame_interp_ex(ctx, &prev, &curr, &interp_uav, w, h, 0.5, 0.2)?;
         pipeline.dispatch_upscale(ctx, ScalingType::Nearest, &interp, &out, w, h, w, h, 0)?;
         unsafe { ctx.context.Flush() };
@@ -1482,6 +1518,47 @@ fn outline_input_matches(srv: &ID3D11ShaderResourceView, size: [u32; 2]) -> bool
     // SampleLevel can be redirected to a coarser mip on a resource with dynamic LOD clamps.
     [desc.Width, desc.Height] == size
         && desc.MiscFlags & D3D11_RESOURCE_MISC_RESOURCE_CLAMP.0 as u32 == 0
+}
+
+/// Returns the (source, destination) textures when a 1:1 copy is equivalent to the Off scaler:
+/// distinct, identically described 2D resources viewed whole at mip/slice 0.
+fn identical_copy_pair(
+    input_srv: &ID3D11ShaderResourceView,
+    output_uav: &ID3D11UnorderedAccessView,
+    size: [u32; 2],
+) -> Option<(ID3D11Texture2D, ID3D11Texture2D)> {
+    let mut src_view = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
+    let mut dst_view = D3D11_UNORDERED_ACCESS_VIEW_DESC::default();
+    unsafe {
+        input_srv.GetDesc(&mut src_view);
+        output_uav.GetDesc(&mut dst_view);
+    }
+    if src_view.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D
+        || dst_view.ViewDimension != D3D11_UAV_DIMENSION_TEXTURE2D
+        || unsafe { src_view.Anonymous.Texture2D.MostDetailedMip } != 0
+        || unsafe { dst_view.Anonymous.Texture2D.MipSlice } != 0
+        || src_view.Format != dst_view.Format
+    {
+        return None;
+    }
+    let src = unsafe { input_srv.GetResource() }.ok()?.cast::<ID3D11Texture2D>().ok()?;
+    let dst = unsafe { output_uav.GetResource() }.ok()?.cast::<ID3D11Texture2D>().ok()?;
+    if src.as_raw() == dst.as_raw() {
+        return None;
+    }
+    let (mut sd, mut dd) = (D3D11_TEXTURE2D_DESC::default(), D3D11_TEXTURE2D_DESC::default());
+    unsafe {
+        src.GetDesc(&mut sd);
+        dst.GetDesc(&mut dd);
+    }
+    (sd.Format == dd.Format
+        && [sd.Width, sd.Height] == size
+        && [dd.Width, dd.Height] == size
+        && sd.MipLevels == dd.MipLevels
+        && sd.ArraySize == dd.ArraySize
+        && sd.SampleDesc.Count == dd.SampleDesc.Count
+        && sd.SampleDesc.Quality == dd.SampleDesc.Quality)
+        .then_some((src, dst))
 }
 
 const GPU_TIMER_RING_LEN: usize = 3;
@@ -1651,6 +1728,18 @@ struct MotionHistory {
     size: [u32; 2],
     radius: i32,
     acquired_low: bool,
+    /// Effective plane mode of this pass: a change means Model (2..4, 0) is no incumbent for the next.
+    plane_mode: PlaneMode,
+}
+
+/// Identifies the motion pair whose outline mask is currently in `outline_mask_srv`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OutlineCacheKey {
+    generation: u64,
+    prev_ptr: usize,
+    curr_ptr: usize,
+    width: u32,
+    height: u32,
 }
 
 /// Compiled clean-room D3D11 compute pipeline for spatial upscaling & optical-flow interpolation.
@@ -1675,6 +1764,7 @@ pub struct ComputePipeline {
     global_motion: GlobalMotion,
     dense_guide: Option<DenseFlowGuide>,
     cs_frame_interp: ID3D11ComputeShader,
+    cs_project_flow: ID3D11ComputeShader,
     cs_outline_classify: ID3D11ComputeShader,
     cs_outline_reach: ID3D11ComputeShader,
     outline_frame_size: [u32; 2],
@@ -1682,6 +1772,9 @@ pub struct ComputePipeline {
     outline_flags_uav: ID3D11UnorderedAccessView,
     outline_mask_srv: ID3D11ShaderResourceView,
     outline_mask_uav: ID3D11UnorderedAccessView,
+    /// Bumped per motion pass; with the input SRVs it keys the cached outline mask.
+    motion_pair_generation: std::sync::atomic::AtomicU64,
+    outline_cache: Mutex<Option<OutlineCacheKey>>,
     projected_flow: Option<(ID3D11ShaderResourceView, ID3D11UnorderedAccessView, ID3D11Buffer)>,
     /// Keep midpoint projection off on the low-end budget rung.
     motion_radius: AtomicI32,
@@ -1718,6 +1811,7 @@ pub struct ComputePipeline {
     timer_ring: Mutex<GpuTimerRing>,
     /// `FLOWSCALE_EMULATE_IGPU`: repeat factor for motion/interpolation dispatches (1 = off).
     emulate_repeat: u32,
+    /// Periodic Full-mode plane backoff (pass_mode bit 6). Test-only: production never sets it.
     plane_backoff: bool,
 }
 
@@ -1729,6 +1823,10 @@ struct GlobalMotion {
     scroll_fine: ID3D11ComputeShader,
     resolve: ID3D11ComputeShader,
     wide_yaw: ID3D11ComputeShader,
+    /// `PlaneMode::Fast`: one-dispatch plane fit, its resolver, and wide yaw with the static-overlay rescue.
+    plane_fit_fast: ID3D11ComputeShader,
+    resolve_fast: ID3D11ComputeShader,
+    wide_yaw_fast: ID3D11ComputeShader,
     votes_uav: ID3D11UnorderedAccessView,
     model_srv: ID3D11ShaderResourceView,
     model_uav: ID3D11UnorderedAccessView,
@@ -1895,6 +1993,9 @@ impl ComputePipeline {
             scroll_fine: ctx.create_compute_shader(GLOBAL_MOTION_SCROLL_FINE_DXBC)?,
             resolve: ctx.create_compute_shader(GLOBAL_MOTION_RESOLVE_DXBC)?,
             wide_yaw: ctx.create_compute_shader(WIDE_YAW_DXBC)?,
+            plane_fit_fast: ctx.create_compute_shader(GLOBAL_MOTION_PLANE_FIT_FAST_DXBC)?,
+            resolve_fast: ctx.create_compute_shader(GLOBAL_MOTION_RESOLVE_FAST_DXBC)?,
+            wide_yaw_fast: ctx.create_compute_shader(WIDE_YAW_FAST_DXBC)?,
             votes_uav,
             model_srv,
             model_uav,
@@ -1930,6 +2031,7 @@ impl ComputePipeline {
             global_motion,
             dense_guide,
             cs_frame_interp: ctx.create_compute_shader(FRAME_INTERP_DXBC)?,
+            cs_project_flow: ctx.create_compute_shader(FRAME_INTERP_PROJECT_FLOW_DXBC)?,
             cs_outline_classify: ctx.create_compute_shader(OUTLINE_CLASSIFY_DXBC)?,
             cs_outline_reach: ctx.create_compute_shader(OUTLINE_REACH_DXBC)?,
             outline_frame_size: [width, height],
@@ -1937,6 +2039,8 @@ impl ComputePipeline {
             outline_flags_uav,
             outline_mask_srv,
             outline_mask_uav,
+            motion_pair_generation: std::sync::atomic::AtomicU64::new(0),
+            outline_cache: Mutex::new(None),
             projected_flow,
             motion_radius: AtomicI32::new(search_radius_for_fg_size(FrameGenerationSize::Performance)),
             cs_sdr_to_scrgb: ctx.create_compute_shader(SDR_TO_SCRGB_DXBC)?,
@@ -1946,7 +2050,7 @@ impl ComputePipeline {
             interp_cb: ctx.create_constant_buffer::<InterpParams>()?,
             linear_clamp: ctx.create_linear_clamp_sampler()?,
             emulate_repeat: emulate_igpu_repeat(std::env::var("FLOWSCALE_EMULATE_IGPU").ok().as_deref()),
-            plane_backoff: std::env::var_os("FLOWSCALE_PLANE_BACKOFF").is_some_and(|value| value == "1"),
+            plane_backoff: false,
             luma_srv,
             luma_uav,
             luma_width,
@@ -2046,6 +2150,28 @@ impl ComputePipeline {
         subtype: u32,
         vrs: bool,
     ) -> Result<(), GpuError> {
+        if matches!(scaling_type, ScalingType::Off)
+            && in_w == out_w
+            && in_h == out_h
+            && dst_rect == [0, 0, out_w, out_h]
+        {
+            if let Some((src_tex, dst_tex)) = identical_copy_pair(input_srv, output_uav, [out_w, out_h]) {
+                {
+                    let mut ring = self.timer_ring.lock().unwrap();
+                    let active = ring.ensure_active(&ctx.context);
+                    let write_idx = ring.write_idx;
+                    let slot = &mut ring.slots[write_idx];
+                    if active { slot.upscale_recorded = true;
+                    unsafe { ctx.context.End(&slot.upscale_start) }; }
+                }
+                unsafe { ctx.context.CopyResource(&dst_tex, &src_tex) };
+                let mut ring = self.timer_ring.lock().unwrap();
+                let write_idx = ring.write_idx;
+                if ring.slots[write_idx].active { unsafe { ctx.context.End(&ring.slots[write_idx].upscale_end) }; }
+                ring.finish_frame_and_poll(&ctx.context);
+                return Ok(());
+            }
+        }
         let shader = match scaling_type {
             ScalingType::Nearest | ScalingType::Integer => &self.cs_nearest,
             ScalingType::Off | ScalingType::SharpBilinear => &self.cs_bilinear_sharp,
@@ -2124,15 +2250,38 @@ impl ComputePipeline {
         h: u32,
         search_radius: i32,
     ) -> Result<(), GpuError> {
+        self.dispatch_motion_est_ex(ctx, prev_srv, curr_srv, w, h, search_radius, PlaneMode::Full)
+    }
+
+    /// `plane_mode` selects the plane solver; camera, scroll and wide yaw run in every mode.
+    /// Below radius 5 (no pyramid) the plane solver never runs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_motion_est_ex(
+        &self,
+        ctx: &D3d11Context,
+        prev_srv: &ID3D11ShaderResourceView,
+        curr_srv: &ID3D11ShaderResourceView,
+        w: u32,
+        h: u32,
+        search_radius: i32,
+        plane_mode: PlaneMode,
+    ) -> Result<(), GpuError> {
+        self.motion_pair_generation.fetch_add(1, Ordering::Relaxed);
         let clamped_radius = search_radius.clamp(1, 16);
         let coarse_stride: u32 = if clamped_radius >= 8 { 2 } else { 3 };
+        let use_pyramid = clamped_radius >= 5;
+        let effective_plane = if use_pyramid { plane_mode } else { PlaneMode::Disabled };
         let mut history = self.motion_history.lock().unwrap();
+        // Before the pair filter below: a non-contiguous pair keeps the mode it ran in.
+        let plane_mode_changed = history.as_ref().map(|last| last.plane_mode) != Some(effective_plane);
         // Capture creates a fresh SRV for each accepted frame, including pooled textures.
         let previous = history.take().filter(|last| {
             last.frame == *prev_srv && last.size == [w, h] && last.radius == clamped_radius
         });
         let use_history = previous.is_some();
         let use_low_seed = previous.is_some_and(|last| last.acquired_low);
+        // Fast trusts its last plane model only on the contiguous pair of the same mode.
+        let no_plane_incumbent = plane_mode_changed || (effective_plane == PlaneMode::Fast && !use_history);
 
         {
             let mut ring = self.timer_ring.lock().unwrap();
@@ -2143,7 +2292,6 @@ impl ComputePipeline {
             unsafe { ctx.context.End(&slot.motion_start) }; }
         }
 
-        let use_pyramid = clamped_radius >= 5;
         // Share the expensive search at 8px pitch, then resolve layer boundaries at 4px pitch.
         let guide = self.dense_guide.as_ref().filter(|_| clamped_radius == 8);
         let flow_size = guide.map_or([self.flow_width, self.flow_height], |guide| guide.size);
@@ -2178,7 +2326,8 @@ impl ComputePipeline {
                 flow_size: coarse_size,
                 search_radius: clamped_radius,
                 block_radius: 2,
-                pass_mode: 0,
+                // Bit 8: motion_est's coarse entry keeps its axial extensions at the Fast 25% flow scale.
+                pass_mode: if effective_plane == PlaneMode::Fast { 1 << 8 } else { 0 },
                 coarse_stride,
             };
             ctx.update_constant_buffer(&self.motion_cb, &coarse_params)?;
@@ -2207,6 +2356,7 @@ impl ComputePipeline {
         // Pass 1 (pyramid fine) or Pass 2 (single-pass fine):
         // The raw field also serves as scratch for the smaller guide search.
         let use_global = use_pyramid && use_history;
+        let run_plane = effective_plane != PlaneMode::Disabled;
         let fine_params = MotionParams {
             frame_size: [w, h],
             flow_size,
@@ -2217,7 +2367,10 @@ impl ComputePipeline {
                 | (u32::from(use_low_seed) << 3)
                 | (u32::from(use_global) << 4)
                 | (u32::from(use_pyramid) << 5)
-                | (u32::from(self.plane_backoff) << 6),
+                | (u32::from(self.plane_backoff && effective_plane == PlaneMode::Full) << 6)
+                | (u32::from(effective_plane == PlaneMode::Disabled) << 7)
+                | (u32::from(effective_plane == PlaneMode::Fast) << 8)
+                | (u32::from(no_plane_incumbent) << 9),
             coarse_stride,
         };
         if !use_pyramid {
@@ -2241,45 +2394,60 @@ impl ComputePipeline {
                     ]),
                 );
                 ctx.context.CSSetSamplers(0, Some(&[Some(self.linear_clamp.clone())]));
-                // Plane model (history-free): 1/8, 1/16 and 1/32 luma pairs from the quarter-res pair, then the fit.
-                let uavs = [None, Some(gm.model_uav.clone()), Some(gm.plane_luma8_uav.clone())];
-                ctx.context.CSSetUnorderedAccessViews(0, 3, Some(uavs.as_ptr()), None);
-                ctx.context.CSSetShader(&gm.plane_pyramid8, None);
-                self.dispatch_fg(ctx, gm.plane_size8[0].div_ceil(8), gm.plane_size8[1].div_ceil(8));
-                let uavs = [None, Some(gm.model_uav.clone()), None, Some(gm.plane_luma16_uav.clone())];
-                ctx.context.CSSetUnorderedAccessViews(0, 4, Some(uavs.as_ptr()), None);
-                ctx.context.CSSetShaderResources(4, Some(&[Some(gm.plane_luma8_srv.clone())]));
-                ctx.context.CSSetShader(&gm.plane_pyramid16, None);
-                self.dispatch_fg(ctx, gm.plane_size16[0].div_ceil(8), gm.plane_size16[1].div_ceil(8));
-                let uavs = [None, Some(gm.model_uav.clone()), None, None, None, Some(gm.plane_luma32_uav.clone())];
-                ctx.context.CSSetUnorderedAccessViews(0, 6, Some(uavs.as_ptr()), None);
-                ctx.context.CSSetShaderResources(5, Some(&[Some(gm.plane_luma16_srv.clone())]));
-                ctx.context.CSSetShader(&gm.plane_pyramid32, None);
-                self.dispatch_fg(ctx, gm.plane_size32[0].div_ceil(8), gm.plane_size32[1].div_ceil(8));
+                if run_plane {
+                    // Plane model (history-free): 1/8, 1/16 and 1/32 luma pairs from the quarter-res pair, then the fit.
+                    // Each level's UAV is unbound before its SRV binds (D3D11 nulls an SRV whose resource is a bound UAV).
+                    let uavs = [None, Some(gm.model_uav.clone()), Some(gm.plane_luma8_uav.clone())];
+                    ctx.context.CSSetUnorderedAccessViews(0, 3, Some(uavs.as_ptr()), None);
+                    ctx.context.CSSetShader(&gm.plane_pyramid8, None);
+                    self.dispatch_fg(ctx, gm.plane_size8[0].div_ceil(8), gm.plane_size8[1].div_ceil(8));
+                    let uavs = [None, Some(gm.model_uav.clone()), None, Some(gm.plane_luma16_uav.clone())];
+                    ctx.context.CSSetUnorderedAccessViews(0, 4, Some(uavs.as_ptr()), None);
+                    ctx.context.CSSetShaderResources(4, Some(&[Some(gm.plane_luma8_srv.clone())]));
+                    ctx.context.CSSetShader(&gm.plane_pyramid16, None);
+                    self.dispatch_fg(ctx, gm.plane_size16[0].div_ceil(8), gm.plane_size16[1].div_ceil(8));
+                    let uavs = [None, Some(gm.model_uav.clone()), None, None, None, Some(gm.plane_luma32_uav.clone())];
+                    ctx.context.CSSetUnorderedAccessViews(0, 6, Some(uavs.as_ptr()), None);
+                    ctx.context.CSSetShaderResources(5, Some(&[Some(gm.plane_luma16_srv.clone())]));
+                    ctx.context.CSSetShader(&gm.plane_pyramid32, None);
+                    self.dispatch_fg(ctx, gm.plane_size32[0].div_ceil(8), gm.plane_size32[1].div_ceil(8));
+                }
+                // Every mode: camera, scroll, resolve and wide yaw write Votes (u0) and Model (u1) and read
+                // the coarse field (t6). The plane slots bind only when a plane fit runs.
                 let uavs = [
                     Some(gm.votes_uav.clone()),
                     Some(gm.model_uav.clone()),
                     None,
                     None,
-                    Some(gm.plane_candidates_uav.clone()),
+                    run_plane.then(|| gm.plane_candidates_uav.clone()),
                     None,
                 ];
                 ctx.context.CSSetUnorderedAccessViews(0, 6, Some(uavs.as_ptr()), None);
                 ctx.context.CSSetShaderResources(
                     6,
-                    Some(&[Some(self.coarse_motion_srv.clone()), Some(gm.plane_luma32_srv.clone())]),
+                    Some(&[Some(self.coarse_motion_srv.clone()), run_plane.then(|| gm.plane_luma32_srv.clone())]),
                 );
-                ctx.context.CSSetShader(&gm.plane_fit, None);
-                self.dispatch_fg(ctx, PLANE_STARTS - PLANE_HISTORY_STARTS, 1);
-                ctx.context.CSSetShaderResources(7, Some(&[None]));
-                // History starts: the last pair's map (plane_history), rescaled and briefly refined per scale
-                // (plane_history_scan); the best three refine after the scan.
-                ctx.context.CSSetShader(&gm.plane_history, None);
-                self.dispatch_fg(ctx, 1, 1);
-                ctx.context.CSSetShader(&gm.plane_history_scan, None);
-                self.dispatch_fg(ctx, PLANE_HISTORY_SCALES, 1);
-                ctx.context.CSSetShader(&gm.plane_fit_near, None);
-                self.dispatch_fg(ctx, PLANE_HISTORY_STARTS, 1);
+                match effective_plane {
+                    PlaneMode::Full => {
+                        ctx.context.CSSetShader(&gm.plane_fit, None);
+                        self.dispatch_fg(ctx, PLANE_STARTS - PLANE_HISTORY_STARTS, 1);
+                        ctx.context.CSSetShaderResources(7, Some(&[None]));
+                        // History starts: the last pair's map (plane_history), rescaled and briefly refined per
+                        // scale (plane_history_scan); the best three refine after the scan.
+                        ctx.context.CSSetShader(&gm.plane_history, None);
+                        self.dispatch_fg(ctx, 1, 1);
+                        ctx.context.CSSetShader(&gm.plane_history_scan, None);
+                        self.dispatch_fg(ctx, PLANE_HISTORY_SCALES, 1);
+                        ctx.context.CSSetShader(&gm.plane_fit_near, None);
+                        self.dispatch_fg(ctx, PLANE_HISTORY_STARTS, 1);
+                    }
+                    PlaneMode::Fast => {
+                        ctx.context.CSSetShader(&gm.plane_fit_fast, None);
+                        self.dispatch_fg(ctx, PLANE_FAST_STARTS, 1);
+                        ctx.context.CSSetShaderResources(7, Some(&[None]));
+                    }
+                    PlaneMode::Disabled => {}
+                }
                 if use_global {
                     ctx.context.CSSetShader(&gm.coarse, None);
                     // 8 lanes per hypothesis: 72x13x13 coarse grid, then 891 fine + 2 reference hypotheses.
@@ -2292,13 +2460,14 @@ impl ComputePipeline {
                 self.dispatch_fg(ctx, ((169u32 + 122) * 8).div_ceil(256), 1);
                 ctx.context.CSSetShader(&gm.scroll_fine, None);
                 self.dispatch_fg(ctx, (99u32 * 8).div_ceil(256), 1);
-                ctx.context.CSSetShader(&gm.resolve, None);
+                let fast = effective_plane == PlaneMode::Fast;
+                ctx.context.CSSetShader(if fast { &gm.resolve_fast } else { &gm.resolve }, None);
                 self.dispatch_fg(ctx, 1, 1);
-                ctx.context.CSSetShader(&gm.wide_yaw, None);
+                ctx.context.CSSetShader(if fast { &gm.wide_yaw_fast } else { &gm.wide_yaw }, None);
                 self.dispatch_fg(ctx, 1, 1);
-                ctx.context.CSSetShaderResources(0, Some(&[None, None, None, None, None, None, None]));
-                let null_uavs = [None, None, None, None, None];
-                ctx.context.CSSetUnorderedAccessViews(0, 5, Some(null_uavs.as_ptr()), None);
+                ctx.context.CSSetShaderResources(0, Some(&[None, None, None, None, None, None, None, None]));
+                let null_uavs = [None, None, None, None, None, None];
+                ctx.context.CSSetUnorderedAccessViews(0, 6, Some(null_uavs.as_ptr()), None);
             }
         }
         ctx.update_constant_buffer(&self.motion_cb, &fine_params)?;
@@ -2370,6 +2539,7 @@ impl ComputePipeline {
             size: [w, h],
             radius: clamped_radius,
             acquired_low: acquire_low,
+            plane_mode: effective_plane,
         });
         {
             let ring = self.timer_ring.lock().unwrap();
@@ -2524,7 +2694,14 @@ impl ComputePipeline {
         unsafe {
             ctx.context
                 .CSSetConstantBuffers(0, Some(&[Some(self.interp_cb.clone())]));
-            if use_outline_mask {
+            let outline_key = use_outline_mask.then(|| OutlineCacheKey {
+                generation: self.motion_pair_generation.load(Ordering::Relaxed),
+                prev_ptr: prev_srv.as_raw() as usize,
+                curr_ptr: curr_srv.as_raw() as usize,
+                width: w,
+                height: h,
+            });
+            if outline_key.is_some() && *self.outline_cache.lock().unwrap() != outline_key {
                 let tiles_x = w.div_ceil(16);
                 let tiles_y = h.div_ceil(16);
                 ctx.context.CSSetShader(&self.cs_outline_classify, None);
@@ -2539,8 +2716,8 @@ impl ComputePipeline {
                 self.dispatch_fg(ctx, tiles_x.div_ceil(8), tiles_y.div_ceil(8));
                 ctx.context.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
                 ctx.context.CSSetShaderResources(0, Some(&[None]));
+                *self.outline_cache.lock().unwrap() = outline_key;
             }
-            ctx.context.CSSetShader(&self.cs_frame_interp, None);
             ctx.context.CSSetShaderResources(
                 0,
                 Some(&[
@@ -2552,6 +2729,7 @@ impl ComputePipeline {
             );
             ctx.context.CSSetSamplers(0, Some(&[Some(self.linear_clamp.clone())]));
             if let Some((srv, uav, cb)) = projected_flow {
+                ctx.context.CSSetShader(&self.cs_project_flow, None);
                 ctx.context.CSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
                 ctx.context.ClearUnorderedAccessViewUint(uav, &[u32::MAX; 4]);
                 ctx.context.CSSetUnorderedAccessViews(1, 1, Some(&Some(uav.clone())), None);
@@ -2560,6 +2738,7 @@ impl ComputePipeline {
                 ctx.context.CSSetShaderResources(4, Some(&[Some(srv.clone())]));
                 ctx.context.CSSetConstantBuffers(0, Some(&[Some(self.interp_cb.clone())]));
             }
+            ctx.context.CSSetShader(&self.cs_frame_interp, None);
             // Global layer model (zeroed when the last motion pass did not fit one).
             ctx.context.CSSetShaderResources(5, Some(&[
                 Some(self.global_motion.model_srv.clone()),
@@ -2691,7 +2870,11 @@ mod tests {
             ("outline_classify", OUTLINE_CLASSIFY_DXBC),
             ("outline_reach", OUTLINE_REACH_DXBC),
             ("frame_interp", FRAME_INTERP_DXBC),
+            ("frame_interp_project_flow", FRAME_INTERP_PROJECT_FLOW_DXBC),
             ("overlay_blend", OVERLAY_BLEND_DXBC),
+            ("global_motion_plane_fit_fast", GLOBAL_MOTION_PLANE_FIT_FAST_DXBC),
+            ("global_motion_resolve_fast", GLOBAL_MOTION_RESOLVE_FAST_DXBC),
+            ("wide_yaw_fast", WIDE_YAW_FAST_DXBC),
         ] {
             assert!(bytes.len() > 32, "{name} DXBC too small");
             assert_eq!(&bytes[0..4], b"DXBC", "{name} missing DXBC magic");
@@ -4462,6 +4645,97 @@ mod tests {
         let (icon_psnr, fade_psnr) = (psnr(se), psnr(fade_se));
         eprintln!("moving flat icon on still screen {icon_psnr:.2} dB (crossfade {fade_psnr:.2} dB)");
         assert!(icon_psnr >= fade_psnr + 6.0, "icon was not moved: {icon_psnr:.2} dB vs crossfade {fade_psnr:.2} dB");
+    }
+
+    fn read_bgra(ctx: &D3d11Context, tex: &ID3D11Texture2D) -> Vec<u32> {
+        use windows::Win32::Graphics::Direct3D11::{D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING};
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&mut desc) };
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut staging = None;
+        unsafe { ctx.device.CreateTexture2D(&desc, None, Some(&mut staging)).unwrap() };
+        let staging = staging.unwrap();
+        let mut out = Vec::new();
+        unsafe {
+            ctx.context.CopyResource(&staging, tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+            for y in 0..desc.Height as usize {
+                let row = mapped.pData.cast::<u32>().byte_add(y * mapped.RowPitch as usize);
+                out.extend((0..desc.Width as usize).map(|x| *row.add(x)));
+            }
+            ctx.context.Unmap(&staging, 0);
+        }
+        out
+    }
+
+    #[test]
+    fn outline_mask_is_cached_per_motion_pair() {
+        let Ok(ctx) = D3d11Context::new(0) else {
+            return;
+        };
+        const W: u32 = 128;
+        const H: u32 = 64;
+        let pipeline = ComputePipeline::new_with_flow_scale(&ctx, W, H, 50).unwrap();
+        let make = |shift: u32| {
+            let px: Vec<u32> = (0..W * H)
+                .map(|i| 0xff00_0000 | (((i % W + shift) / 6).wrapping_mul(2_654_435_761) & 0x00ff_ffff))
+                .collect();
+            let (tex, srv, _) = ctx.create_rw_texture(W, H, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+            unsafe { ctx.context.UpdateSubresource(&tex, 0, None, px.as_ptr().cast(), W * 4, 0) };
+            srv
+        };
+        let (prev, curr) = (make(0), make(8));
+        let (_, _, uav) = ctx.create_rw_texture(W, H, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        let cached = || *pipeline.outline_cache.lock().unwrap();
+        let key = |pipeline: &ComputePipeline| OutlineCacheKey {
+            generation: pipeline.motion_pair_generation.load(Ordering::Relaxed),
+            prev_ptr: prev.as_raw() as usize,
+            curr_ptr: curr.as_raw() as usize,
+            width: W,
+            height: H,
+        };
+        assert!(cached().is_none());
+        pipeline.dispatch_motion_est(&ctx, &prev, &curr, W, H, 8).unwrap();
+        pipeline.dispatch_frame_interp_ex(&ctx, &prev, &curr, &uav, W, H, 0.5, 0.5).unwrap();
+        let first = key(&pipeline);
+        assert!(cached() == Some(first), "first interpolation must populate the cache");
+        pipeline.dispatch_frame_interp_ex(&ctx, &prev, &curr, &uav, W, H, 0.25, 0.5).unwrap();
+        assert!(cached() == Some(first), "same motion pair must hit");
+        pipeline.dispatch_motion_est(&ctx, &prev, &curr, W, H, 8).unwrap();
+        let second = key(&pipeline);
+        assert!(second != first && cached() == Some(first), "a new motion pass must stale the key");
+        pipeline.dispatch_frame_interp_ex(&ctx, &prev, &curr, &uav, W, H, 0.5, 0.5).unwrap();
+        assert!(cached() == Some(second), "stale key must be recomputed");
+    }
+
+    #[test]
+    fn off_scaler_copies_one_to_one_and_falls_back_otherwise() {
+        let Ok(ctx) = D3d11Context::new(0) else {
+            return;
+        };
+        const W: u32 = 96;
+        const H: u32 = 48;
+        let pipeline = ComputePipeline::new_with_flow_scale(&ctx, W, H, 50).unwrap();
+        let px: Vec<u32> = (0..W * H).map(|i| i.wrapping_mul(2_654_435_761) | 0xff00_0000).collect();
+        let (src_tex, src, _) = ctx.create_rw_texture(W, H, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        unsafe { ctx.context.UpdateSubresource(&src_tex, 0, None, px.as_ptr().cast(), W * 4, 0) };
+        let (dst_tex, _, dst) = ctx.create_rw_texture(W, H, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        assert!(identical_copy_pair(&src, &dst, [W, H]).is_some());
+        pipeline.dispatch_upscale_ex(&ctx, ScalingType::Off, &src, &dst, W, H, W, H, [0, 0, W, H], 0, 0, false).unwrap();
+        assert!(read_bgra(&ctx, &dst_tex) == px, "1:1 Off must be bit-exact");
+
+        // Format mismatch, aliased resource and a size mismatch must all decline the copy.
+        let (_, _, rgba) = ctx.create_rw_texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+        assert!(identical_copy_pair(&src, &rgba, [W, H]).is_none());
+        let (_, same_srv, same_uav) = ctx.create_rw_texture(W, H, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        assert!(identical_copy_pair(&same_srv, &same_uav, [W, H]).is_none());
+        assert!(identical_copy_pair(&src, &dst, [W + 1, H]).is_none());
+        // A sub-rect Off dispatch and a format-mismatched one still run through the shader.
+        pipeline.dispatch_upscale_ex(&ctx, ScalingType::Off, &src, &dst, W, H, W, H, [0, 0, W / 2, H], 0, 0, false).unwrap();
+        pipeline.dispatch_upscale_ex(&ctx, ScalingType::Off, &src, &rgba, W, H, W, H, [0, 0, W, H], 0, 0, false).unwrap();
     }
 
     #[test]

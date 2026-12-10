@@ -29,11 +29,15 @@ RWTexture2D<uint> Votes : register(u0);
 RWTexture2D<float4> Model : register(u1);
 // Texel 5 stores the inactive streak, remaining skipped pairs, and current probe interval.
 static const uint PLANE_BACKOFF = 64u; // MotionParams.pass_mode bit 6.
+static const uint PLANE_DISABLED = 128u; // MotionParams.pass_mode bit 7: plane solver not dispatched.
+static const uint PLANE_FAST = 256u; // bit 8: the 1-wave solver (plane_fit_fast, resolve_fast) runs instead.
+static const uint NO_PLANE_INCUMBENT = 512u; // bit 9: Model (2..4, 0) is not this mode's last plane model.
 static const uint MOTION_HISTORY = 4u;
 static const uint PLANE_BACKOFF_HISTORY = PLANE_BACKOFF | MOTION_HISTORY;
 bool SkipPlaneSearch()
 {
-    return (PassMode & PLANE_BACKOFF_HISTORY) == PLANE_BACKOFF_HISTORY && Model[uint2(5, 0)].y > 0.0f;
+    return (PassMode & PLANE_DISABLED) != 0u
+        || ((PassMode & PLANE_BACKOFF_HISTORY) == PLANE_BACKOFF_HISTORY && Model[uint2(5, 0)].y > 0.0f);
 }
 
 groupshared uint SkipPlaneGroup;
@@ -345,9 +349,15 @@ void scroll_fine(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupIndex) { F
 #define HIST_LAST 31u      // row of the last pair's map (plane_history)
 #define HIST_SCAN 32u      // rows of the scanned scales (plane_history_scan), one per lane of a group
 #define PLANE_DELTA 0.06f   // Huber threshold (luma)
+#ifdef FLOWSCALE_FAST_PLANE
+#define PLANE_THREADS 256u  // one start per group, 18 groups: a single wave of the GPU
+#define PLANE_RED_STRIDE 22u // 44 packed accumulators reduce in two batches of 22
+#else
 #define PLANE_THREADS 128u  // per start: 45 accumulators + the 8x8 solve need the register room of 128 lanes
+#define PLANE_RED_STRIDE 9u
+#endif
 groupshared float PlaneH[8];
-groupshared float PlaneRed[9 * PLANE_THREADS];
+groupshared float PlaneRed[PLANE_RED_STRIDE * PLANE_THREADS];
 groupshared float PlaneSum[45];
 
 // Level 3 is used only by the 1/32 start.
@@ -1011,7 +1021,7 @@ float4 ResolvePlane()
     float bestTravel = 1e30f;
     float k = 0.5f * float(FrameSize.x);
     float2 centre = 0.5f * float2(FrameSize);
-    bool lastActive = Model[uint2(4, 0)].x > 0.5f;
+    bool lastActive = (PassMode & NO_PLANE_INCUMBENT) == 0u && Model[uint2(4, 0)].x > 0.5f;
     float4 lastA = Model[uint2(2, 0)];
     float4 lastB = Model[uint2(3, 0)];
     float last[8] = { lastA.x, lastA.y, lastA.z, lastA.w, lastB.x, lastB.y, lastB.z, lastB.w };
@@ -1062,39 +1072,9 @@ float4 ResolvePlane()
     return float4(planeActive ? 1.0f : 0.0f, planeCost.x, planeCost.y, 0.0f);
 }
 
-[numthreads(1, 1, 1)]
-void resolve()
+// Camera (0, 0), scroll layer (1, 0) and the plane state + pure-tint flag (4, 0); shared by both resolvers.
+void FinalizeNonPlaneModels(float4 plane)
 {
-    bool skipped = SkipPlaneSearch();
-    float4 plane = 0.0f;
-    [branch] if (skipped)
-    {
-        Model[uint2(2, 0)] = 0.0f;
-        Model[uint2(3, 0)] = 0.0f;
-    }
-    else
-    {
-        plane = ResolvePlane();
-    }
-    if ((PassMode & PLANE_BACKOFF) != 0u)
-    {
-        float3 probe = (PassMode & MOTION_HISTORY) != 0u ? Model[uint2(5, 0)].xyz : 0.0f;
-        if (skipped)
-            probe.y -= 1.0f;
-        else if (plane.x > 0.5f)
-            probe = 0.0f;
-        else
-        {
-            probe.x = min(probe.x + 1.0f, 8.0f);
-            if (probe.x >= 8.0f)
-            {
-                probe.z = probe.z < 24.0f ? 24.0f : probe.z < 64.0f ? 64.0f : probe.z < 160.0f ? 160.0f : 300.0f;
-                probe.y = probe.z - 1.0f;
-            }
-        }
-        Model[uint2(5, 0)] = float4(probe, 0.0f);
-    }
-
     float s;
     float2 t;
     Model[uint2(0, 0)] = 0.0f;
@@ -1141,4 +1121,393 @@ void resolve()
         && texCount < 16u && textured < SAMPLES * 3u / 20u;
     Model[uint2(4, 0)] = float4(plane.xyz, pureTint ? 1.0f : 0.0f);
 }
+
+[numthreads(1, 1, 1)]
+void resolve()
+{
+    bool skipped = SkipPlaneSearch();
+    float4 plane = 0.0f;
+    [branch] if (skipped)
+    {
+        Model[uint2(2, 0)] = 0.0f;
+        Model[uint2(3, 0)] = 0.0f;
+    }
+    else
+    {
+        plane = ResolvePlane();
+    }
+    if ((PassMode & (PLANE_BACKOFF | PLANE_DISABLED)) == PLANE_BACKOFF)
+    {
+        float3 probe = (PassMode & MOTION_HISTORY) != 0u ? Model[uint2(5, 0)].xyz : 0.0f;
+        if (skipped)
+            probe.y -= 1.0f;
+        else if (plane.x > 0.5f)
+            probe = 0.0f;
+        else
+        {
+            probe.x = min(probe.x + 1.0f, 8.0f);
+            if (probe.x >= 8.0f)
+            {
+                probe.z = probe.z < 24.0f ? 24.0f : probe.z < 64.0f ? 64.0f : probe.z < 160.0f ? 160.0f : 300.0f;
+                probe.y = probe.z - 1.0f;
+            }
+        }
+        Model[uint2(5, 0)] = float4(probe, 0.0f);
+    }
+    FinalizeNonPlaneModels(plane);
+}
+
+#ifdef FLOWSCALE_FAST_PLANE
+// Fast plane solver (Performance): 18 starts, one 256-lane group each, in a single dispatch (one wave on
+// 24 SMs); the standing-still and pan comparisons run once on the winner in resolve_fast instead of per start.
+// Rows 0..8: the 3x3 translation starts (+-24 px) from 1/16; row PLANE_PYR32: standing still from 1/32;
+// rows 20..27: the last Fast map rescaled (warm starts), refined at 1/4 only.
+#define FAST_STARTS 18u
+#define FAST_WARM_GID 10u
+#define FAST_WARM_ROW 20u
+static const uint FastRows[FAST_STARTS] = { 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, PLANE_PYR32,
+    20u, 21u, 22u, 23u, 24u, 25u, 26u, 27u };
+// Warm-start scales: the first six scale the whole map (a flick decelerating, steady or accelerating),
+// the last two the turn part only (yaw speeding up while pitch and pan stay).
+static const float FastWarmScale[8] = { 0.45f, 0.72f, 1.0f, 1.35f, 1.85f, 2.60f, 1.50f, 2.25f };
+
+groupshared uint FastSkipGroup;
+groupshared uint FastConverged;
+
+// Packed normal equations: lower triangle (a, b), b <= a, at a (a + 1) / 2 + b (36), then J^T r at 36 + a,
+// held in 11 named float4 (acc0 = 0..3, ..., acc10 = 40..43): an array would be indexable scratch memory.
+void PlaneRed4(uint j, float4 v, uint lane)
+{
+    PlaneRed[j * PLANE_THREADS + lane] = v.x;
+    PlaneRed[(j + 1u) * PLANE_THREADS + lane] = v.y;
+    PlaneRed[(j + 2u) * PLANE_THREADS + lane] = v.z;
+    PlaneRed[(j + 3u) * PLANE_THREADS + lane] = v.w;
+}
+
+// Sums each of the PLANE_RED_STRIDE rows of PlaneRed into its columns 0 and 1; the caller adds the two.
+void PlaneTreeFast(uint lane)
+{
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint stride = PLANE_THREADS / 2u; stride > 1u; stride >>= 1)
+    {
+        if (lane < stride)
+        {
+            [unroll] for (uint j = 0u; j < PLANE_RED_STRIDE; ++j)
+                PlaneRed[j * PLANE_THREADS + lane] += PlaneRed[j * PLANE_THREADS + lane + stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+
+[numthreads(PLANE_THREADS, 1, 1)]
+void plane_fit_fast(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    bool pyr32 = gid.x == 9u;
+    bool warm = gid.x >= FAST_WARM_GID;
+    uint row = pyr32 ? PLANE_PYR32 : warm ? gid.x - FAST_WARM_GID + FAST_WARM_ROW : gid.x;
+    float k = 0.5f * float(FrameSize.x);
+    float2 centre = 0.5f * float2(FrameSize);
+    float2 limit = float2(FrameSize) - 2.0f;
+    float2 start = gid.x < 9u ? (float2(gid.x % 3u, gid.x / 3u) - 1.0f) * 24.0f : 0.0f;
+    if (lane < 8u && !warm)
+        PlaneH[lane] = lane == 2u ? start.x / k : lane == 5u ? start.y / k : 0.0f;
+    [branch] if (warm)
+    {
+        // Only from this mode's last map, when it was active and usable; otherwise the row is unused.
+        if (lane == 0u)
+        {
+            float4 lastA = Model[uint2(2, 0)];
+            float4 lastB = Model[uint2(3, 0)];
+            float last[8] = { lastA.x, lastA.y, lastA.z, lastA.w, lastB.x, lastB.y, lastB.z, lastB.w };
+            bool usable = (PassMode & NO_PLANE_INCUMBENT) == 0u && Model[uint2(4, 0)].x > 0.5f;
+            [unroll] for (uint i0 = 0u; i0 < 8u; ++i0)
+                usable = usable && abs(last[i0]) < 4.0f; // false for NaN and +-inf too
+            uint scale = gid.x - FAST_WARM_GID;
+            float hs[8];
+            HistStart(last, FastWarmScale[scale], scale < 6u, hs);
+            [unroll] for (uint i1 = 0u; i1 < 8u; ++i1)
+                PlaneH[i1] = hs[i1];
+            FastSkipGroup = usable ? 0u : 1u;
+            if (!usable)
+            {
+                PlaneCandidates[uint2(0, row)] = 0.0f;
+                PlaneCandidates[uint2(1, row)] = 0.0f;
+                PlaneCandidates[uint2(2, row)] = float4(1.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (FastSkipGroup != 0u)
+            return;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Warm starts refine at 1/4 only: already near the motion, 1/8 and 1/16 alias on ~13 px studs (as near).
+    int firstLevel = warm ? 0 : pyr32 && all(PlaneLevelSize(3u, true) >= 8u) ? 3 : 2;
+    [loop] for (int level = firstLevel; level >= 0; --level)
+    {
+        float f = level == 0 ? 4.0f : level == 1 ? 8.0f : level == 2 ? 16.0f : 32.0f;
+        // Level 0 trains on texels 2, 6, 10, ... so PlaneCost's 0, 4, 8, ... grid measures unseen samples.
+        uint pitch = level == 0 ? 4u : level == 1 ? 2u : 1u;
+        uint phase = level == 0 ? 2u : 0u;
+        uint iterations = level == 0 ? (warm ? 8u : 6u) : level == 1 ? 6u : 10u;
+        uint2 size = PlaneLevelSize(uint(level), pyr32);
+        uint2 grid = size > phase ? (size - phase + pitch - 1u) / pitch : 0u;
+        if (grid.x == 0u || grid.y == 0u)
+            continue;
+        [loop] for (uint it = 0u; it < iterations; ++it)
+        {
+            float h[8];
+            [unroll] for (uint i = 0u; i < 8u; ++i)
+                h[i] = PlaneH[i];
+            float4 acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f, acc4 = 0.0f, acc5 = 0.0f;
+            float4 acc6 = 0.0f, acc7 = 0.0f, acc8 = 0.0f, acc9 = 0.0f, acc10 = 0.0f;
+            [loop] for (uint s0 = 0u; s0 < grid.x * grid.y; s0 += PLANE_THREADS)
+            {
+                uint s = s0 + lane;
+                float2 p = (float2(uint2(s % grid.x, s / grid.x) * pitch + phase) + 0.5f) * f;
+                float2 n = (p - centre) / k;
+                float3 w = PlaneWarp(h, n);
+                float2 q = w.xy / w.z * k + centre;
+                bool inside = s < grid.x * grid.y && w.z > 0.0f && all(q > 2.0f) && all(q < limit);
+                float2 residualTaps;
+                float4 gradientTaps;
+                [branch] if (level == 0)
+                    PlaneTaps(LumaPair, p, q, f, residualTaps, gradientTaps);
+                else if (level == 1)
+                    PlaneTaps(PlaneLuma8, p, q, f, residualTaps, gradientTaps);
+                else if (!pyr32 || level == 2)
+                    PlaneTaps(PlaneLuma16, p, q, f, residualTaps, gradientTaps);
+                else
+                    PlaneTaps(PlaneLuma32, p, q, f, residualTaps, gradientTaps);
+                float r = residualTaps.x - residualTaps.y;
+                float gx = (gradientTaps.x - gradientTaps.y) / (2.0f * f);
+                float gy = (gradientTaps.z - gradientTaps.w) / (2.0f * f);
+                float weight = !inside ? 0.0f : abs(r) < PLANE_DELTA ? 1.0f : PLANE_DELTA / abs(r);
+                r = inside ? r : 0.0f;
+                gx = inside ? gx : 0.0f;
+                gy = inside ? gy : 0.0f;
+                float iz = inside ? 1.0f / w.z : 0.0f;
+                float J[8];
+                J[0] = gx * n.x * iz * k;
+                J[1] = gx * n.y * iz * k;
+                J[2] = gx * iz * k;
+                J[3] = gy * n.x * iz * k;
+                J[4] = gy * n.y * iz * k;
+                J[5] = gy * iz * k;
+                J[6] = -(gx * w.x + gy * w.y) * n.x * iz * iz * k;
+                J[7] = -(gx * w.x + gy * w.y) * n.y * iz * iz * k;
+                float w0 = weight * J[0], w1 = weight * J[1], w2 = weight * J[2], w3 = weight * J[3];
+                float w4 = weight * J[4], w5 = weight * J[5], w6 = weight * J[6], w7 = weight * J[7];
+                acc0 += float4(w0 * J[0], w1 * J[0], w1 * J[1], w2 * J[0]);
+                acc1 += float4(w2 * J[1], w2 * J[2], w3 * J[0], w3 * J[1]);
+                acc2 += float4(w3 * J[2], w3 * J[3], w4 * J[0], w4 * J[1]);
+                acc3 += float4(w4 * J[2], w4 * J[3], w4 * J[4], w5 * J[0]);
+                acc4 += float4(w5 * J[1], w5 * J[2], w5 * J[3], w5 * J[4]);
+                acc5 += float4(w5 * J[5], w6 * J[0], w6 * J[1], w6 * J[2]);
+                acc6 += float4(w6 * J[3], w6 * J[4], w6 * J[5], w6 * J[6]);
+                acc7 += float4(w7 * J[0], w7 * J[1], w7 * J[2], w7 * J[3]);
+                acc8 += float4(w7 * J[4], w7 * J[5], w7 * J[6], w7 * J[7]);
+                acc9 += float4(w0, w1, w2, w3) * r;
+                acc10 += float4(w4, w5, w6, w7) * r;
+            }
+            // Group sums in two batches of 22: packed 0..21 into PlaneSum, then 22..43 straight into lane 0's solve.
+            PlaneRed4(0u, acc0, lane);
+            PlaneRed4(4u, acc1, lane);
+            PlaneRed4(8u, acc2, lane);
+            PlaneRed4(12u, acc3, lane);
+            PlaneRed4(16u, acc4, lane);
+            PlaneRed[20u * PLANE_THREADS + lane] = acc5.x;
+            PlaneRed[21u * PLANE_THREADS + lane] = acc5.y;
+            PlaneTreeFast(lane);
+            if (lane < PLANE_RED_STRIDE)
+                PlaneSum[lane] = PlaneRed[lane * PLANE_THREADS] + PlaneRed[lane * PLANE_THREADS + 1u];
+            GroupMemoryBarrierWithGroupSync();
+            PlaneRed[lane] = acc5.z;
+            PlaneRed[PLANE_THREADS + lane] = acc5.w;
+            PlaneRed4(2u, acc6, lane);
+            PlaneRed4(6u, acc7, lane);
+            PlaneRed4(10u, acc8, lane);
+            PlaneRed4(14u, acc9, lane);
+            PlaneRed4(18u, acc10, lane);
+            PlaneTreeFast(lane);
+            if (lane == 0u)
+            {
+                float sums[45];
+                [unroll] for (uint i6 = 0u; i6 < PLANE_RED_STRIDE; ++i6)
+                {
+                    sums[i6] = PlaneSum[i6];
+                    sums[PLANE_RED_STRIDE + i6] = PlaneRed[i6 * PLANE_THREADS] + PlaneRed[i6 * PLANE_THREADS + 1u];
+                }
+                sums[44] = 0.0f;
+                float d[8];
+                bool solved = PlaneSolve(sums, d);
+                float moved = 0.0f;
+                if (solved)
+                {
+                    float hn[8];
+                    [unroll] for (uint i5 = 0u; i5 < 8u; ++i5)
+                    {
+                        hn[i5] = h[i5] + clamp(d[i5], -0.2f, 0.2f);
+                        PlaneH[i5] = hn[i5];
+                    }
+                    // The step's largest move of an image corner, in full-resolution px.
+                    [unroll] for (uint c = 0u; c < 4u; ++c)
+                    {
+                        float2 corner = float2((c & 1u) != 0u ? float(FrameSize.x) : 0.0f, (c & 2u) != 0u ? float(FrameSize.y) : 0.0f);
+                        float3 before = PlaneWarp(h, (corner - centre) / k);
+                        float3 after = PlaneWarp(hn, (corner - centre) / k);
+                        moved = max(moved, before.z > 0.0f && after.z > 0.0f
+                            ? k * length(after.xy / after.z - before.xy / before.z) : 1e30f);
+                    }
+                }
+                // A failed solve leaves H, and so every later solve of this level, unchanged.
+                float tol = level == 0 ? 0.05f : 0.15f;
+                FastConverged = !solved || (it >= 3u && moved < tol) ? 1u : 0u;
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (FastConverged != 0u)
+                break;
+        }
+    }
+
+    float h[8];
+    [unroll] for (uint i = 0u; i < 8u; ++i)
+        h[i] = PlaneH[i];
+    float cost = PlaneCost(h, lane, k, centre);
+    if (lane == 0u)
+    {
+        // A usable map: finite and bounded, in front of the camera at every image corner, orientation kept.
+        bool valid = !isnan(cost) && !isinf(cost) && cost < 1.0f;
+        [unroll] for (uint i1 = 0u; i1 < 8u; ++i1)
+            valid = valid && abs(h[i1]) < 4.0f; // false for NaN and +-inf too
+        float minZ = 1e30f;
+        [unroll] for (uint c = 0u; c < 4u; ++c)
+        {
+            float2 corner = float2((c & 1u) != 0u ? float(FrameSize.x) : 0.0f, (c & 2u) != 0u ? float(FrameSize.y) : 0.0f);
+            minZ = min(minZ, PlaneWarp(h, (corner - centre) / k).z);
+        }
+        valid = valid && minZ > 1e-3f
+            && determinant(float3x3(1.0f + h[0], h[1], h[2], h[3], 1.0f + h[4], h[5], h[6], h[7], 1.0f)) > 0.0f;
+        PlaneCandidates[uint2(0, row)] = float4(h[0], h[1], h[2], h[3]);
+        PlaneCandidates[uint2(1, row)] = float4(h[4], h[5], h[6], h[7]);
+        PlaneCandidates[uint2(2, row)] = float4(valid ? cost : 1.0f, 0.0f, 0.0f, valid ? 1.0f : 0.0f);
+    }
+}
+
+groupshared uint FastHasWinner;
+groupshared float FastWinnerCost;
+
+// ResolvePlane over the 18 Fast rows only (rows 9..19 and 28..29 hold stale Full-mode or unwritten data), then the
+// standing-still and pan costs of the winner alone, on all 256 lanes.
+[numthreads(PLANE_THREADS, 1, 1)]
+void resolve_fast(uint lane : SV_GroupIndex)
+{
+    float k = 0.5f * float(FrameSize.x);
+    float2 centre = 0.5f * float2(FrameSize);
+    if (lane == 0u)
+    {
+        bool found = false;
+        float lowest = 1.0f;
+        [loop] for (uint r0 = 0u; r0 < FAST_STARTS; ++r0)
+        {
+            float4 c = PlaneCandidates[uint2(2, FastRows[r0])];
+            if (c.w > 0.5f && c.x < 1.0f)
+            {
+                lowest = found ? min(lowest, c.x) : c.x;
+                found = true;
+            }
+        }
+        uint bestRow = 0u;
+        if (found)
+        {
+            float bestTravel = 1e30f;
+            bool lastActive = (PassMode & NO_PLANE_INCUMBENT) == 0u && Model[uint2(4, 0)].x > 0.5f;
+            float4 lastA = Model[uint2(2, 0)];
+            float4 lastB = Model[uint2(3, 0)];
+            float last[8] = { lastA.x, lastA.y, lastA.z, lastA.w, lastB.x, lastB.y, lastB.z, lastB.w };
+            bestRow = FastRows[0];
+            [loop] for (uint r = 0u; r < FAST_STARTS; ++r)
+            {
+                uint g = FastRows[r];
+                float4 c = PlaneCandidates[uint2(2, g)];
+                // Warm starts already favor the incumbent in the travel tie-breaker.
+                float cutoff = r < FAST_WARM_GID ? PlaneCostCutoff(lowest) : 1.02f * lowest + 0.0005f;
+                if (!(c.w > 0.5f && c.x < 1.0f) || c.x > cutoff)
+                    continue;
+                float4 a = PlaneCandidates[uint2(0, g)];
+                float4 b = PlaneCandidates[uint2(1, g)];
+                float h[8] = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
+                float travel = 0.0f;
+                [unroll] for (uint i = 0u; i < 9u; ++i)
+                {
+                    float2 p = float2(0.2f + 0.3f * float(i % 3u), 0.2f + 0.3f * float(i / 3u)) * float2(FrameSize);
+                    float3 w = PlaneWarp(h, (p - centre) / k);
+                    float3 v = PlaneWarp(last, (p - centre) / k);
+                    float2 expected = lastActive && v.z > 0.0f ? v.xy / v.z * k + centre : p;
+                    travel += w.z > 0.0f ? length(w.xy / w.z * k + centre - expected) : 1e6f;
+                }
+                if (travel < bestTravel)
+                {
+                    bestTravel = travel;
+                    bestRow = g;
+                }
+            }
+        }
+        float4 winA = PlaneCandidates[uint2(0, bestRow)];
+        float4 winB = PlaneCandidates[uint2(1, bestRow)];
+        float win[8] = { winA.x, winA.y, winA.z, winA.w, winB.x, winB.y, winB.z, winB.w };
+        [unroll] for (uint i0 = 0u; i0 < 8u; ++i0)
+            PlaneH[i0] = found ? win[i0] : 0.0f;
+        FastHasWinner = found ? 1u : 0u;
+        FastWinnerCost = found ? PlaneCandidates[uint2(2, bestRow)].x : 1.0f;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float h[8];
+    float still[8];
+    float pan[8];
+    [unroll] for (uint j = 0u; j < 8u; ++j)
+    {
+        h[j] = PlaneH[j];
+        still[j] = 0.0f;
+        pan[j] = j == 2u ? h[2] : j == 5u ? h[5] : 0.0f;
+    }
+    float stillCost = 1.0f;
+    float panCost = 1.0f;
+    [branch] if (FastHasWinner != 0u)
+    {
+        stillCost = PlaneCost(still, lane, k, centre);
+        panCost = PlaneCost(pan, lane, k, centre);
+    }
+    if (lane == 0u)
+    {
+        float4 plane = 0.0f;
+        float4 planeA = 0.0f;
+        float4 planeB = 0.0f;
+        if (FastHasWinner != 0u)
+        {
+            float winnerCost = FastWinnerCost;
+            planeA = float4(h[0], h[1], h[2], h[3]);
+            planeB = float4(h[4], h[5], h[6], h[7]);
+            float2 flowMin = 1e30f;
+            float2 flowMax = -1e30f;
+            [unroll] for (uint i = 0u; i < 9u; ++i)
+            {
+                float2 p = float2(0.1f + 0.4f * float(i % 3u), 0.1f + 0.4f * float(i / 3u)) * float2(FrameSize);
+                float3 w = PlaneWarp(h, (p - centre) / k);
+                float2 flow = w.z > 0.0f ? w.xy / w.z * k + centre - p : 0.0f;
+                flowMin = min(flowMin, flow);
+                flowMax = max(flowMax, flow);
+            }
+            bool varies = any(flowMax - flowMin >= 2.0f) && winnerCost < 0.75f * panCost;
+            bool planeActive = varies && winnerCost < 0.8f * stillCost && winnerCost < 1.0f
+                && all(abs(planeA) < 4.0f) && all(abs(planeB) < 4.0f);
+            plane = float4(planeActive ? 1.0f : 0.0f, winnerCost, stillCost, 0.0f);
+        }
+        Model[uint2(2, 0)] = planeA;
+        Model[uint2(3, 0)] = planeB;
+        FinalizeNonPlaneModels(plane);
+    }
+}
+#endif
 

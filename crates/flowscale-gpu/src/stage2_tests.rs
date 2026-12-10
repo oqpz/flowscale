@@ -894,7 +894,18 @@ fn stage2_replay_f9_burst() {
         unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
     let votes: ID3D11Texture2D =
         unsafe { pipe.global_motion.votes_uav.GetResource().unwrap() }.cast().unwrap();
-    let radius = search_radius_for_fg_size(FrameGenerationSize::Performance);
+    let radius = std::env::var("FLOWSCALE_FG_REPLAY_RADIUS").map_or(
+        search_radius_for_fg_size(FrameGenerationSize::Performance),
+        |value| value.parse().expect("invalid replay radius"),
+    );
+    // Default "full" keeps earlier invocations unchanged; "live" applies the runtime radius policy.
+    let plane_mode = match std::env::var("FLOWSCALE_FG_REPLAY_PLANE_MODE").as_deref() {
+        Ok("full") | Err(std::env::VarError::NotPresent) => PlaneMode::Full,
+        Ok("live") => PlaneMode::for_live_radius(radius),
+        Ok("fast") => PlaneMode::Fast,
+        Ok("disabled") => PlaneMode::Disabled,
+        other => panic!("invalid FLOWSCALE_FG_REPLAY_PLANE_MODE: {other:?}"),
+    };
     let frames: Vec<_> = (0..4).map(|index| {
         let bytes = std::fs::read(first.with_file_name(format!("{name}_{index}_{dimensions}.bgra"))).unwrap();
         assert_eq!(bytes.len(), (w as usize) * (h as usize) * 4);
@@ -904,20 +915,20 @@ fn stage2_replay_f9_burst() {
     }).collect();
 
     for _ in 0..warmup {
-        pipe.dispatch_motion_est(&ctx, &frames[0], &frames[0], w, h, radius).unwrap();
+        pipe.dispatch_motion_est_ex(&ctx, &frames[0], &frames[0], w, h, radius, plane_mode).unwrap();
     }
     pipe.timer_ring.lock().unwrap().finish_frame_and_poll(&ctx.context);
     let _: Vec<[f32; 4]> = read(&ctx, &model);
 
     for (index, pair) in frames.windows(2).enumerate() {
-        pipe.dispatch_motion_est(&ctx, &pair[0], &pair[1], w, h, radius).unwrap();
+        pipe.dispatch_motion_est_ex(&ctx, &pair[0], &pair[1], w, h, radius, plane_mode).unwrap();
         pipe.dispatch_frame_interp_ex(&ctx, &pair[0], &pair[1], &uav, w, h, 0.5, 0.5).unwrap();
         pipe.timer_ring.lock().unwrap().finish_frame_and_poll(&ctx.context);
         let pixels: Vec<[u8; 4]> = read(&ctx, &midpoint);
         let layers: Vec<[f32; 4]> = read(&ctx, &model);
         let flow: Vec<[f32; 2]> = read(&ctx, &pipe.motion_tex);
         pipe.timer_ring.lock().unwrap().finish_frame_and_poll(&ctx.context);
-        eprintln!("{name} {index}: motion_ms={:?} probe={:?}", pipe.last_gpu_timing_sample().and_then(|sample| sample.motion_ms), &layers[5][..2]);
+        eprintln!("{name} {index}: plane_mode={plane_mode:?} radius={radius} motion_ms={:?} probe={:?}", pipe.last_gpu_timing_sample().and_then(|sample| sample.motion_ms), &layers[5][..2]);
         eprintln!("{name} {index}->{}: camera {:?}, scroll {:?}, plane {:?} h {:?} {:?}", index + 1, layers[0], layers[1], layers[4], layers[2], layers[3]);
         if layers[1][0] != 0.0 {
             let scores: Vec<u32> = read(&ctx, &votes);
@@ -1367,4 +1378,296 @@ fn stage2_camera_pitch_keeps_translucent_hud_buttons_in_place() {
     for (name, ghost, _) in &report {
         assert!(*ghost < 60, "{name}: buttons copied into the backdrop ({ghost} px)");
     }
+}
+
+/// `MotionParams.pass_mode` of the last motion pass (motion_cb keeps the fine pass's parameters).
+fn last_pass_mode(ctx: &D3d11Context, pipe: &ComputePipeline) -> u32 {
+    let mut desc = D3D11_BUFFER_DESC::default();
+    unsafe { pipe.motion_cb.GetDesc(&mut desc) };
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+    let mut staging = None;
+    unsafe { ctx.device.CreateBuffer(&desc, None, Some(&mut staging)).unwrap() };
+    let staging = staging.unwrap();
+    unsafe {
+        ctx.context.CopyResource(&staging, &pipe.motion_cb);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+        let params = mapped.pData.cast::<MotionParams>().read_unaligned();
+        ctx.context.Unmap(&staging, 0);
+        params.pass_mode
+    }
+}
+
+/// C48 regression: with the plane solver off, Votes (u0), Model (u1) and the coarse field (t6) must still
+/// be bound for the camera, scroll and resolve passes.
+#[test]
+fn disabled_plane_mode_still_binds_global_scroll_and_camera_models() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (640u32, 360u32);
+    let pipe = ComputePipeline::new_with_flow_scale(&ctx, w, h, 25).unwrap();
+    let radius = search_radius_for_fg_size(FrameGenerationSize::Performance);
+    let model: ID3D11Texture2D = unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
+    let votes: ID3D11Texture2D = unsafe { pipe.global_motion.votes_uav.GetResource().unwrap() }.cast().unwrap();
+    let step = 24.0f32;
+    let frames: Vec<_> = (0..3).map(|i| upload(&ctx, w, h, &image(w, h, 0.0, step * i as f32, 0.0))).collect();
+
+    // Cold pair: no history, so only scroll (and resolve) run.
+    pipe.dispatch_motion_est_ex(&ctx, &frames[0], &frames[1], w, h, radius, PlaneMode::Disabled).unwrap();
+    assert_eq!(last_pass_mode(&ctx, &pipe) & (1 << 7), 1 << 7, "Disabled must set pass_mode bit 7");
+    let scores: Vec<u32> = read(&ctx, &votes);
+    let layers: Vec<[f32; 4]> = read(&ctx, &model);
+    eprintln!("disabled cold pair: scroll {:?}, plane {:?}, scroll winner {:#x}", layers[1], layers[4], scores[8]);
+    assert_ne!(scores[8], u32::MAX, "scroll winner never written: Votes unbound");
+    assert!(layers[1][0] >= 1.0, "scroll layer not measured: Model unbound {:?}", layers[1]);
+    assert!(layers[1][1].abs() <= 1.0 && (layers[1][2] - step).abs() <= 1.0, "scroll {:?} != (0, {step})", layers[1]);
+    assert_eq!(layers[2], [0.0; 4]);
+    assert_eq!(layers[3], [0.0; 4]);
+    assert_eq!(layers[4][0], 0.0);
+
+    // Contiguous pair: the camera fit runs from the last field.
+    pipe.dispatch_motion_est_ex(&ctx, &frames[1], &frames[2], w, h, radius, PlaneMode::Disabled).unwrap();
+    let scores: Vec<u32> = read(&ctx, &votes);
+    assert_ne!(scores[0], u32::MAX, "camera coarse vote never written");
+    assert_ne!(scores[1], u32::MAX, "camera fine vote never written");
+}
+
+/// Fast resolves only rows 0..8, PLANE_PYR32 and its warm-start rows 20..27 (rows 9..19 and 28..29 keep Full-mode or stale data), and every plane-mode
+/// change drops the incumbent model (pass_mode bit 9).
+#[test]
+fn fast_plane_ignores_poisoned_inactive_rows_and_mode_transitions() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (960u32, 540u32);
+    let pipe = ComputePipeline::new_with_flow_scale(&ctx, w, h, 60).unwrap();
+    let radius = search_radius_for_fg_size(FrameGenerationSize::Performance);
+    let model: ID3D11Texture2D = unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
+    let candidates: ID3D11Texture2D =
+        unsafe { pipe.global_motion.plane_candidates_uav.GetResource().unwrap() }.cast().unwrap();
+    // A slow camera turn (yaw + pitch) over a textured scene.
+    let frame = |t: f32| {
+        let (yaw, pitch) = (0.02 * t, 0.01 * t);
+        let pixels: Vec<u32> = (0..w * h).map(|i| {
+            let u = 2.0 * (i % w) as f32 / w as f32 - 1.0;
+            let v = 2.0 * (i / w) as f32 / h as f32 - 1.0 - pitch;
+            let x = (u - yaw) / (1.0 + yaw * u);
+            let y = v * (1.0 - yaw * x) / (1.0 + yaw * yaw).sqrt();
+            let x = (x + 1.0) * w as f32 * 0.5;
+            let y = (y + 1.0) * h as f32 * 0.5;
+            let luma = (scene(x, y) + 0.15 * (x * 0.027 - y * 0.046).sin()).clamp(0.0, 1.0);
+            0xff00_0000 | ((luma * 255.0).round() as u32 * 0x0001_0101)
+        }).collect();
+        upload(&ctx, w, h, &pixels)
+    };
+    let frames: Vec<_> = (0..7).map(|t| frame(t as f32)).collect();
+    let poison = || {
+        let mut rows: Vec<[f32; 4]> = read(&ctx, &candidates);
+        for row in (9..=19).chain(28..=29) {
+            rows[row * 3] = [3.5; 4];
+            rows[row * 3 + 1] = [3.5; 4];
+            rows[row * 3 + 2] = [0.0001, 0.0, 0.0, 1.0];
+        }
+        // Warm-start rows: every Fast pair must rewrite them, fitted or marked unused.
+        for row in 20..28 {
+            rows[row * 3] = [3.5; 4];
+            rows[row * 3 + 1] = [3.5; 4];
+            rows[row * 3 + 2] = [0.0002, 0.0, 0.0, 1.0];
+        }
+        unsafe { ctx.context.UpdateSubresource(&candidates, 0, None, rows.as_ptr().cast(), 3 * 16, 0) };
+    };
+    // Without a usable incumbent (mode change, broken chain, inactive last plane) no warm start may run.
+    let warm_unused = |label: &str| {
+        let rows: Vec<[f32; 4]> = read(&ctx, &candidates);
+        for row in 20..28 {
+            assert_eq!(rows[row * 3 + 2], [1.0, 0.0, 0.0, 0.0], "{label}: warm row {row} not marked unused");
+        }
+    };
+    let warm_ran = |label: &str| {
+        let rows: Vec<[f32; 4]> = read(&ctx, &candidates);
+        for row in 20..28 {
+            assert_ne!(rows[row * 3 + 2][0], 0.0002, "{label}: warm row {row} not rewritten");
+        }
+        assert!((20..28).any(|row| rows[row * 3 + 2][3] > 0.5), "{label}: no warm start fitted from an active incumbent");
+    };
+    let check_fast = |label: &str| {
+        let layers: Vec<[f32; 4]> = read(&ctx, &model);
+        let rows: Vec<[f32; 4]> = read(&ctx, &candidates);
+        eprintln!("{label}: plane {:?} h {:?} {:?}", layers[4], layers[2], layers[3]);
+        for h in layers[2].iter().chain(&layers[3]) {
+            assert!(h.abs() < 3.5, "{label}: poisoned coefficient leaked: {layers:?}");
+        }
+        assert_ne!(layers[4][1], 0.0001, "{label}: poisoned cost won");
+        let fast_rows = (0..9).chain(20..28).chain([30]);
+        let valid: Vec<_> = fast_rows.filter(|&row| rows[row * 3 + 2][3] > 0.5).collect();
+        assert!(!valid.is_empty(), "{label}: no valid Fast candidate on a textured turn");
+        for &row in &valid {
+            let cost = rows[row * 3 + 2][0];
+            assert!(cost.is_finite() && (0.0..1.0).contains(&cost), "{label}: row {row} cost {cost}");
+        }
+        if layers[4][1] != 0.0 {
+            assert!(valid.iter().any(|&row| rows[row * 3 + 2][0] == layers[4][1]),
+                "{label}: winner cost {} is not a valid Fast row's", layers[4][1]);
+        }
+    };
+    let bits = |label: &str| {
+        let mode = last_pass_mode(&ctx, &pipe);
+        eprintln!("{label}: pass_mode {mode:#x}");
+        mode
+    };
+    const DISABLED: u32 = 1 << 7;
+    const FAST: u32 = 1 << 8;
+    const NO_INCUMBENT: u32 = 1 << 9;
+
+    pipe.dispatch_motion_est_ex(&ctx, &frames[0], &frames[1], w, h, radius, PlaneMode::Full).unwrap();
+    assert_eq!(bits("full") & (DISABLED | FAST), 0);
+    poison();
+    pipe.dispatch_motion_est_ex(&ctx, &frames[1], &frames[2], w, h, radius, PlaneMode::Fast).unwrap();
+    assert_eq!(bits("full->fast") & (FAST | NO_INCUMBENT | DISABLED), FAST | NO_INCUMBENT);
+    check_fast("full->fast");
+    warm_unused("full->fast");
+    assert_eq!(read::<[f32; 4]>(&ctx, &model)[4][0], 1.0, "fixture must leave an active Fast plane");
+    poison();
+    pipe.dispatch_motion_est_ex(&ctx, &frames[2], &frames[3], w, h, radius, PlaneMode::Fast).unwrap();
+    assert_eq!(bits("fast->fast") & (FAST | NO_INCUMBENT), FAST, "a contiguous Fast pair keeps its incumbent");
+    check_fast("fast->fast");
+    warm_ran("fast->fast");
+
+    pipe.dispatch_motion_est_ex(&ctx, &frames[3], &frames[4], w, h, radius, PlaneMode::Disabled).unwrap();
+    assert_eq!(bits("fast->disabled") & (FAST | NO_INCUMBENT | DISABLED), DISABLED | NO_INCUMBENT);
+    let layers: Vec<[f32; 4]> = read(&ctx, &model);
+    assert_eq!(layers[2], [0.0; 4]);
+    assert_eq!(layers[3], [0.0; 4]);
+    assert_eq!(layers[4][0], 0.0);
+    assert!(layers[1][0] >= 1.0, "Disabled must still measure the scroll layer: {layers:?}");
+
+    poison();
+    pipe.dispatch_motion_est_ex(&ctx, &frames[4], &frames[5], w, h, radius, PlaneMode::Fast).unwrap();
+    assert_eq!(bits("disabled->fast") & (FAST | NO_INCUMBENT | DISABLED), FAST | NO_INCUMBENT);
+    check_fast("disabled->fast");
+    warm_unused("disabled->fast");
+    // A broken pair chain in Fast drops the incumbent too.
+    poison();
+    pipe.dispatch_motion_est_ex(&ctx, &frames[0], &frames[6], w, h, radius, PlaneMode::Fast).unwrap();
+    assert_eq!(bits("fast, non-contiguous") & (FAST | NO_INCUMBENT), FAST | NO_INCUMBENT);
+    check_fast("fast, non-contiguous");
+    warm_unused("fast, non-contiguous");
+
+    // A scene cut on a contiguous pair (same SRV chain): the warm starts run from the active incumbent but
+    // must not turn the plane on; the pair after it then has no active incumbent, so they stay unused.
+    let hash = |x: u32, y: u32| {
+        let mut n = x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77);
+        n ^= n >> 15;
+        n = n.wrapping_mul(0x2C1B_3C6D);
+        n ^= n >> 12;
+        n & 255
+    };
+    let cut = upload(&ctx, w, h, &(0..w * h).map(|i| 0xff00_0000 | (hash(i % w / 6, i / w / 6) * 0x0001_0101)).collect::<Vec<_>>());
+    assert_eq!(read::<[f32; 4]>(&ctx, &model)[4][0], 1.0, "fixture must leave an active Fast plane before the cut");
+    poison();
+    pipe.dispatch_motion_est_ex(&ctx, &frames[6], &cut, w, h, radius, PlaneMode::Fast).unwrap();
+    assert_eq!(bits("scene cut") & (FAST | NO_INCUMBENT), FAST, "the cut pair is contiguous");
+    let layers: Vec<[f32; 4]> = read(&ctx, &model);
+    eprintln!("scene cut: plane {:?} h {:?} {:?}", layers[4], layers[2], layers[3]);
+    warm_ran("scene cut");
+    assert_eq!(layers[4][0], 0.0, "a scene cut must not activate the plane: {layers:?}");
+    poison();
+    pipe.dispatch_motion_est_ex(&ctx, &cut, &cut, w, h, radius, PlaneMode::Fast).unwrap();
+    assert_eq!(bits("after cut") & (FAST | NO_INCUMBENT), FAST);
+    warm_unused("after cut");
+}
+
+/// A fast yaw under static HUD/gun boxes: the boxes' samples inflate the whole-band error past the w=3
+/// (sharp source) threshold, but the samples that moved fit the turn, so wide_yaw_fast keeps the turn (w=2).
+/// A turn whose moving samples do not align keeps w=3 and repeats the endpoint.
+#[test]
+fn fast_wide_yaw_rescues_static_overlay_turn_and_keeps_unaligned_repeat() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (960u32, 540u32);
+    let radius = search_radius_for_fg_size(FrameGenerationSize::Performance);
+    let yaw = 0.17_f32;
+    // A static weapon strip below the wide-yaw sample band (y in 10%..74%) keeps the plane model inactive;
+    // `boxes` adds static HUD boxes over ~30% of the band.
+    let in_static = |x: u32, y: u32, boxes: bool| {
+        let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+        v >= 0.74 || (boxes && (((0.08..0.36).contains(&u) && (0.18..0.50).contains(&v))
+            || ((0.55..0.95).contains(&u) && (0.46..0.74).contains(&v))))
+    };
+    let hash = |x: u32, y: u32| {
+        let mut n = x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77);
+        n ^= n >> 15;
+        n = n.wrapping_mul(0x2C1B_3C6D);
+        n ^= n >> 12;
+        (n & 255) as f32 / 255.0
+    };
+    // `noise`: blocky screen-space luma noise blended into the moved world (an alignment no turn explains).
+    let render = |turn: f32, boxes: bool, noise: f32| -> Vec<u32> {
+        (0..w * h).map(|i| {
+            let (px, py) = (i % w, i / w);
+            if in_static(px, py, boxes) {
+                let luma = 0.45 + 0.7 * (hash(px / 8, py / 8) - 0.5);
+                return 0xff00_0000 | ((luma * 255.0).round() as u32 * 0x0001_0101);
+            }
+            let u = 2.0 * px as f32 / w as f32 - 1.0;
+            let v = 2.0 * py as f32 / h as f32 - 1.0;
+            let x = (u - turn) / (1.0 + turn * u);
+            let y = v * (1.0 - turn * x) / (1.0 + turn * turn).sqrt();
+            let x = (x + 1.0) * w as f32 * 0.5;
+            let y = (y + 1.0) * h as f32 * 0.5;
+            let mut luma = (scene(x, y) + 0.15 * (x * 0.027 - y * 0.046).sin()).clamp(0.0, 1.0);
+            if noise > 0.0 {
+                luma = (1.0 - noise) * luma + noise * hash(px / 12, py / 12);
+            }
+            0xff00_0000 | ((luma * 255.0).round() as u32 * 0x0001_0101)
+        }).collect()
+    };
+    let half_turn = (yaw.atan() * 0.5).tan();
+    let run = |boxes: bool, noise: f32, mode: PlaneMode| {
+        let pipe = ComputePipeline::new_with_flow_scale(&ctx, w, h, 60).unwrap();
+        let (out, _, uav) = ctx.create_rw_texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        let model: ID3D11Texture2D = unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
+        let (previous, current) = (render(0.0, boxes, 0.0), render(yaw, boxes, noise));
+        let (a, b) = (upload(&ctx, w, h, &previous), upload(&ctx, w, h, &current));
+        for _ in 0..8 {
+            pipe.dispatch_motion_est_ex(&ctx, &a, &a, w, h, radius, mode).unwrap();
+        }
+        pipe.dispatch_motion_est_ex(&ctx, &a, &b, w, h, radius, mode).unwrap();
+        let state = read::<[f32; 4]>(&ctx, &model);
+        pipe.dispatch_frame_interp_ex(&ctx, &a, &b, &uav, w, h, 0.5, 0.5).unwrap();
+        (state, read::<u32>(&ctx, &out), previous, current)
+    };
+
+    // Static overlay: the legacy yaw only picks a sharp source; Fast keeps the turn.
+    let (legacy, _, _, _) = run(true, 0.0, PlaneMode::Disabled);
+    eprintln!("overlay turn, legacy yaw: camera {:?} plane {:?}", legacy[0], legacy[4]);
+    assert_eq!(legacy[0][3], 3.0, "fixture must reach the legacy w=3 path: {legacy:?}");
+    let (fast, mid, previous, current) = run(true, 0.0, PlaneMode::Fast);
+    eprintln!("overlay turn, fast yaw: camera {:?} plane {:?}", fast[0], fast[4]);
+    assert_eq!(fast[4][0], 0.0, "plane must stay inactive so the yaw path decides: {fast:?}");
+    assert_eq!(fast[0][3], 2.0, "expected the static-overlay rescue: {fast:?}");
+    assert!((fast[0][1] - yaw).abs() * (w as f32 * 0.5) <= 3.0, "{fast:?}");
+    // The midpoint follows the half turn outside the boxes, clearly better than repeating an endpoint.
+    let truth = render(half_turn, true, 0.0);
+    let (mut interp, mut repeat, mut n) = (0u64, 0u64, 0u64);
+    for y in h / 8..h * 7 / 8 {
+        for x in w / 8..w * 7 / 8 {
+            let i = (y * w + x) as usize;
+            if in_static(x, y, true) { continue; }
+            let t = truth[i] & 255;
+            interp += u64::from((mid[i] & 255).abs_diff(t));
+            repeat += u64::from((previous[i] & 255).abs_diff(t)).min(u64::from((current[i] & 255).abs_diff(t)));
+            n += 1;
+        }
+    }
+    let (interp, repeat) = (interp as f32 / n as f32, repeat as f32 / n as f32);
+    eprintln!("overlay turn midpoint MAE {interp:.2} vs best endpoint {repeat:.2}");
+    assert!(interp < 0.6 * repeat, "rescued midpoint MAE {interp:.2} not well below endpoint repeat {repeat:.2}");
+
+    // Moving samples that do not align: the rescue must not fire, and 0.5 repeats the current frame.
+    let (legacy, _, _, _) = run(false, 0.35, PlaneMode::Disabled);
+    assert_eq!(legacy[0][3], 3.0, "fixture must reach the legacy w=3 path: {legacy:?}");
+    let (fast, mid, _, current) = run(false, 0.35, PlaneMode::Fast);
+    eprintln!("unaligned turn, fast yaw: camera {:?} plane {:?}", fast[0], fast[4]);
+    assert_eq!(fast[4][0], 0.0, "plane must stay inactive so the yaw path decides: {fast:?}");
+    assert_eq!(fast[0][3], 3.0, "an unaligned turn must keep the sharp source: {fast:?}");
+    assert!(mid == current, "w=3 must repeat the current frame exactly at alpha 0.5");
 }

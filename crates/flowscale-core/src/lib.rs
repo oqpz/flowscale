@@ -25,7 +25,7 @@ use flowscale_config::{
 };
 use flowscale_gpu::{
     compute_dst_rect, search_radius_for_fg_size, LOW_END_SEARCH_RADIUS, ComputePipeline, D3d11Context, FpsOverlay,
-    FrameLatencyWait, GpuError, GpuTimingSample, OverlaySwapChain, PresentOutcome,
+    FrameLatencyWait, GpuError, GpuTimingSample, OverlaySwapChain, PlaneMode, PresentOutcome,
 };
 use flowscale_overlay::{
     enumerate_adapters, enumerate_displays, extract_cursor_rgba, get_adapter_names_joined,
@@ -1358,6 +1358,40 @@ fn admission_wait_budget(
     Ok(wait_ms.min(f64::from(u32::MAX - 1)) as u32)
 }
 
+/// Waits for frame-latency capacity without exceeding the ticket's original
+/// one-interval budget. An early integer-ms timeout is retried while the slot
+/// and source are still useful; expiry during the wait keeps `Timeout`.
+fn wait_admission_capacity(
+    start: f64,
+    deadline: f64,
+    interval: f64,
+    mut now: impl FnMut() -> f64,
+    mut expiry: impl FnMut() -> Option<f64>,
+    mut wait: impl FnMut(u32) -> FrameLatencyWait,
+) -> Result<FrameLatencyWait, &'static str> {
+    let timeout_ms = admission_wait_budget(start, deadline, interval, expiry())?;
+    let max_wait_end = start + interval;
+    let mut result = wait(timeout_ms);
+    while matches!(result, FrameLatencyWait::Timeout) {
+        let current = now();
+        if current >= max_wait_end {
+            break;
+        }
+        // Expiry during a begun wait keeps the original consumed-slot Timeout.
+        let Ok(budget_ms) = admission_wait_budget(current, deadline, interval, expiry()) else {
+            break;
+        };
+        // Round down; the cap is the remaining original budget, never a fresh interval.
+        let remaining_ms = ((max_wait_end - current) * 1000.0) as u32;
+        let timeout_ms = budget_ms.min(remaining_ms);
+        result = wait(timeout_ms);
+        if timeout_ms == 0 && matches!(result, FrameLatencyWait::Timeout) {
+            std::thread::yield_now();
+        }
+    }
+    Ok(result)
+}
+
 fn prepare_output(sc: &OverlaySwapChain, pacer: &HybridPacer, timeline: &mut OutputTimeline, reporter: &SessionReporter,
     source_id: i64, source_time: f64, alpha: f32, interval: f64, work_hint_sec: f64,
     producer: &CaptureProducer, source_interval: f64, latency_ready: &mut bool,
@@ -1377,14 +1411,13 @@ fn prepare_output(sc: &OverlaySwapChain, pacer: &HybridPacer, timeline: &mut Out
     };
     let wait_start = pacer.now_sec();
     let already_ready = *latency_ready;
-    let waited = admission_wait_budget(wait_start, ticket.deadline, interval, source_expiry())
-        .map(|timeout_ms| {
-            if already_ready {
-                FrameLatencyWait::Signaled
-            } else {
-                sc.wait_for_frame_latency(timeout_ms)
-            }
-        });
+    let waited = if already_ready {
+        admission_wait_budget(wait_start, ticket.deadline, interval, source_expiry())
+            .map(|_| FrameLatencyWait::Signaled)
+    } else {
+        wait_admission_capacity(wait_start, ticket.deadline, interval, || pacer.now_sec(), &source_expiry,
+            |timeout_ms| sc.wait_for_frame_latency(timeout_ms))
+    };
     let wait_end = pacer.now_sec();
     let skipped = candidate.expired_slots - previous_expired;
     if let (Some(trace), Ok(waited)) = (trace.as_deref_mut(), waited) {
@@ -3054,14 +3087,22 @@ fn render_loop(
                     fg_work.observe(sample);
                 }
                 let needs_motion = step.is_interpolated && !motion_ready;
+                let eff_radius = budget_search_radius(search_radius, budget.level());
+                let plane_mode = PlaneMode::for_live_radius(eff_radius);
+                // Motion only touches offscreen resources; overlap it with the swapchain-capacity wait.
+                if needs_motion && config.rendering.flush {
+                    pipeline.dispatch_motion_est_ex(&ctx,prev,src,in_w,in_h,eff_radius,plane_mode).map_err(|e|e.to_string())?;
+                    motion_ready=true;
+                    unsafe { ctx.context.Flush(); }
+                }
                 let hint = fg_work.seconds_for(step.is_interpolated, needs_motion);
                 let Some(ticket) = prepare_output(
                     &sc, &pacer, &mut timeline, reporter, source_id, source_time, step.alpha,
                     step.output_dt_sec, hint, &producer, dt, &mut latency_ready, output_trace.as_mut(),
                 ).map_err(|e| e.to_string())? else { continue; };
                 let fg_start = output_trace.as_ref().map(|_| pacer.now_sec());
-                if needs_motion {
-                    pipeline.dispatch_motion_est(&ctx,prev,src,in_w,in_h,budget_search_radius(search_radius,budget.level())).map_err(|e|e.to_string())?;
+                if needs_motion && !motion_ready {
+                    pipeline.dispatch_motion_est_ex(&ctx,prev,src,in_w,in_h,eff_radius,plane_mode).map_err(|e|e.to_string())?;
                     motion_ready=true;
                 }
                 let interp_start = output_trace.as_ref().map(|_| pacer.now_sec());
@@ -3400,6 +3441,101 @@ pub unsafe extern "C" fn SetDriverSettings() -> u8 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn admission_retries_early_timeout_within_original_budget() {
+        let interval = 1.0 / 144.0;
+        let clock = std::cell::Cell::new(0.0);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let waited = wait_admission_capacity(0.0, 0.0, interval, || clock.get(), || None, |ms| {
+            let attempt = {
+                let mut calls = calls.borrow_mut();
+                calls.push(ms);
+                calls.len()
+            };
+            if attempt == 1 {
+                // The integer 6ms wait times out early; capacity arrives 0.4ms later.
+                clock.set(0.006);
+                FrameLatencyWait::Timeout
+            } else {
+                clock.set(0.0064);
+                FrameLatencyWait::Signaled
+            }
+        });
+        assert_eq!(waited, Ok(FrameLatencyWait::Signaled));
+        assert_eq!(calls.into_inner(), vec![6, 0]);
+        assert!(clock.get() < interval);
+    }
+
+    #[test]
+    fn repeated_admission_timeouts_cannot_reset_the_one_interval_budget() {
+        let interval = 0.010;
+        let clock = std::cell::Cell::new(0.0);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let waited = wait_admission_capacity(0.0, 0.010, interval, || clock.get(), || None, |ms| {
+            calls.borrow_mut().push(ms);
+            // Every wait times out early: 70% of its request plus 0.2ms.
+            clock.set(clock.get() + f64::from(ms) * 0.0007 + 0.0002);
+            FrameLatencyWait::Timeout
+        });
+        assert_eq!(waited, Ok(FrameLatencyWait::Timeout));
+        let calls = calls.into_inner();
+        assert_eq!(calls[0], 10);
+        assert!(calls.len() > 1 && calls.len() < 16, "{calls:?}");
+        assert!(calls[1..].iter().all(|&ms| ms <= 2), "{calls:?}");
+        assert!(clock.get() >= interval && clock.get() < interval + 0.0005);
+    }
+
+    #[test]
+    fn source_expiry_during_admission_wait_stops_tail_with_timeout() {
+        let clock = std::cell::Cell::new(0.0);
+        let source_expiry = std::cell::Cell::new(None);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let waited = wait_admission_capacity(0.0, 0.0, 0.010, || clock.get(), || source_expiry.get(), |ms| {
+            calls.borrow_mut().push(ms);
+            // A fresh source arrives mid-wait; its utility ends before the early timeout.
+            clock.set(0.006);
+            source_expiry.set(Some(0.005));
+            FrameLatencyWait::Timeout
+        });
+        assert_eq!(waited, Ok(FrameLatencyWait::Timeout));
+        assert_eq!(calls.into_inner(), vec![10]);
+    }
+
+    #[test]
+    fn initially_invalid_admission_ticket_never_waits() {
+        let calls = std::cell::Cell::new(0);
+        let mut wait = |_: u32| {
+            calls.set(calls.get() + 1);
+            FrameLatencyWait::Signaled
+        };
+        assert_eq!(
+            wait_admission_capacity(0.020, 0.0, 0.010, || 0.020, || None, &mut wait),
+            Err("AdmissionExpired"),
+        );
+        assert_eq!(
+            wait_admission_capacity(0.005, 0.0, 0.010, || 0.005, || Some(0.004), &mut wait),
+            Err("SupersededExpiredSource"),
+        );
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn admission_wait_failure_is_propagated_after_retry() {
+        let clock = std::cell::Cell::new(0.0);
+        let calls = std::cell::Cell::new(0);
+        let waited = wait_admission_capacity(0.0, 0.0, 0.010, || clock.get(), || None, |_| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                clock.set(0.004);
+                FrameLatencyWait::Timeout
+            } else {
+                FrameLatencyWait::Failed(87)
+            }
+        });
+        assert_eq!(waited, Ok(FrameLatencyWait::Failed(87)));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
     fn admission_budget_gives_a_due_output_one_interval() {
         let dt = 1.0 / 120.0;
         assert_eq!(admission_wait_budget(0.0, 0.0, dt, None), Ok(8));
@@ -3501,6 +3637,19 @@ mod tests {
         assert_eq!(dgpu.update(10.0, 1.0, 0.001), 0);
         assert!(!dgpu.is_passthrough());
         assert_eq!(budget_search_radius(3, 4), 3);
+    }
+
+    #[test]
+    fn live_plane_mode_follows_effective_radius() {
+        use flowscale_gpu::PlaneMode;
+        for radius in 1..=16 {
+            let expected = match radius {
+                1..=4 => PlaneMode::Disabled,
+                5..=7 => PlaneMode::Fast,
+                _ => PlaneMode::Full,
+            };
+            assert_eq!(PlaneMode::for_live_radius(radius), expected, "radius {radius}");
+        }
     }
 
     #[test]

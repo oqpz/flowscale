@@ -108,12 +108,13 @@ float PairError(float2 a, float2 b, float2 texel)
 {
     float2 lo = 1.5f * texel, hi = 1.0f - lo; // clamped taps repeat the border: no evidence
     if (any(a < lo) || any(a > hi) || any(b < lo) || any(b > hi)) return 1.0f;
+    float center = length(PrevFrame.SampleLevel(LinearClamp, a, 0).rgb - CurrFrame.SampleLevel(LinearClamp, b, 0).rgb);
+    if (center >= 0.5f) return center; // max(center, 0.5f) == center either way
     const float2 taps[4] = { float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1) };
     uint agree = 0u;
     [unroll] for (int i = 0; i < 4; ++i)
         agree += length(PrevFrame.SampleLevel(LinearClamp, a + taps[i] * texel, 0).rgb
             - CurrFrame.SampleLevel(LinearClamp, b + taps[i] * texel, 0).rgb) < 0.06f ? 1u : 0u;
-    float center = length(PrevFrame.SampleLevel(LinearClamp, a, 0).rgb - CurrFrame.SampleLevel(LinearClamp, b, 0).rgb);
     return agree >= 2u ? center : max(center, 0.5f);
 }
 
@@ -251,15 +252,18 @@ void ProjectFlow(uint2 cell, uint2 flowSize)
 }
 
 [numthreads(8, 8, 1)]
+void project_flow(uint3 tid : SV_DispatchThreadID)
+{
+    uint2 flowSize;
+    MotionVectors.GetDimensions(flowSize.x, flowSize.y);
+    ProjectFlow(tid.xy, flowSize);
+}
+
+[numthreads(8, 8, 1)]
 void main(uint3 tid : SV_DispatchThreadID)
 {
     uint2 flowSize;
     MotionVectors.GetDimensions(flowSize.x, flowSize.y);
-    if (UiThreshold < 0.0f)
-    {
-        ProjectFlow(tid.xy, flowSize);
-        return;
-    }
     if (tid.x >= FrameSize.x || tid.y >= FrameSize.y)
         return;
 
@@ -300,6 +304,9 @@ void main(uint3 tid : SV_DispatchThreadID)
     float2 d10 = mv10 - mvNearest;
     float2 d01 = mv01 - mvNearest;
     float2 d11 = mv11 - mvNearest;
+    float gridVariation = max(max(dot(d00, d00), dot(d10, d10)), max(dot(d01, d01), dot(d11, d11)));
+    const float HudFringeStillMotion2 = 4.0f;
+    bool cornerStill = min(min(dot(mv00, mv00), dot(mv10, mv10)), min(dot(mv01, mv01), dot(mv11, mv11))) <= HudFringeStillMotion2;
 
     float w00 = (1.0f - f.x) * (1.0f - f.y) * saturate(1.0f - dot(d00, d00) / 4.0f) * lerp(0.25f, 1.0f, occ00);
     float w10 = f.x * (1.0f - f.y) * saturate(1.0f - dot(d10, d10) / 4.0f) * lerp(0.25f, 1.0f, occ10);
@@ -378,7 +385,6 @@ void main(uint3 tid : SV_DispatchThreadID)
     float alternateScore = 1.0f;
     uint2 projectedSize;
     ProjectedFlow.GetDimensions(projectedSize.x, projectedSize.y);
-    float gridVariation = max(max(dot(d00, d00), dot(d10, d10)), max(dot(d01, d01), dot(d11, d11)));
     [branch] if (projectedSize.x > 0 && diff > 0.025f && (diff > 0.12f || supportError > 2.0f
         || (diff > 0.05f && gridVariation > 4.0f)))
     {
@@ -993,8 +999,14 @@ void main(uint3 tid : SV_DispatchThreadID)
             || (max(mvLen2, dot(mvNearest, mvNearest)) >= 576.0f
                 && (diff > 0.03f || supportError > 2.0f || length(resolved.rgb - baseWarped.rgb) > 0.035f));
         float bestError = 0.11f;
+        // Loop-invariant; evaluated lazily at most once each.
+        bool stillShapeKnown = false, stillShapeBlocks = false;
+        bool localShapeKnown = false;
+        float localShapeY = 0.0f;
         [loop] for (uint i = 0u; fastForeground && i < 8u; ++i)
         {
+            if (i == 1u && all(mvNearest == mvPx))
+                continue;
             float2 foreground = i == 0u ? mvPx : mvNearest;
             if (i >= 2u)
             {
@@ -1020,8 +1032,19 @@ void main(uint3 tid : SV_DispatchThreadID)
                 continue;
             float movement = min(length(ps.rgb - CurrFrame.SampleLevel(LinearClamp, p, 0).rgb),
                                  length(qs.rgb - PrevFrame.SampleLevel(LinearClamp, q, 0).rgb));
-            if (movement <= 0.10f || (staticDiff <= 0.08f && StructureError(uv, uv, invFrame).y >= 0.06f)
-                || PairError(p, q, invFrame) >= 0.11f)
+            if (movement <= 0.10f)
+                continue;
+            if (staticDiff <= 0.08f)
+            {
+                if (!stillShapeKnown)
+                {
+                    stillShapeBlocks = StructureError(uv, uv, invFrame).y >= 0.06f;
+                    stillShapeKnown = true;
+                }
+                if (stillShapeBlocks)
+                    continue;
+            }
+            if (PairError(p, q, invFrame) >= 0.11f)
                 continue;
             // Flat clothing can match by color when the source cell confirms its trajectory.
             bool solidMatch = score < 0.01f && length(Chroma(candidate.rgb - resolved.rgb)) > 0.12f;
@@ -1029,10 +1052,18 @@ void main(uint3 tid : SV_DispatchThreadID)
             {
                 float2 shape = StructureError(p, q, invFrame);
                 float2 localDifference = foreground - mvPx;
-                if (shape.y < 0.07f || shape.x > 0.02f + 0.3f * shape.y
-                    || (dot(localDifference, localDifference) > 16.0f
-                        && shape.y < 1.4f * StructureError(uvPrev, uvCurr, invFrame).y))
+                if (shape.y < 0.07f || shape.x > 0.02f + 0.3f * shape.y)
                     continue;
+                if (dot(localDifference, localDifference) > 16.0f)
+                {
+                    if (!localShapeKnown)
+                    {
+                        localShapeY = StructureError(uvPrev, uvCurr, invFrame).y;
+                        localShapeKnown = true;
+                    }
+                    if (shape.y < 1.4f * localShapeY)
+                        continue;
+                }
             }
             // The projected trajectory must still match the flow at the sampled source pixel.
             if (SourceFlowError(uv, foreground, invFrame, flowSize) >= 2.0f)
@@ -1078,7 +1109,6 @@ void main(uint3 tid : SV_DispatchThreadID)
     // Agreeing fast taps can both miss the fringe of a translucent screen-fixed layer.
     const float HudFringeChangedShare = 0.50f;
     const float HudFringeFastMotion2 = 144.0f;
-    const float HudFringeStillMotion2 = 4.0f;
     const float HudFringeMaxTapDiff = 0.04f;
     const float HudFringeMinEndpointDiff = 0.004f;
     const float HudFringeMaxEndpointDiff = 0.08f;
@@ -1093,8 +1123,7 @@ void main(uint3 tid : SV_DispatchThreadID)
         float contrast = min(length(resolved.rgb - linearPrev.rgb), length(resolved.rgb - linearCurr.rgb));
         [branch] if (contrast > HudFringeMinContrast && staticDiff < HudFringeRelativeChange * contrast)
         {
-            bool stillNearby = min(min(dot(mv00, mv00), dot(mv10, mv10)),
-                                   min(dot(mv01, mv01), dot(mv11, mv11))) <= HudFringeStillMotion2;
+            bool stillNearby = cornerStill;
             [branch] if (!stillNearby)
             {
                 // The immediate four cells can all straddle the edge.

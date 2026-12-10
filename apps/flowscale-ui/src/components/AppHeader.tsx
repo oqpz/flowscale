@@ -1,5 +1,5 @@
 import {useEffect} from 'react';
-import {DocumentTextIcon, PlayIcon, StopIcon, XMarkIcon} from '@heroicons/react/24/outline';
+import {CpuChipIcon, DocumentTextIcon, PlayIcon, SparklesIcon, StopIcon, XMarkIcon} from '@heroicons/react/24/outline';
 import {useAnnounce} from '@astryxdesign/core/hooks';
 import {
   formatHotkeyDisplay,
@@ -22,6 +22,9 @@ export interface AppHeaderProps {
   onCancelCountdown: () => void;
   onStopScaling: () => void;
   onOpenLog: () => void;
+  onOpenStats: () => void;
+  christmasTheme: boolean;
+  onToggleChristmas: () => void;
 }
 
 const NAV_TABS: Array<{id: NavSection; label: string}> = [
@@ -61,6 +64,9 @@ export function AppHeader({
   onCancelCountdown,
   onStopScaling,
   onOpenLog,
+  onOpenStats,
+  christmasTheme,
+  onToggleChristmas,
 }: AppHeaderProps) {
   const announce = useAnnounce();
   const navRef = useSlidingPill<HTMLElement>(activeNav);
@@ -89,13 +95,22 @@ export function AppHeader({
     <header style={{width: '100%', flexShrink: 0}}>
       <div className="fs-header">
         <div className="fs-brand">
-          <img
-            src="./flowscale-duck.png"
-            alt="FlowScale"
-            className="fs-brand-duck"
-            width={32}
-            height={32}
-          />
+          <div className="fs-brand-duck-wrap">
+            <img
+              src="./flowscale-duck.png"
+              alt="FlowScale"
+              className="fs-brand-duck"
+              width={32}
+              height={32}
+            />
+            {christmasTheme && (
+              <svg className="fs-santa-hat" viewBox="0 0 24 22" aria-hidden="true">
+                <path d="M3.5 16.5C5 6 11 2.5 18.5 3.5c-1.5 4 .5 8.5 3 13Z" fill="#d62f2f" />
+                <rect x="1.5" y="15" width="21" height="5.5" rx="2.75" fill="#fff" stroke="#d8dee8" strokeWidth=".6" />
+                <circle cx="19" cy="4" r="3" fill="#fff" stroke="#d8dee8" strokeWidth=".6" />
+              </svg>
+            )}
+          </div>
           <div style={{minWidth: 0}}>
             <div className="fs-brand-title">Flow Scale</div>
             <div className="fs-brand-profile" title={activeProfile.title}>
@@ -150,6 +165,25 @@ export function AppHeader({
             title="Session log: frame rate, frames lost, generation time and active settings"
             icon={<DocumentTextIcon width={15} height={15} />}
             onClick={onOpenLog}
+          />
+
+          <FlowButton
+            label="Stats"
+            variant="secondary"
+            size="sm"
+            title="Live CPU, RAM, VRAM, 1% low and dropped frame stats"
+            icon={<CpuChipIcon width={15} height={15} />}
+            onClick={onOpenStats}
+          />
+
+          <FlowButton
+            label="Snow"
+            variant="secondary"
+            size="sm"
+            title={christmasTheme ? 'Turn the Christmas theme off' : 'Turn the Christmas theme on'}
+            ariaLabel="Toggle Christmas theme"
+            icon={<SparklesIcon width={15} height={15} />}
+            onClick={onToggleChristmas}
           />
 
           <div className="fs-kbd-group" aria-label={`Hotkey ${hotkey.display}`}>

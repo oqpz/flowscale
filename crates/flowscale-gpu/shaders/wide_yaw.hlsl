@@ -26,6 +26,12 @@ groupshared float2 FinalShift;
 groupshared float YawError;
 groupshared float FinalRoll;
 groupshared float2 PanCentre;
+#ifdef FLOWSCALE_FAST_YAW
+// Fast rescue: per-sample endpoint difference, and (moving, moving in frame, moving error, moving still) sums.
+groupshared float SampleDiffs[SampleCount];
+groupshared float4 RescueRed[SampleCount];
+groupshared uint RescueNeeded;
+#endif
 
 float2 PanSeed(uint i)
 {
@@ -97,7 +103,13 @@ void main(uint lane : SV_GroupIndex)
         uv.y = 0.10f + 0.64f * uv.y;
         float2 pair = LumaPair.SampleLevel(LinearClamp, uv, 0);
         Samples[lane] = float3(uv * 2.0f - 1.0f, pair.x);
+#ifdef FLOWSCALE_FAST_YAW
+        float diff = min(0.2f, abs(pair.x - pair.y));
+        SampleDiffs[lane] = diff;
+        Costs[lane] = diff;
+#else
         Costs[lane] = min(0.2f, abs(pair.x - pair.y));
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
     for (uint stride = 64u; stride > 0u; stride >>= 1u)
@@ -191,11 +203,68 @@ void main(uint lane : SV_GroupIndex)
             pan = min(pan, Costs[j]);
         // A pan already has a local translation model. The yaw path must explain
         // perspective variation before it may change that model or select a source.
+#ifdef FLOWSCALE_FAST_YAW
+        // No early return here: every lane must reach the barrier below.
+        RescueNeeded = 0u;
+        if (pan > 1.1f * YawError)
+        {
+            float fitRatio = YawError / Still;
+            if (fitRatio < 0.45f)
+                Model[uint2(0, 0)] = float4(FinalRoll, FinalShift, 2.0f);
+            else
+            {
+                Model[uint2(0, 0)] = float4(fitRatio, FinalShift, 3.0f);
+                RescueNeeded = 1u;
+            }
+        }
+#else
         if (pan <= 1.1f * YawError)
             return;
         // 2 stores roll in x and yaw/vertical shift in yz. 3 selects a sharp source when
         // the coarse turn is distinct but the refined alignment is still poor.
         float fitRatio = YawError / Still;
         Model[uint2(0, 0)] = float4(fitRatio < 0.45f ? FinalRoll : fitRatio, FinalShift, fitRatio < 0.45f ? 2.0f : 3.0f);
+#endif
     }
+#ifdef FLOWSCALE_FAST_YAW
+    GroupMemoryBarrierWithGroupSync();
+    if (RescueNeeded == 0u)
+        return;
+    // Static overlays (HUD, weapon) inflate the turn's error over the whole band. Score only the
+    // samples that changed: when nearly all of them stay in frame and the turn explains them, keep it.
+    if (lane < SampleCount)
+    {
+        float3 p = Samples[lane];
+        float2 shift = FinalShift;
+        float yScale = sqrt(1.0f + shift.x * shift.x);
+        float s, c;
+        sincos(FinalRoll, s, c);
+        float aspect = float(FrameSize.x) / float(FrameSize.y);
+        float inv = rcp(1.0f - shift.x * p.x);
+        float2 q = float2(p.x + shift.x, p.y * yScale) * inv;
+        q = float2(c * q.x + s * q.y / aspect, -s * q.x * aspect + c * q.y);
+        q += float2(0.0f, shift.y);
+        float d = SampleDiffs[lane];
+        bool moving = d >= 0.015f;
+        bool inFrame = all(abs(q) < 1.0f);
+        float r = inFrame ? min(0.2f, abs(LumaPair.SampleLevel(LinearClamp, q * 0.5f + 0.5f, 0).y - p.z)) : 0.0f;
+        bool counted = moving && inFrame;
+        RescueRed[lane] = float4(moving ? 1.0f : 0.0f, counted ? 1.0f : 0.0f, counted ? r : 0.0f, counted ? d : 0.0f);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint rescueStride = 64u; rescueStride > 0u; rescueStride >>= 1u)
+    {
+        if (lane < rescueStride)
+            RescueRed[lane] += RescueRed[lane + rescueStride];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lane == 0u)
+    {
+        float4 sums = RescueRed[0];
+        uint moving = uint(sums.x); // counts <= 128: exact in float
+        uint counted = uint(sums.y);
+        if (moving >= 60u && 128u * counted >= 90u * moving && sums.z < 0.45f * sums.w)
+            Model[uint2(0, 0)] = float4(FinalRoll, FinalShift, 2.0f);
+    }
+#endif
 }

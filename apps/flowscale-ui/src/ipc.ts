@@ -4,6 +4,7 @@ import {
   createDefaultProfile,
   DEFAULT_HOTKEY,
   type HostEvent,
+  type ResourceMetrics,
   type ScalingProfile,
   type UiCommand,
 } from './types';
@@ -84,6 +85,7 @@ export function createMockInitialState(): AppState {
     profiles: [defaultProfile, eldenProfile, animePlayerProfile],
     telemetry: {
       status: 'idle',
+      resources: mockResources(),
     },
     hardware: {
       adapters: [
@@ -146,6 +148,17 @@ export interface FlowScaleIpcClient {
   sendCommand: (command: UiCommand) => void;
   subscribe: (listener: (event: HostEvent) => void) => () => void;
   dispose: () => void;
+}
+
+/** Believable browser-preview resource numbers (the real host samples the FlowScale process). */
+function mockResources(): ResourceMetrics {
+  return {
+    cpu_percent: 6 + Math.random() * 4,
+    ram_mb: 310 + Math.random() * 6,
+    ram_private_mb: 262 + Math.random() * 4,
+    vram_mb: 1480 + Math.random() * 20,
+    vram_budget_mb: 7168,
+  };
 }
 
 export function createIpcClient(): FlowScaleIpcClient {
@@ -334,6 +347,7 @@ export function createIpcClient(): FlowScaleIpcClient {
                 last_output_drop_reason: dropped ? 'output slot expired before present' : '',
                 occluded_outputs: 0,
               },
+              resources: mockResources(),
             },
           };
           emit({type: 'telemetry_tick', payload: mockState.telemetry});
@@ -344,13 +358,13 @@ export function createIpcClient(): FlowScaleIpcClient {
       }
       case 'stop_scaling': {
         stopMockTelemetry();
-        mockState = {...mockState, telemetry: {status: 'idle'}};
+        mockState = {...mockState, telemetry: {status: 'idle', resources: mockResources()}};
         emit({type: 'telemetry_tick', payload: mockState.telemetry});
         break;
       }
       case 'cancel_countdown': {
         stopMockTelemetry();
-        mockState = {...mockState, telemetry: {status: 'idle'}};
+        mockState = {...mockState, telemetry: {status: 'idle', resources: mockResources()}};
         emit({type: 'telemetry_tick', payload: mockState.telemetry});
         break;
       }

@@ -186,6 +186,16 @@ pub struct UiHardwareInfo {
     pub is_admin: bool,
 }
 
+/// FlowScale process resource usage (sampled at most every 500 ms).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiResourceMetrics {
+    pub cpu_percent: f32,
+    pub ram_mb: f32,
+    pub ram_private_mb: f32,
+    pub vram_mb: f32,
+    pub vram_budget_mb: f32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiTelemetryState {
     pub status: String,
@@ -217,6 +227,9 @@ pub struct UiTelemetryState {
     /// Full engine counters for the Session log panel; only sent while scaling runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<Box<EngineTelemetry>>,
+    /// FlowScale process CPU/RAM/VRAM; attached by the host on every tick, idle or active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<UiResourceMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -976,6 +989,7 @@ pub fn telemetry_to_ui(
         processing_status: if t.processing_backend.starts_with("CPU") { t.last_output_drop_reason.clone() } else { String::new() },
         error_message: err_msg,
         engine: is_running.then(|| Box::new(t.clone())),
+        resources: None,
     }
 }
 
@@ -1316,6 +1330,22 @@ mod tests {
         assert_eq!((engine.gpu_ms_max, engine.dropped_outputs), (4.2, 3));
         let json = serde_json::to_string(&telemetry_to_ui(&EngineTelemetry::default(), None, None)).unwrap();
         assert!(!json.contains("\"engine\""));
+    }
+
+    #[test]
+    fn resources_serialize_only_when_attached() {
+        let mut ui = telemetry_to_ui(&EngineTelemetry::default(), None, None);
+        assert!(!serde_json::to_string(&ui).unwrap().contains("\"resources\""));
+        ui.resources = Some(UiResourceMetrics {
+            cpu_percent: 12.5,
+            ram_mb: 300.0,
+            ram_private_mb: 250.0,
+            vram_mb: 512.0,
+            vram_budget_mb: 8192.0,
+        });
+        let v: serde_json::Value = serde_json::to_value(&ui).unwrap();
+        assert_eq!(v["resources"]["cpu_percent"], 12.5);
+        assert_eq!(v["resources"]["vram_budget_mb"], 8192.0);
     }
     use super::*;
 

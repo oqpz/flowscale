@@ -199,6 +199,21 @@ export interface TelemetryState {
   error_message?: string;
   /** Raw engine counters (sent only while scaling runs); feeds the Session log panel. */
   engine?: EngineCounters;
+  /** FlowScale process CPU/RAM/VRAM; sent on every tick, idle or active. */
+  resources?: ResourceMetrics;
+}
+
+export interface ResourceMetrics {
+  /** Process CPU, normalized by logical core count, 0-100. */
+  cpu_percent: number;
+  /** Working set (MiB). */
+  ram_mb: number;
+  /** Private commit (MiB). */
+  ram_private_mb: number;
+  /** Dedicated local GPU memory used by this process (MiB); 0 if unavailable. */
+  vram_mb: number;
+  /** Local GPU memory budget for this process (MiB); 0 if unavailable. */
+  vram_budget_mb: number;
 }
 
 /** Subset of the engine's `EngineTelemetry` used by the Session log. Counters are cumulative per run. */

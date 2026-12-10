@@ -3,8 +3,10 @@
 mod bench;
 mod bridge;
 mod configs;
+mod resources;
 
 use configs::{ConfigAction, ConfigLibrary, PortableConfig};
+use resources::ProcessResourceSampler;
 mod win_host;
 
 use std::cell::RefCell;
@@ -286,6 +288,7 @@ struct AppController {
     webview: Option<HostWebView>,
     ipc_queue: Rc<RefCell<VecDeque<String>>>,
     last_telemetry: Option<UiTelemetryState>,
+    resources: RefCell<ProcessResourceSampler>,
     last_error: Option<String>,
     last_tray_tooltip: String,
     last_external_hwnd: isize,
@@ -379,6 +382,7 @@ impl AppController {
             webview: None,
             ipc_queue: Rc::new(RefCell::new(VecDeque::new())),
             last_telemetry: None,
+            resources: RefCell::new(ProcessResourceSampler::new()),
             last_error: None,
             last_tray_tooltip: "FlowScale - Idle".to_owned(),
             last_external_hwnd: 0,
@@ -618,6 +622,12 @@ impl AppController {
     }
 
     fn current_telemetry(&self, countdown: Option<u32>) -> UiTelemetryState {
+        let mut t = self.base_telemetry(countdown);
+        t.resources = Some(self.resources.borrow_mut().sample());
+        t
+    }
+
+    fn base_telemetry(&self, countdown: Option<u32>) -> UiTelemetryState {
         let Some((telemetry, is_active)) = with_runtime(&self.runtime, |runtime| {
             (runtime.telemetry(), runtime.is_active())
         }) else {
@@ -638,6 +648,7 @@ impl AppController {
                 presented_fps: None,
                 error_message: self.last_error.clone(),
                 engine: None,
+                resources: None,
             });
         };
         let effective_error = self.last_error.as_deref().or_else(|| {

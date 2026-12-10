@@ -1,4 +1,4 @@
-import type {ScalingProfile, TelemetryState} from './types';
+import type {ResourceMetrics, ScalingProfile, TelemetryState} from './types';
 
 export interface SessionLogEvent {
   /** run number the event belongs to */
@@ -15,6 +15,10 @@ export interface SessionLog {
   runs: number;
   events: SessionLogEvent[];
   run: unknown;
+  /** Newest host resource sample, kept while idle; null until the first tick. */
+  latestResources: ResourceMetrics | null;
+  /** Output FPS of the newest tick while actively scaling, else 0. */
+  latestPresentedFps: number;
 }
 
 export interface SessionLogSection {
@@ -29,3 +33,4 @@ export function summarize(log: SessionLog, profile: ScalingProfile, now: number)
 export function formatReport(log: SessionLog, profile: ScalingProfile, now: number): string;
 export function formatClock(ms: number): string;
 export function currentRunEvents(log: SessionLog): SessionLogEvent[];
+export function formatResourceSummary(log: SessionLog, profile: ScalingProfile, now: number): string;

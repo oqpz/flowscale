@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {createSessionLog, formatReport, recordTick, summarize, targetOutputFps} from './sessionLog.js';
+import {createSessionLog, formatReport, formatResourceSummary, recordTick, summarize, targetOutputFps} from './sessionLog.js';
 
 const profile = {
   title: 'CS2', frame_gen_engine: 'LSFG3', lsfg3_mode: 'Fixed', lsfg_multiplier: 2, lsfg_target_fps: 144,
@@ -89,4 +89,35 @@ test('generation load hint flags a saturated GPU', () => {
   recordTick(log, tick(60, 120, engine({gpu_ms: 4, gpu_ms_max: 23})), profile, 0);
   recordTick(log, tick(60, 120, engine({gpu_ms: 4, gpu_ms_max: 23})), profile, 200);
   assert.match(row(summarize(log, profile, 200), 'Generation time (GPU)', 'Load vs budget'), /lower Flow scale/);
+});
+
+const res = (cpu, ram, vram) => ({cpu_percent: cpu, ram_mb: ram, ram_private_mb: ram - 50, vram_mb: vram, vram_budget_mb: 8192});
+
+test('resources: live while idle, min/avg/max + peak time per run, reset on a new run', () => {
+  const log = createSessionLog();
+  recordTick(log, {status: 'idle', resources: res(1, 200, 100)}, profile, 0);
+  assert.equal(log.latestResources.ram_mb, 200);
+  assert.equal(row(summarize(log, profile, 0), 'Resources (FlowScale)', 'CPU'), '—');
+
+  recordTick(log, {...tick(60, 120, engine()), resources: res(10, 300, 1000)}, profile, 1000);
+  recordTick(log, {...tick(60, 120, engine()), resources: res(30, 340, 1200)}, profile, 2000);
+  recordTick(log, {...tick(60, 120, engine()), resources: res(20, 320, 1100)}, profile, 3000);
+  const s = summarize(log, profile, 3000);
+  assert.equal(row(s, 'Resources (FlowScale)', 'CPU'), '20.0% avg · 10.0% min · 30.0% max (peak @ 00:01)');
+  assert.equal(row(s, 'Resources (FlowScale)', 'RAM (working set)'), '320 MB avg · 300 MB min · 340 MB max (peak @ 00:01, 270 MB private avg)');
+  assert.equal(row(s, 'Resources (FlowScale)', 'VRAM (dedicated)'), '1100 MB avg · 1000 MB min · 1200 MB max (peak @ 00:01, of 8192 MB budget)');
+  assert.match(formatReport(log, profile, 3000), /\[Resources \(FlowScale\)\]\nCPU: 20\.0% avg/);
+
+  const summary = formatResourceSummary(log, profile, 3000);
+  assert.match(summary, /^CPU: 20\.0% live · 20\.0% avg/m);
+  assert.match(summary, /^RAM: 320 MB live \(270 MB private\)/m);
+  assert.match(summary, /^VRAM: 1100 MB live \(budget 8192 MB\)/m);
+  assert.match(summary, /^Output FPS: 120\.0 FPS live/m);
+  assert.match(summary, /^GPU frame time: 2\.00 ms avg/m);
+
+  recordTick(log, {status: 'idle', resources: res(2, 210, 90)}, profile, 4000);
+  assert.equal(log.latestResources.cpu_percent, 2);
+  assert.equal(row(summarize(log, profile, 4000), 'Resources (FlowScale)', 'CPU').split(' avg')[0], '20.0%', 'idle ticks never touch run stats');
+  recordTick(log, {...tick(60, 120, engine()), resources: res(5, 250, 500)}, profile, 5000);
+  assert.equal(row(summarize(log, profile, 5000), 'Resources (FlowScale)', 'CPU'), '5.0% avg · 5.0% min · 5.0% max (peak @ 00:00)');
 });

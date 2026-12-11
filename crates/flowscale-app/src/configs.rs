@@ -219,11 +219,11 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn portable_config_preserves_cpu_processing_choice() {
+    fn portable_config_import_falls_back_to_gpu() {
         let cpu = GameProfile { cpu_vulkan: true, ..GameProfile::default() };
         let document = serde_json::to_string(&PortableConfig::from_profile(&cpu).unwrap()).unwrap();
         let imported = PortableConfig::parse(&document).unwrap().apply(&GameProfile::default()).unwrap();
-        assert!(imported.cpu_vulkan);
+        assert!(!imported.cpu_vulkan);
     }
     use super::*;
 

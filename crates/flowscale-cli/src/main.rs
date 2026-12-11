@@ -25,7 +25,7 @@ fn print_usage() {
            flowscale-cli dwm-rate\n  \
            flowscale-cli check-gpu [gpu_id]\n  \
            flowscale-cli bench-pacing [frames | --frames <n>]\n  \
-           flowscale-cli scale [--hwnd <id>] [--scale <factor>] [--algo <off|nearest|integer|bilinear|bicubic|fsr|nis|ls1|anime4k|sgsr|xbr>] [--capture <dxgi|wgc|gdi>] [--fg] [--duration-ms <ms>]"
+           flowscale-cli scale [--hwnd <id>] [--scale <factor>] [--algo <off|nearest|integer|bilinear|bicubic|fsr|nis|ls1|anime4k|sgsr|xbr|artcnn>] [--capture <dxgi|wgc|gdi>] [--fg] [--duration-ms <ms>]"
     );
 }
 
@@ -42,6 +42,7 @@ fn parse_algo(s: &str) -> Result<ScalingType, String> {
         "anime4k" => Ok(ScalingType::Anime4k),
         "sgsr" => Ok(ScalingType::Sgsr),
         "xbr" => Ok(ScalingType::Xbr),
+        "artcnn" => Ok(ScalingType::ArtCnn),
         other => Err(format!("Unknown scaling algorithm '{other}'")),
     }
 }
@@ -309,6 +310,7 @@ mod tests {
         assert_eq!(parse_algo("ls1").unwrap(), ScalingType::Ls1);
         assert_eq!(parse_algo("sgsr").unwrap(), ScalingType::Sgsr);
         assert_eq!(parse_algo("xbr").unwrap(), ScalingType::Xbr);
+        assert_eq!(parse_algo("ArtCNN").unwrap(), ScalingType::ArtCnn);
         assert!(parse_algo("unknown").is_err());
         assert_eq!(parse_capture_api("gdi").unwrap(), CaptureApi::Gdi);
         assert!(parse_capture_api("invalid").is_err());

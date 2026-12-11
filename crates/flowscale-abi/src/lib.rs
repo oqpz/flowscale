@@ -63,6 +63,7 @@ pub enum ScalingType {
     SharpBilinear = 8,
     Integer = 9,
     Nearest = 10,
+    ArtCnn = 11,
 }
 
 impl TryFrom<i32> for ScalingType {
@@ -80,6 +81,7 @@ impl TryFrom<i32> for ScalingType {
             8 => Ok(Self::SharpBilinear),
             9 => Ok(Self::Integer),
             10 => Ok(Self::Nearest),
+            11 => Ok(Self::ArtCnn),
             other => Err(other),
         }
     }
@@ -327,6 +329,7 @@ pub struct ScalingProfile {
     pub capture_api: CaptureApi,
     pub queue_target: i32,
     pub draw_fps: bool,
+    pub draw_stats_overlay: bool,
     pub gpu_id: i32,
     pub display_id: i32,
     pub capture_offset_left: i32,
@@ -366,6 +369,7 @@ impl Default for ScalingProfile {
             capture_api: CaptureApi::Dxgi,
             queue_target: 1,
             draw_fps: true,
+            draw_stats_overlay: false,
             gpu_id: -1,
             display_id: -1,
             capture_offset_left: 0,
@@ -477,6 +481,7 @@ impl ScalingProfile {
             capture_api: CaptureApi::try_from(capture_api).unwrap_or_default(),
             queue_target: queue_target.clamp(0, 2),
             draw_fps: draw_fps != 0,
+            draw_stats_overlay: false,
             gpu_id: gpu_id.max(-1),
             display_id: display_id.max(-1),
             capture_offset_left: capture_offset_left.max(0),

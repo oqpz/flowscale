@@ -74,8 +74,6 @@ pub struct UiScalingProfile {
     pub vrs: bool,
 
     pub frame_gen_engine: String,
-    #[serde(default)]
-    pub cpu_vulkan: bool,
     pub lsfg3_mode: String,
     pub lsfg2_mode: String,
     pub lsfg_multiplier: f32,
@@ -93,6 +91,8 @@ pub struct UiScalingProfile {
     pub gsync_support: bool,
     pub hdr_support: bool,
     pub draw_fps: bool,
+    #[serde(default)]
+    pub draw_stats_overlay: bool,
 
     pub capture_api: String,
     pub queue_target: i32,
@@ -492,6 +492,7 @@ pub fn profile_to_ui(p: &GameProfile) -> UiScalingProfile {
         ScalingType::SharpBilinear => "SharpBilinear",
         ScalingType::Integer => "Integer",
         ScalingType::Nearest => "Nearest",
+        ScalingType::ArtCnn => "ArtCNN",
     };
 
     let scaling_subtype = match p.scaling_type {
@@ -551,7 +552,6 @@ pub fn profile_to_ui(p: &GameProfile) -> UiScalingProfile {
             FrameGenerationType::Lsfg1 => "LSFG1",
         }
         .to_owned(),
-        cpu_vulkan: p.cpu_vulkan,
         lsfg3_mode: match p.lsfg3_mode {
             Lsfg3Mode::Fixed => "Fixed",
             Lsfg3Mode::Adaptive => "Adaptive",
@@ -588,6 +588,7 @@ pub fn profile_to_ui(p: &GameProfile) -> UiScalingProfile {
         gsync_support: p.gsync_support,
         hdr_support: p.hdr_support,
         draw_fps: p.draw_fps,
+        draw_stats_overlay: p.draw_stats_overlay,
         capture_api: match p.capture_api {
             CaptureApi::Dxgi => "DXGI",
             CaptureApi::Wgc => "WGC",
@@ -619,6 +620,7 @@ pub fn ui_to_game_profile(ui: &UiScalingProfile, existing: Option<&GameProfile>)
         "SharpBilinear" => ScalingType::SharpBilinear,
         "Integer" => ScalingType::Integer,
         "Nearest" => ScalingType::Nearest,
+        "ArtCNN" => ScalingType::ArtCnn,
         _ => ScalingType::Off,
     };
 
@@ -691,7 +693,6 @@ pub fn ui_to_game_profile(ui: &UiScalingProfile, existing: Option<&GameProfile>)
     }
     base.vrs = ui.vrs;
 
-    base.cpu_vulkan = ui.cpu_vulkan;
     base.frame_generation = match ui.frame_gen_engine.as_str() {
         "LSFG3" => FrameGenerationType::Lsfg3,
         "LSFG2" => FrameGenerationType::Lsfg2,
@@ -733,6 +734,7 @@ pub fn ui_to_game_profile(ui: &UiScalingProfile, existing: Option<&GameProfile>)
     base.gsync_support = ui.gsync_support;
     base.hdr_support = ui.hdr_support;
     base.draw_fps = ui.draw_fps;
+    base.draw_stats_overlay = ui.draw_stats_overlay;
     base.capture_api = match ui.capture_api.as_str() {
         "WGC" => CaptureApi::Wgc,
         "GDI" => CaptureApi::Gdi,
@@ -786,6 +788,7 @@ pub fn validate_ui_profile(ui: &UiScalingProfile) -> Result<(), String> {
             "Integer",
             "Nearest",
             "LS1",
+            "ArtCNN",
         ],
         "scaling type",
     )?;
@@ -1420,6 +1423,15 @@ mod tests {
         ui.scale_factor = 3.7;
         let int_conv = ui_to_game_profile(&ui, None);
         assert_eq!(int_conv.scale_factor, 4.0);
+    }
+
+    #[test]
+    fn artcnn_survives_ui_validation_roundtrip() {
+        let gp = GameProfile { scaling_type: ScalingType::ArtCnn, ..Default::default() };
+        let ui = profile_to_ui(&gp);
+        assert_eq!(ui.scaling_type, "ArtCNN");
+        validate_ui_profile(&ui).unwrap();
+        assert_eq!(ui_to_game_profile(&ui, None).scaling_type, ScalingType::ArtCnn);
     }
 
     #[test]

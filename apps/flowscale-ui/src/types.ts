@@ -16,7 +16,8 @@ export type ScalingType =
   | 'XBR'
   | 'SharpBilinear'
   | 'Integer'
-  | 'Nearest';
+  | 'Nearest'
+  | 'ArtCNN';
 
 export type FsrSubtype = 'Original' | 'Optimized';
 export type Ls1Subtype = 'Balanced' | 'Performance';
@@ -65,7 +66,6 @@ export interface ScalingProfile {
 
   // Frame Generation
   frame_gen_engine: FrameGenEngine;
-  cpu_vulkan?: boolean;
   lsfg3_mode: Lsfg3Mode;
   lsfg2_mode: Lsfg2Mode;
   lsfg_multiplier: number;
@@ -85,6 +85,7 @@ export interface ScalingProfile {
   gsync_support: boolean;
   hdr_support: boolean;
   draw_fps: boolean;
+  draw_stats_overlay: boolean;
 
   // Capture & Crop
   capture_api: CaptureApi;
@@ -322,11 +323,11 @@ export const SCALING_SUBTYPES: Partial<Record<ScalingType, ReadonlyArray<{value:
     {value: 'Performance', label: 'Performance'},
   ],
   Anime4K: [
-    {value: 'S', label: 'S (Small)'},
-    {value: 'M', label: 'M (Medium)'},
-    {value: 'L', label: 'L (Large)'},
-    {value: 'VL', label: 'VL (Very Large)'},
-    {value: 'UL', label: 'UL (Ultra Large)'},
+    {value: 'S', label: 'S · Fast'},
+    {value: 'M', label: 'M · Restore CNN'},
+    {value: 'L', label: 'L · Upscale CNN 2×'},
+    {value: 'VL', label: 'VL · Restore + Upscale CNN'},
+    {value: 'UL', label: 'UL · Restore + Upscale+'},
   ],
 };
 
@@ -464,6 +465,7 @@ export function createDefaultProfile(dwmRefreshRate = 60, overrides?: Partial<Sc
     gsync_support: true,
     hdr_support: false,
     draw_fps: true,
+    draw_stats_overlay: false,
     capture_api: 'DXGI',
     queue_target: 1,
     crop_enabled: false,

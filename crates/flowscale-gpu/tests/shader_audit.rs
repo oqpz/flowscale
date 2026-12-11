@@ -130,6 +130,7 @@ fn upscale_kernels_preserve_negative_scrgb_channels() {
         ScalingType::Ls1,
         ScalingType::Anime4k,
         ScalingType::Sgsr,
+        ScalingType::ArtCnn,
     ] {
         pipeline
             .dispatch_upscale_ex(
@@ -202,4 +203,50 @@ fn anime4k_vrs_flag_reduces_restoration_iterations() {
             .zip(vrs)
             .any(|(a, b)| (a[0] - b[0]).abs() > 1e-4)
     );
+}
+
+#[test]
+fn cnn_upscalers_allocate_lazily_and_keep_negative_scrgb() {
+    let Ok(ctx) = D3d11Context::new(0) else {
+        eprintln!("CNN VRAM audit requires a D3D11 adapter");
+        return;
+    };
+    let pipeline = ComputePipeline::new(&ctx, SIDE, SIDE).unwrap();
+    let pixels: Vec<[f32; 4]> = (0..SIDE * SIDE)
+        .map(|i| [-1.0 - (i % 7) as f32 * 0.1, -2.0, -4.0, 1.0])
+        .collect();
+    let input = upload(&ctx, &pixels);
+    let (output, _, output_uav) = ctx
+        .create_rw_texture(2 * SIDE, 2 * SIDE, DXGI_FORMAT_R32G32B32A32_FLOAT)
+        .unwrap();
+    let run = |scaling_type, subtype, side| {
+        pipeline
+            .dispatch_upscale_ex(
+                &ctx, scaling_type, &input, &output_uav, side, side, 2 * SIDE, 2 * SIDE,
+                [0, 0, 2 * SIDE, 2 * SIDE], 5, subtype, false,
+            )
+            .unwrap();
+    };
+    for scaling_type in [ScalingType::Off, ScalingType::Ls1, ScalingType::Fsr] {
+        run(scaling_type, 0, SIDE);
+        assert_eq!(pipeline.cnn_texture_bytes(), 0, "{scaling_type:?} allocated CNN textures");
+    }
+    let px = |side: u32| u64::from(side * side) * 8;
+    for (scaling_type, subtype, bytes) in [
+        (ScalingType::ArtCnn, 0, 3 * px(2 * SIDE) + px(SIDE)),
+        (ScalingType::Anime4k, 4, 9 * px(SIDE) + px(2 * SIDE)),
+    ] {
+        run(scaling_type, subtype, SIDE);
+        assert_eq!(pipeline.cnn_texture_bytes(), bytes, "{scaling_type:?}");
+        assert!(
+            readback(&ctx, &output)
+                .iter()
+                .all(|rgba| rgba[..3].iter().all(|channel| *channel < 0.0)),
+            "{scaling_type:?} clipped negative scRGB"
+        );
+    }
+    run(ScalingType::ArtCnn, 0, SIDE / 2);
+    assert_eq!(pipeline.cnn_texture_bytes(), 3 * px(SIDE) + px(SIDE / 2), "input resize must reallocate");
+    run(ScalingType::Off, 0, SIDE);
+    assert_eq!(pipeline.cnn_texture_bytes(), 0, "switching back to Off must release CNN textures");
 }

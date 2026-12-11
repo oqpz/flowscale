@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ROUNDED_RECT,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT,
 };
@@ -72,6 +72,22 @@ pub const NIS_SHARPEN_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ni
 pub const LS1_DETAIL_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ls1_detail.cso"));
 pub const ANIME4K_RESTORE_DXBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/anime4k_restore.cso"));
+macro_rules! cso {
+    ($($name:literal),* $(,)?) => {
+        [$(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".cso")) as &[u8]),*]
+    };
+}
+/// Anime4K Restore CNN (M) passes 0-7, Upscale CNN x2 (M) passes 0-8, then the DstRect resample.
+pub const ANIME4K_CNN_DXBC: [&[u8]; 18] = cso!(
+    "a4k_restore_0", "a4k_restore_1", "a4k_restore_2", "a4k_restore_3",
+    "a4k_restore_4", "a4k_restore_5", "a4k_restore_6", "a4k_restore_7",
+    "a4k_upscale_0", "a4k_upscale_1", "a4k_upscale_2", "a4k_upscale_3", "a4k_upscale_4",
+    "a4k_upscale_5", "a4k_upscale_6", "a4k_upscale_7", "a4k_upscale_8", "a4k_resample",
+);
+/// ArtCNN C4F16 conv passes 0-6, then fused depth-to-space + DstRect output.
+pub const ARTCNN_DXBC: [&[u8]; 8] = cso!(
+    "artcnn_0", "artcnn_1", "artcnn_2", "artcnn_3", "artcnn_4", "artcnn_5", "artcnn_6", "artcnn_out",
+);
 pub const SGSR_MOBILE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sgsr_mobile.cso"));
 pub const XBR_PIXEL_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/xbr_pixel.cso"));
 const MOTION_EST_COARSE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/motion_est_coarse.cso"));
@@ -756,6 +772,8 @@ struct FpsGpuResources {
     blend_cb: ID3D11Buffer,
     linear_clamp: ID3D11SamplerState,
     fps_cache: Option<CachedFpsTexture>,
+    stats_cache: Option<CachedFpsTexture>,
+    stats_key: String,
     cursor_cache: Option<CachedCursorTexture>,
 }
 
@@ -828,6 +846,47 @@ fn dispatch_overlay_blend(
             .CSSetUnorderedAccessViews(0, 1, Some(&None), None);
     }
     Ok(())
+}
+
+/// Live metrics shown by the in-game stats HUD (see [`FpsOverlay::draw_overlays_to_uav_with_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StatsHudSnapshot {
+    pub captured_fps: u32,
+    pub presented_fps: u32,
+    pub low_1pct_fps: u32,
+    pub gpu_ms: f32,
+    pub vram_mb: u32,
+    pub ram_mb: u32,
+    pub cpu_percent: f32,
+    pub dropped_outputs: u64,
+}
+
+const HUD_LABEL_CHARS: f32 = 8.0;
+const HUD_VALUE_CHARS: f32 = 14.0;
+const HUD_ROWS: usize = 7;
+
+/// `(label, value, 0xRRGGBB)` rows; values are quantized (0.1 ms / 1 MB / 0.1 %) so the formatted
+/// strings double as the re-rasterization cache key.
+fn stats_hud_rows(s: &StatsHudSnapshot, show_captured: bool) -> [(&'static str, String, u32); HUD_ROWS] {
+    let gpu = (s.gpu_ms * 10.0).round() / 10.0;
+    [
+        ("FPS", if show_captured { format!("{} -> {}", s.captured_fps, s.presented_fps) } else { s.presented_fps.to_string() }, 0xF8FAFC),
+        ("1% LOW", format!("{} FPS", s.low_1pct_fps), if s.low_1pct_fps < 60 { 0xFBBF24 } else { 0x38BDF8 }),
+        ("GPU", format!("{gpu:.1} ms"), if gpu > 6.8 { 0xF87171 } else if gpu > 5.0 { 0xFBBF24 } else { 0x4ADE80 }),
+        ("VRAM", format!("{} MB", s.vram_mb), 0xFB923C),
+        ("RAM", format!("{} MB", s.ram_mb), 0x60A5FA),
+        ("CPU", format!("{:.1}%", s.cpu_percent), 0x60A5FA),
+        ("DROPS", s.dropped_outputs.to_string(), if s.dropped_outputs > 0 { 0xF87171 } else { 0x94A3B8 }),
+    ]
+}
+
+fn hex_color(rgb: u32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: ((rgb >> 16) & 0xFF) as f32 / 255.0,
+        g: ((rgb >> 8) & 0xFF) as f32 / 255.0,
+        b: (rgb & 0xFF) as f32 / 255.0,
+        a,
+    }
 }
 
 /// Direct2D + DirectWrite FPS counter and software cursor overlay composited via compute shader.
@@ -990,7 +1049,23 @@ impl FpsOverlay {
         cursor: Option<(&CursorSnapshot, f32, f32, f32)>,
         white_scale: f32,
     ) -> Result<(), GpuError> {
-        if fps.is_none() && cursor.is_none() {
+        self.draw_overlays_to_uav_with_stats(bb_uav, [bb_width, bb_height], uav_format, fps, cursor, None, white_scale)
+    }
+
+    /// Like [`Self::draw_overlays_to_uav`]; `stats = Some((snapshot, x, y))` draws the stats HUD
+    /// instead of the plain FPS text. The HUD is re-rasterized only when its formatted rows change.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_overlays_to_uav_with_stats(
+        &self,
+        bb_uav: &ID3D11UnorderedAccessView,
+        [bb_width, bb_height]: [u32; 2],
+        uav_format: DXGI_FORMAT,
+        fps: Option<(u32, u32, f32, f32)>,
+        cursor: Option<(&CursorSnapshot, f32, f32, f32)>,
+        stats: Option<(&StatsHudSnapshot, f32, f32)>,
+        white_scale: f32,
+    ) -> Result<(), GpuError> {
+        if fps.is_none() && cursor.is_none() && stats.is_none() {
             return Ok(());
         }
 
@@ -1029,6 +1104,8 @@ impl FpsOverlay {
                 blend_cb,
                 linear_clamp,
                 fps_cache: None,
+                stats_cache: None,
+                stats_key: String::new(),
                 cursor_cache: None,
             });
         }
@@ -1162,68 +1239,11 @@ impl FpsOverlay {
             }
         }
 
-        if let Some((cap, pres, ox, oy)) = fps {
+        if let Some((cap, pres, ox, oy)) = fps.filter(|_| stats.is_none()) {
             if gpu.fps_cache.is_none() {
                 let fps_w = (self.font_size * 8.0).ceil().max(320.0) as u32;
                 let fps_h = (self.font_size * 1.6).ceil().max(80.0) as u32;
-                let desc = D3D11_TEXTURE2D_DESC {
-                    Width: fps_w,
-                    Height: fps_h,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-                    CPUAccessFlags: 0,
-                    MiscFlags: 0,
-                };
-                let mut tex = None;
-                unsafe {
-                    gpu.device
-                        .CreateTexture2D(&desc, None, Some(&mut tex))
-                        .map_err(|e| GpuError::D3d11(e.to_string()))?;
-                }
-                let tex =
-                    tex.ok_or_else(|| GpuError::D3d11("CreateTexture2D returned None".into()))?;
-                let srv = create_srv_on(&gpu.device, &tex, DXGI_FORMAT_B8G8R8A8_UNORM)?;
-                let surface: IDXGISurface = tex
-                    .cast()
-                    .map_err(|e| GpuError::Dxgi(e.to_string()))?;
-                let props = D2D1_RENDER_TARGET_PROPERTIES {
-                    r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    ..Default::default()
-                };
-                let rt: ID2D1RenderTarget = unsafe {
-                    self.d2d_factory
-                        .CreateDxgiSurfaceRenderTarget(&surface, &props)
-                        .map_err(|e| GpuError::D2d1(e.to_string()))?
-                };
-                let r = ((self.color_rgb >> 16) & 0xFF) as f32 / 255.0;
-                let g = ((self.color_rgb >> 8) & 0xFF) as f32 / 255.0;
-                let b = (self.color_rgb & 0xFF) as f32 / 255.0;
-                let brush: ID2D1SolidColorBrush = unsafe {
-                    rt.CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a: 1.0 }, None)
-                        .map_err(|e| GpuError::D2d1(e.to_string()))?
-                };
-                gpu.fps_cache = Some(CachedFpsTexture {
-                    width: fps_w,
-                    height: fps_h,
-                    _tex: tex,
-                    srv,
-                    rt,
-                    brush,
-                    last_fps: None,
-                });
+                gpu.fps_cache = Some(self.create_d2d_texture(gpu, fps_w, fps_h, self.color_rgb)?);
             }
 
             let key = (if self.show_captured { cap } else { 0 }, pres);
@@ -1302,7 +1322,143 @@ impl FpsOverlay {
             }
         }
 
+        if let Some((snap, ox, oy)) = stats {
+            let rows = stats_hud_rows(snap, self.show_captured);
+            let (fs, cw) = (self.font_size, self.font_size * 0.55);
+            let (pad, lh) = ((fs * 0.55).round(), fs * 1.25);
+            if gpu.stats_cache.is_none() {
+                let w = (pad * 2.0 + (HUD_LABEL_CHARS + HUD_VALUE_CHARS) * cw).ceil() as u32;
+                let h = (pad * 2.0 + lh * HUD_ROWS as f32).ceil() as u32;
+                gpu.stats_cache = Some(self.create_d2d_texture(gpu, w, h, 0xFFFFFF)?);
+                gpu.stats_key.clear();
+            }
+            let key = rows.iter().map(|r| r.1.as_str()).collect::<Vec<_>>().join("|");
+            let cache = gpu.stats_cache.as_ref().unwrap();
+            if gpu.stats_key != key {
+                let (w, h) = (cache.width as f32, cache.height as f32);
+                let text = |s: &str, x: f32, y: f32, w: f32, rgb: u32, a: f32| unsafe {
+                    let u: Vec<u16> = s.encode_utf16().collect();
+                    cache.brush.SetColor(&hex_color(rgb, a));
+                    cache.rt.DrawText(&u, &self.text_format,
+                        &D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + lh },
+                        &cache.brush, Default::default(), DWRITE_MEASURING_MODE_NATURAL);
+                };
+                let bg = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: 0.5, top: 0.5, right: w - 0.5, bottom: h - 0.5 },
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                };
+                unsafe {
+                    cache.rt.BeginDraw();
+                    cache.rt.Clear(Some(&hex_color(0, 0.0)));
+                    cache.brush.SetColor(&hex_color(0x0A0C10, 0.72));
+                    cache.rt.FillRoundedRectangle(&bg, &cache.brush);
+                    cache.brush.SetColor(&hex_color(0xFFFFFF, 0.10));
+                    cache.rt.DrawRoundedRectangle(&bg, &cache.brush, 1.0, None);
+                }
+                let vx = pad + HUD_LABEL_CHARS * cw;
+                for (i, (label, value, rgb)) in rows.iter().enumerate() {
+                    let y = pad + i as f32 * lh;
+                    let vw = HUD_VALUE_CHARS * cw;
+                    text(label, pad + 1.0, y + 1.0, vx - pad, 0x000000, 0.85);
+                    text(label, pad, y, vx - pad, 0x94A3B8, 1.0);
+                    text(value, vx + 1.0, y + 1.0, vw, 0x000000, 0.85);
+                    text(value, vx, y, vw, *rgb, 1.0);
+                }
+                if let Err(e) = unsafe { cache.rt.EndDraw(None, None) } {
+                    gpu.stats_cache = None;
+                    return Err(GpuError::D2d1(e.to_string()));
+                }
+                gpu.stats_key = key;
+            }
+            let cache = gpu.stats_cache.as_ref().unwrap();
+            if let Some((dst_x, dst_y, dst_w, dst_h, src_off_x, src_off_y)) =
+                clamp_overlay_rect(ox, oy, cache.width as f32, cache.height as f32, bb_width, bb_height)
+            {
+                let params = OverlayBlendParams {
+                    dst_x,
+                    dst_y,
+                    dst_w,
+                    dst_h,
+                    src_w: cache.width,
+                    src_h: cache.height,
+                    src_scale_x: 1.0,
+                    src_scale_y: 1.0,
+                    src_off_x,
+                    src_off_y,
+                    hdr_white_scale,
+                    _pad: u32::from(uav_format == DXGI_FORMAT_R16G16B16A16_FLOAT),
+                };
+                dispatch_overlay_blend(gpu, &cache.srv, bb_uav, &params)?;
+            }
+        }
+
         Ok(())
+    }
+}
+
+impl FpsOverlay {
+    /// Offscreen premultiplied BGRA texture + D2D render target + solid brush (`color_rgb` = 0xRRGGBB).
+    fn create_d2d_texture(&self, gpu: &FpsGpuResources, fps_w: u32, fps_h: u32, color_rgb: u32)
+        -> Result<CachedFpsTexture, GpuError> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: fps_w,
+            Height: fps_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        unsafe {
+            gpu.device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .map_err(|e| GpuError::D3d11(e.to_string()))?;
+        }
+        let tex =
+            tex.ok_or_else(|| GpuError::D3d11("CreateTexture2D returned None".into()))?;
+        let srv = create_srv_on(&gpu.device, &tex, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+        let surface: IDXGISurface = tex
+            .cast()
+            .map_err(|e| GpuError::Dxgi(e.to_string()))?;
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let rt: ID2D1RenderTarget = unsafe {
+            self.d2d_factory
+                .CreateDxgiSurfaceRenderTarget(&surface, &props)
+                .map_err(|e| GpuError::D2d1(e.to_string()))?
+        };
+        let r = ((color_rgb >> 16) & 0xFF) as f32 / 255.0;
+        let g = ((color_rgb >> 8) & 0xFF) as f32 / 255.0;
+        let b = (color_rgb & 0xFF) as f32 / 255.0;
+        let brush: ID2D1SolidColorBrush = unsafe {
+            rt.CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a: 1.0 }, None)
+                .map_err(|e| GpuError::D2d1(e.to_string()))?
+        };
+        Ok(CachedFpsTexture {
+            width: fps_w,
+            height: fps_h,
+            _tex: tex,
+            srv,
+            rt,
+            brush,
+            last_fps: None,
+        })
     }
 }
 
@@ -1457,6 +1613,62 @@ struct UpscaleParams {
     mode_flags: u32,
     subtype: u32,
     vrs_flag: u32,
+}
+
+/// Lazy CNN upscaler resources. Texture slots are R16G16B16A16_FLOAT, keyed by
+/// (is ArtCNN, input size); a key change or a non-CNN dispatch drops them.
+#[derive(Default)]
+struct CnnState {
+    art: Vec<ID3D11ComputeShader>,
+    a4k: Vec<ID3D11ComputeShader>,
+    key: (bool, u32, u32),
+    slots: Vec<Option<(ID3D11ShaderResourceView, ID3D11UnorderedAccessView, u64)>>,
+}
+
+type CnnView = (ID3D11ShaderResourceView, ID3D11UnorderedAccessView);
+
+impl CnnState {
+    fn slot(&mut self, ctx: &D3d11Context, i: usize, w: u32, h: u32) -> Result<CnnView, GpuError> {
+        if self.slots.len() <= i {
+            self.slots.resize(i + 1, None);
+        }
+        if self.slots[i].is_none() {
+            let (_, srv, uav) = ctx.create_rw_texture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+            self.slots[i] = Some((srv, uav, u64::from(w) * u64::from(h) * 8));
+        }
+        let (srv, uav, _) = self.slots[i].clone().unwrap();
+        Ok((srv, uav))
+    }
+}
+
+fn load_shaders(ctx: &D3d11Context, list: &mut Vec<ID3D11ComputeShader>, dxbc: &[&[u8]]) -> Result<(), GpuError> {
+    if list.is_empty() {
+        *list = dxbc.iter().map(|b| ctx.create_compute_shader(b)).collect::<Result<_, _>>()?;
+    }
+    Ok(())
+}
+
+fn cnn_pass(
+    ctx: &D3d11Context,
+    shader: &ID3D11ComputeShader,
+    srvs: &[&ID3D11ShaderResourceView],
+    uav: &ID3D11UnorderedAccessView,
+    w: u32,
+    h: u32,
+) {
+    let mut views: [Option<ID3D11ShaderResourceView>; 8] = Default::default();
+    for (view, srv) in views.iter_mut().zip(srvs) {
+        *view = Some((*srv).clone());
+    }
+    let none: [Option<ID3D11ShaderResourceView>; 8] = Default::default();
+    unsafe {
+        ctx.context.CSSetShader(shader, None);
+        ctx.context.CSSetShaderResources(0, Some(&views[..srvs.len()]));
+        ctx.context.CSSetUnorderedAccessViews(0, 1, Some(&Some(uav.clone())), None);
+        ctx.context.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+        ctx.context.CSSetShaderResources(0, Some(&none[..srvs.len()]));
+        ctx.context.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+    }
 }
 
 #[repr(C)]
@@ -1809,6 +2021,8 @@ pub struct ComputePipeline {
     pub flow_width: u32,
     pub flow_height: u32,
     timer_ring: Mutex<GpuTimerRing>,
+    /// CNN upscaler shaders/textures, created on first ArtCnn / Anime4K CNN dispatch only.
+    cnn: Mutex<CnnState>,
     /// `FLOWSCALE_EMULATE_IGPU`: repeat factor for motion/interpolation dispatches (1 = off).
     emulate_repeat: u32,
     /// Periodic Full-mode plane backoff (pass_mode bit 6). Test-only: production never sets it.
@@ -2074,6 +2288,7 @@ impl ComputePipeline {
             flow_width,
             flow_height,
             timer_ring,
+            cnn: Mutex::default(),
         })
     }
 
@@ -2182,6 +2397,8 @@ impl ComputePipeline {
             ScalingType::Anime4k => &self.cs_anime4k_restore,
             ScalingType::Sgsr => &self.cs_sgsr_mobile,
             ScalingType::Xbr => &self.cs_xbr_pixel,
+            // Only reached at <=1.3x, where upstream ArtCNN does not run (`//!WHEN`).
+            ScalingType::ArtCnn => &self.cs_bilinear_sharp,
         };
 
         let effective_sharpness = if matches!(scaling_type, ScalingType::Off) {
@@ -2209,21 +2426,14 @@ impl ComputePipeline {
             unsafe { ctx.context.End(&slot.upscale_start) }; }
         }
         unsafe {
-            ctx.context.CSSetShader(shader, None);
             ctx.context
                 .CSSetConstantBuffers(0, Some(&[Some(self.upscale_cb.clone())]));
             ctx.context
-                .CSSetShaderResources(0, Some(&[Some(input_srv.clone())]));
-            ctx.context
-                .CSSetUnorderedAccessViews(0, 1, Some(&Some(output_uav.clone())), None);
-            ctx.context
                 .CSSetSamplers(0, Some(&[Some(self.linear_clamp.clone())]));
-            ctx.context
-                .Dispatch(out_w.div_ceil(8), out_h.div_ceil(8), 1);
-
-            ctx.context.CSSetShaderResources(0, Some(&[None]));
-            ctx.context
-                .CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+        }
+        let cnn = self.dispatch_cnn(ctx, scaling_type, input_srv, output_uav, [in_w, in_h], [out_w, out_h], dst_rect, subtype, vrs);
+        if let Ok(false) = cnn {
+            cnn_pass(ctx, shader, &[input_srv], output_uav, out_w, out_h);
         }
         {
             let mut ring = self.timer_ring.lock().unwrap();
@@ -2231,7 +2441,97 @@ impl ComputePipeline {
             if ring.slots[write_idx].active { unsafe { ctx.context.End(&ring.slots[write_idx].upscale_end) }; }
             ring.finish_frame_and_poll(&ctx.context);
         }
-        Ok(())
+        cnn.map(drop)
+    }
+
+    /// Bytes of CNN intermediate textures currently allocated (0 unless a CNN scaler ran).
+    pub fn cnn_texture_bytes(&self) -> u64 {
+        self.cnn.lock().unwrap().slots.iter().flatten().map(|s| s.2).sum()
+    }
+
+    /// Runs ArtCNN / Anime4K CNN chains. `Ok(false)` = not a CNN path (CNN textures are released).
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_cnn(
+        &self,
+        ctx: &D3d11Context,
+        scaling_type: ScalingType,
+        input_srv: &ID3D11ShaderResourceView,
+        output_uav: &ID3D11UnorderedAccessView,
+        [in_w, in_h]: [u32; 2],
+        [out_w, out_h]: [u32; 2],
+        dst_rect: [u32; 4],
+        subtype: u32,
+        vrs: bool,
+    ) -> Result<bool, GpuError> {
+        // Upstream `//!WHEN`: ArtCNN runs above 1.3x, Anime4K Upscale CNN above 1.2x, on both axes.
+        let grows = |f: f32| dst_rect[2] as f32 > in_w as f32 * f && dst_rect[3] as f32 > in_h as f32 * f;
+        let sub = subtype.min(4);
+        let plan = match scaling_type {
+            ScalingType::ArtCnn if grows(1.3) => Some((true, false, false)),
+            // S keeps the 1-pass shader; VRS drops the Restore CNN, so M+VRS also falls back to S.
+            ScalingType::Anime4k if sub != 0 && !(sub == 1 && vrs) => {
+                Some((false, matches!(sub, 1 | 3 | 4) && !vrs, sub >= 2 && grows(1.2)))
+            }
+            _ => None,
+        };
+        let mut st = self.cnn.lock().unwrap();
+        let Some((art, restore, upscale)) = plan else {
+            st.slots.clear();
+            return Ok(false);
+        };
+        if st.key != (art, in_w, in_h) {
+            st.slots.clear();
+            st.key = (art, in_w, in_h);
+        }
+        let (w, h) = (in_w.max(1), in_h.max(1));
+        if art {
+            load_shaders(ctx, &mut st.art, &ARTCNN_DXBC)?;
+            let c0 = st.slot(ctx, 0, 2 * w, 2 * h)?;
+            let a = st.slot(ctx, 1, 2 * w, 2 * h)?;
+            let b = st.slot(ctx, 2, 2 * w, 2 * h)?;
+            let c6 = st.slot(ctx, 3, w, h)?;
+            let sh = &st.art;
+            cnn_pass(ctx, &sh[0], &[input_srv], &c0.1, w, h);
+            cnn_pass(ctx, &sh[1], &[&c0.0], &a.1, w, h);
+            cnn_pass(ctx, &sh[2], &[&a.0], &b.1, w, h);
+            cnn_pass(ctx, &sh[3], &[&b.0], &a.1, w, h);
+            cnn_pass(ctx, &sh[4], &[&a.0], &b.1, w, h);
+            cnn_pass(ctx, &sh[5], &[&b.0], &a.1, w, h);
+            cnn_pass(ctx, &sh[6], &[&c0.0, &a.0], &c6.1, w, h);
+            cnn_pass(ctx, &sh[7], &[input_srv, &c6.0], output_uav, out_w, out_h);
+            return Ok(true);
+        }
+        load_shaders(ctx, &mut st.a4k, &ANIME4K_CNN_DXBC)?;
+        let feats = if restore || upscale {
+            (0..7).map(|i| st.slot(ctx, i, w, h)).collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+        let mut main = input_srv.clone();
+        // Restore uses shaders 0..=7, Upscale 8..=16: 7 convs, the 1x1 over all features, then d2s.
+        for (on, base, out) in [(restore, 0, 7), (upscale, 8, 8)] {
+            if !on {
+                continue;
+            }
+            let dst = st.slot(ctx, out, w, h)?;
+            let sh = &st.a4k;
+            cnn_pass(ctx, &sh[base], &[&main], &feats[0].1, w, h);
+            for i in 1..7 {
+                cnn_pass(ctx, &sh[base + i], &[&feats[i - 1].0], &feats[i].1, w, h);
+            }
+            let all: Vec<_> = feats.iter().map(|f| &f.0).collect();
+            if base == 0 {
+                cnn_pass(ctx, &sh[7], &[&[&main][..], &all[..]].concat(), &dst.1, w, h);
+                main = dst.0;
+            } else {
+                cnn_pass(ctx, &sh[15], &all, &dst.1, w, h);
+                let up = st.slot(ctx, 9, 2 * w, 2 * h)?;
+                cnn_pass(ctx, &st.a4k[16], &[&main, &dst.0], &up.1, 2 * w, 2 * h);
+                main = up.0;
+            }
+        }
+        cnn_pass(ctx, &st.a4k[17], &[&main], output_uav, out_w, out_h);
+        Ok(true)
     }
 
     /// Dispatches an idempotent FG pass, repeated under iGPU emulation so GPU timestamps see the cost.
@@ -2813,6 +3113,16 @@ fn pick_hardware_adapter(factory: &IDXGIFactory1, gpu_id: i32) -> Result<IDXGIAd
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stats_hud_rows_quantize_and_color() {
+        let mut s = StatsHudSnapshot { captured_fps: 60, presented_fps: 144, low_1pct_fps: 59, gpu_ms: 6.84, ..Default::default() };
+        let r = stats_hud_rows(&s, true);
+        assert_eq!((r[0].1.as_str(), r[1].2, r[2].1.as_str(), r[2].2, r[6].2), ("60 -> 144", 0xFBBF24, "6.8 ms", 0xFBBF24, 0x94A3B8));
+        s.gpu_ms = 6.86;
+        s.dropped_outputs = 1;
+        let r = stats_hud_rows(&s, false);
+        assert_eq!((r[0].1.as_str(), r[2].2, r[6].2), ("144", 0xF87171, 0xF87171));
+    }
     use super::*;
 
     #[test]
@@ -2875,7 +3185,11 @@ mod tests {
             ("global_motion_plane_fit_fast", GLOBAL_MOTION_PLANE_FIT_FAST_DXBC),
             ("global_motion_resolve_fast", GLOBAL_MOTION_RESOLVE_FAST_DXBC),
             ("wide_yaw_fast", WIDE_YAW_FAST_DXBC),
-        ] {
+        ]
+        .into_iter()
+        .chain(ANIME4K_CNN_DXBC.map(|b| ("anime4k_cnn", b)))
+        .chain(ARTCNN_DXBC.map(|b| ("artcnn_c4f16", b)))
+        {
             assert!(bytes.len() > 32, "{name} DXBC too small");
             assert_eq!(&bytes[0..4], b"DXBC", "{name} missing DXBC magic");
         }
@@ -2932,6 +3246,7 @@ mod tests {
             ScalingType::SharpBilinear,
             ScalingType::Integer,
             ScalingType::Nearest,
+            ScalingType::ArtCnn,
         ];
         for scaling_type in all_types {
             pipeline

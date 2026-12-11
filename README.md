@@ -44,7 +44,7 @@ On an RTX 4060 in CS2 at 144 Hz, FlowScale takes roughly a quarter to a third of
 
 ### Upscaling
 
-Ten spatial scalers run as compute shaders: Nearest, Integer, Sharp Bilinear, Bicubic CAS, EASU (FSR style), NIS style sharpening, LS1 detail enhancement, Anime4K (S, M, L, VL and UL), SGSR and xBR for pixel art. Output can fit the screen by aspect ratio or fill it.
+Eleven spatial scalers run as compute shaders: Nearest, Integer, Sharp Bilinear, Bicubic CAS, EASU (FSR style), NIS style sharpening, LS1 detail enhancement, Anime4K (S fast pass; M, L, VL and UL use the MIT Anime4K Restore/Upscale CNNs), ArtCNN C4F16 (MIT), SGSR and xBR for pixel art. Output can fit the screen by aspect ratio or fill it.
 
 ### Frame generation
 

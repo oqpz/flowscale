@@ -19,13 +19,10 @@ pub use pacer::{
 #[cfg(test)]
 mod tests {
     #[test]
-    fn cpu_processing_is_opt_in_and_survives_profile_roundtrip() {
-        let old: super::GameProfile = serde_json::from_str("{}").unwrap();
-        assert!(!old.cpu_vulkan);
-        let cpu = super::GameProfile { cpu_vulkan: true, ..old };
-        let encoded = serde_json::to_string(&cpu).unwrap();
-        assert!(serde_json::from_str::<super::GameProfile>(&encoded).unwrap().cpu_vulkan);
-        assert!(serde_json::from_str::<super::GameProfile>(r#"{"cpu_vulkan":"true"}"#).is_err());
+    fn retired_cpu_vulkan_setting_loads_as_gpu() {
+        for json in ["{}", r#"{"cpu_vulkan":true}"#, r#"{"cpu_vulkan":"true"}"#] {
+            assert!(!serde_json::from_str::<super::GameProfile>(json).unwrap().cpu_vulkan);
+        }
     }
     use super::*;
 

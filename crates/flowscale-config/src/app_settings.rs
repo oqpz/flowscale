@@ -52,6 +52,10 @@ impl Default for HotkeyConfig {
     }
 }
 
+fn ignore_cpu_vulkan<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(d).map(|_| false)
+}
+
 /// Per-application / default Lossless Scaling profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -74,6 +78,8 @@ pub struct GameProfile {
     pub ls1_sharpness: i32,
     pub vrs: bool,
     pub frame_generation: FrameGenerationType,
+    /// Retired setting: any stored value is ignored so old files load and run on GPU.
+    #[serde(deserialize_with = "ignore_cpu_vulkan")]
     pub cpu_vulkan: bool,
     pub lsfg2_mode: Lsfg2Mode,
     pub lsfg3_mode: Lsfg3Mode,
@@ -90,6 +96,8 @@ pub struct GameProfile {
     pub gsync_support: bool,
     pub hdr_support: bool,
     pub draw_fps: bool,
+    #[serde(default)]
+    pub draw_stats_overlay: bool,
     pub capture_api: CaptureApi,
     pub queue_target: i32,
     pub preferred_gpu_id: i32,
@@ -139,6 +147,7 @@ impl Default for GameProfile {
             gsync_support: true,
             hdr_support: false,
             draw_fps: true,
+            draw_stats_overlay: false,
             capture_api: CaptureApi::Dxgi,
             queue_target: 1,
             preferred_gpu_id: -1,
@@ -209,6 +218,7 @@ impl GameProfile {
             capture_api: self.capture_api,
             queue_target: self.queue_target.clamp(0, 2),
             draw_fps: self.draw_fps,
+            draw_stats_overlay: self.draw_stats_overlay,
             gpu_id: self.preferred_gpu_id.max(-1),
             display_id: self.output_display_id.max(-1),
             capture_offset_left: if self.crop_input {
@@ -842,6 +852,7 @@ fn parse_xml_scaling_type(v: &str) -> ScalingType {
         "sharpbilinear" | "sharp bilinear" | "8" => ScalingType::SharpBilinear,
         "integer" | "9" => ScalingType::Integer,
         "nearest" | "10" => ScalingType::Nearest,
+        "artcnn" | "art_cnn" | "11" => ScalingType::ArtCnn,
         _ => ScalingType::Off,
     }
 }

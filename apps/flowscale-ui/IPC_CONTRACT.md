@@ -90,12 +90,12 @@ Every event envelope pushed by the host has the form:
     | "XBR"
     | "SharpBilinear"
     | "Integer"
-    | "Nearest";
-  scaling_subtype: string; // FSR: Original|Optimized; LS1: Balanced|Performance; Anime4K: S|M|L|VL|UL
+    | "Nearest"
+    | "ArtCNN"; // ArtCNN C4F16 luma CNN, runs above 1.3x
+  scaling_subtype: string; // FSR: Original|Optimized; LS1: Balanced|Performance; Anime4K: S (fast 1-pass) | M (Restore CNN) | L (Upscale CNN x2) | VL/UL (Restore + Upscale CNN; VRS skips Restore)
   sharpness: number; // 0..4 for LS1, 0..10 otherwise
   vrs: boolean; // Active for Anime4K
   frame_gen_engine: "Off" | "LSFG3" | "LSFG2" | "LSFG1";
-  cpu_vulkan?: boolean; // Default false. Experimental software Vulkan processing with CPU/RAM.
   lsfg3_mode: "Fixed" | "Adaptive";
   lsfg2_mode: "X2" | "X3" | "X4";
   lsfg_multiplier: number; // 1..20 when LSFG3 + Fixed
@@ -111,6 +111,7 @@ Every event envelope pushed by the host has the form:
   gsync_support: boolean;
   hdr_support: boolean;
   draw_fps: boolean;
+  draw_stats_overlay: boolean; // optional in saved JSON; defaults to false
   capture_api: "DXGI" | "WGC" | "GDI";
   queue_target: number; // 0..2
   crop_enabled: boolean;

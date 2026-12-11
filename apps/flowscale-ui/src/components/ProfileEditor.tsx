@@ -67,6 +67,7 @@ const SCALING_TYPE_OPTIONS: Array<{value: ScalingType; label: string; descriptio
   {value: 'SharpBilinear', label: 'Sharp Bilinear', description: 'Crisp texel edges with low shimmer'},
   {value: 'Integer', label: 'Integer', description: 'Exact integer pixel duplication (1x, 2x, 3x)'},
   {value: 'Nearest', label: 'Nearest Neighbor', description: 'Raw nearest pixel sampling'},
+  {value: 'ArtCNN', label: 'ArtCNN', description: 'MIT neural upscaler for 3D anime & cel-shaded games'},
 ];
 
 const FRAME_GEN_OPTIONS: Array<{value: FrameGenEngine; label: string; description: string}> = [
@@ -103,7 +104,6 @@ export function ProfileEditor({
   const [presetPulse, setPresetPulse] = useState<string | null>(null);
 
   const isFg2xActive =
-    !profile.cpu_vulkan &&
     profile.frame_gen_engine === 'LSFG3' &&
     profile.lsfg3_mode === 'Fixed' &&
     profile.lsfg_multiplier === 2 &&
@@ -111,24 +111,20 @@ export function ProfileEditor({
     profile.scaling_mode === 'Auto';
 
   const isUpscaleActive =
-    !profile.cpu_vulkan &&
     profile.frame_gen_engine === 'Off' &&
     profile.scaling_type === 'LS1' &&
     profile.scaling_mode === 'Auto';
 
   const isAdaptiveActive =
-    !profile.cpu_vulkan &&
     profile.frame_gen_engine === 'LSFG3' &&
     profile.lsfg3_mode === 'Adaptive' &&
     profile.scaling_type === 'Off';
 
   const isOffActive =
-    !profile.cpu_vulkan &&
     profile.frame_gen_engine === 'Off' &&
     profile.scaling_type === 'Off';
 
   const isLowEndActive =
-    !profile.cpu_vulkan &&
     profile.frame_gen_engine === 'LSFG3' &&
     profile.lsfg3_mode === 'Fixed' &&
     profile.lsfg_multiplier === 2 &&
@@ -209,7 +205,7 @@ export function ProfileEditor({
 
           <div style={{display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap'}}>
             <span className="fs-summary-chip">
-              {scalingSummary} · {frameGenSummary} · {profile.cpu_vulkan ? 'GDI' : profile.capture_api}
+              {scalingSummary} · {frameGenSummary} · {profile.capture_api}
             </span>
             {!profile.is_default && (
               <FlowButton
@@ -237,7 +233,6 @@ export function ProfileEditor({
               className={`fs-preset-pill ${presetPulse === 'fg2x' ? 'fs-pulse-success' : ''}`}
               onClick={() =>
                 applyQuickPreset('fg2x', {
-                  cpu_vulkan: false,
                   frame_gen_engine: 'LSFG3',
                   lsfg3_mode: 'Fixed',
                   lsfg_multiplier: 2,
@@ -255,7 +250,6 @@ export function ProfileEditor({
               className={`fs-preset-pill ${presetPulse === 'upscale' ? 'fs-pulse-success' : ''}`}
               onClick={() =>
                 applyQuickPreset('upscale', {
-                  cpu_vulkan: false,
                   frame_gen_engine: 'Off',
                   scaling_type: 'LS1',
                   scaling_mode: 'Auto',
@@ -271,7 +265,6 @@ export function ProfileEditor({
               className={`fs-preset-pill ${presetPulse === 'adaptive' ? 'fs-pulse-success' : ''}`}
               onClick={() =>
                 applyQuickPreset('adaptive', {
-                  cpu_vulkan: false,
                   frame_gen_engine: 'LSFG3',
                   lsfg3_mode: 'Adaptive',
                   lsfg_target_fps: defaultAdaptiveFps,
@@ -289,7 +282,6 @@ export function ProfileEditor({
               title="2x frame generation at the lightest GPU cost, for integrated graphics"
               onClick={() =>
                 applyQuickPreset('lowend', {
-                  cpu_vulkan: false,
                   frame_gen_engine: 'LSFG3',
                   lsfg3_mode: 'Fixed',
                   lsfg_multiplier: 2,
@@ -308,7 +300,6 @@ export function ProfileEditor({
               className={`fs-preset-pill ${presetPulse === 'reset' ? 'fs-pulse-success' : ''}`}
               onClick={() =>
                 applyQuickPreset('reset', {
-                  cpu_vulkan: false,
                   frame_gen_engine: 'Off',
                   scaling_type: 'Off',
                   crop_enabled: false,
@@ -370,8 +361,6 @@ export function ProfileEditor({
               <FlowSelect
                 label="Frame generation engine"
                 description="Synthesizes intermediate frames for higher smoothness"
-                disabled={profile.cpu_vulkan}
-                disabledMessage="Disable CPU Vulkan inside Frame Gen tab to switch engine"
                 value={profile.frame_gen_engine}
                 options={FRAME_GEN_OPTIONS}
                 onChange={(val) =>
@@ -387,7 +376,6 @@ export function ProfileEditor({
                 <FlowNumber
                   label="Frame multiplier"
                   description="Multiply game FPS by this factor (e.g. 2x = 60 -> 120 FPS)"
-                  disabled={profile.cpu_vulkan}
                   value={profile.lsfg_multiplier}
                   min={1}
                   max={20}
@@ -413,8 +401,7 @@ export function ProfileEditor({
               <FlowSelect
                 label="Capture method"
                 description="DXGI is fastest; choose WGC if a Win 11 borderless window stutters"
-                disabled={profile.cpu_vulkan}
-                value={profile.cpu_vulkan ? 'GDI' : profile.capture_api}
+                value={profile.capture_api}
                 options={CAPTURE_API_OPTIONS}
                 onChange={(val) => patch({capture_api: val as CaptureApi})}
               />
@@ -428,6 +415,12 @@ export function ProfileEditor({
                 description="Show live captured and generated FPS counter on screen"
                 checked={profile.draw_fps}
                 onChange={(checked) => patch({draw_fps: checked})}
+              />
+              <FlowSwitch
+                label="In-game stats HUD"
+                description="Show live FPS, 1% low, GPU ms, VRAM, RAM, CPU, and drops directly over the game — no Alt-Tab needed"
+                checked={profile.draw_stats_overlay}
+                onChange={(checked) => patch({draw_stats_overlay: checked})}
               />
               <FlowSwitch
                 label="Auto-scale when game is focused"
@@ -557,52 +550,19 @@ export function ProfileEditor({
             <p className="fs-card-subtitle">Optical-flow motion estimation and intermediate frame synthesis.</p>
             <div className="fs-divider" />
 
-            <div className="fs-grid-2">
-              <FlowSelect
-                label="Processing backend"
-                value={profile.cpu_vulkan ? 'CPU' : 'GPU'}
-                options={[
-                  {value: 'GPU', label: 'GPU (Recommended)'},
-                  {value: 'CPU', label: 'CPU Vulkan · Experimental'},
-                ]}
-                onChange={(val) =>
-                  patch(
-                    val === 'CPU'
-                      ? {
-                          cpu_vulkan: true,
-                          frame_gen_engine: 'LSFG3',
-                          lsfg3_mode: 'Fixed',
-                          lsfg_multiplier: 2,
-                          scaling_type: 'Off',
-                          hdr_support: false,
-                          crop_enabled: false,
-                        }
-                      : {cpu_vulkan: false},
-                  )
-                }
-              />
-
-              <FlowSelect
-                label="Frame generation engine"
-                description="FlowGen 3 works best for most games; FlowGen 2 offers fixed 2x/3x/4x fallback"
-                disabled={profile.cpu_vulkan}
-                value={profile.frame_gen_engine}
-                options={FRAME_GEN_OPTIONS}
-                onChange={(val) =>
-                  patch({
-                    frame_gen_engine: val as FrameGenEngine,
-                    lsfg_target_fps:
-                      profile.lsfg_target_fps >= 10 ? profile.lsfg_target_fps : defaultAdaptiveFps,
-                  })
-                }
-              />
-            </div>
-
-            {profile.cpu_vulkan && (
-              <p className="fs-card-subtitle" style={{marginTop: 10, padding: '8px 10px', borderRadius: 8, backgroundColor: 'var(--fs-bg-pill)'}}>
-                CPU Vulkan renders frames using system RAM and CPU cores. Fixed 2x, SDR, native resolution, and GDI capture are locked in this mode.
-              </p>
-            )}
+            <FlowSelect
+              label="Frame generation engine"
+              description="FlowGen 3 works best for most games; FlowGen 2 offers fixed 2x/3x/4x fallback"
+              value={profile.frame_gen_engine}
+              options={FRAME_GEN_OPTIONS}
+              onChange={(val) =>
+                patch({
+                  frame_gen_engine: val as FrameGenEngine,
+                  lsfg_target_fps:
+                    profile.lsfg_target_fps >= 10 ? profile.lsfg_target_fps : defaultAdaptiveFps,
+                })
+              }
+            />
 
             {profile.frame_gen_engine !== 'Off' && (
               <>
@@ -611,7 +571,6 @@ export function ProfileEditor({
                   {profile.frame_gen_engine === 'LSFG3' && (
                     <FlowSegmented
                       label="FlowGen 3 mode"
-                      disabled={profile.cpu_vulkan}
                       value={profile.lsfg3_mode}
                       options={[
                         {value: 'Fixed', label: 'Fixed'},
@@ -644,7 +603,6 @@ export function ProfileEditor({
                     <FlowNumber
                       label="Frame multiplier"
                       description="1x to 20x (2x doubles frame rate, e.g. 60 -> 120 FPS)"
-                      disabled={profile.cpu_vulkan}
                       value={profile.lsfg_multiplier}
                       min={1}
                       max={20}
@@ -670,7 +628,6 @@ export function ProfileEditor({
                   <FlowSlider
                     label="Flow scale"
                     description="Optical-flow resolution % (lower to 50–75% at 1440p/4K to save GPU)"
-                    disabled={profile.cpu_vulkan}
                     value={profile.flow_scale}
                     min={25}
                     max={100}
@@ -684,7 +641,6 @@ export function ProfileEditor({
                   <div className="fs-field">
                     <FlowSegmented
                       label="Model size"
-                      disabled={profile.cpu_vulkan}
                       value={profile.lsfg_performance}
                       options={[
                         {value: 'Balanced', label: 'Balanced'},
@@ -711,8 +667,7 @@ export function ProfileEditor({
             <div className="fs-grid-2">
               <FlowSelect
                 label="Capture API"
-                disabled={profile.cpu_vulkan}
-                value={profile.cpu_vulkan ? 'GDI' : profile.capture_api}
+                value={profile.capture_api}
                 options={CAPTURE_API_OPTIONS}
                 onChange={(val) => patch({capture_api: val as CaptureApi})}
               />
@@ -780,6 +735,12 @@ export function ProfileEditor({
                 description="Show live captured and presented FPS counter"
                 checked={profile.draw_fps}
                 onChange={(checked) => patch({draw_fps: checked})}
+              />
+              <FlowSwitch
+                label="In-game stats HUD"
+                description="Show live FPS, 1% low, GPU ms, VRAM, RAM, CPU, and drops directly over the game — no Alt-Tab needed"
+                checked={profile.draw_stats_overlay}
+                onChange={(checked) => patch({draw_stats_overlay: checked})}
               />
               <FlowSwitch
                 label="Multi-display mode"

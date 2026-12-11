@@ -30,7 +30,9 @@ The render thread derives `dt` from consecutive capture timestamps. Timeouts hol
    - `cs_spatial_easu` (`Fsr`, `Original`/`Optimized` subtype)
    - `cs_nis_sharpen` (`Nis`)
    - `cs_ls1_detail` (`Ls1`, `Balanced`/`Performance` subtype, `0..4` sharpness)
-   - `cs_anime4k_restore` (`Anime4k`, `S..UL` strength + optional `Vrs` toggle)
+   - `cs_anime4k_restore` (`Anime4k` `S`, and `M` with `Vrs`)
+   - `anime4k_cnn.hlsl` (`Anime4k` `M` Restore CNN, `L` Upscale CNN x2 above 1.2x, `VL`/`UL` Restore + Upscale; `Vrs` skips Restore; MIT, bloc97)
+   - `artcnn_c4f16.hlsl` (`ArtCnn`, luma CNN 2x above 1.3x, else `cs_bilinear_sharp`; MIT, ArtCNN authors). CNN textures are R16G16B16A16_FLOAT, created on first CNN dispatch and released on any non-CNN dispatch
    - `cs_sgsr_mobile` (`Sgsr`)
    - `cs_xbr_pixel` (`Xbr`)
 5. The scaling session keeps the native Windows pointer at its original size and position. WGC disables cursor capture, and DXGI switches to WGC or GDI if a captured frame may contain a second copy of the visible pointer. The FPS overlay draws on the swap chain before presentation. Each presentation uses a pacing deadline, including the first interpolation step and frames without generation. Device loss ends the session and reports a capture error through the status callback.

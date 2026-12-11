@@ -10,6 +10,8 @@ const SHADERS: &[&str] = &[
     "nis_sharpen.hlsl",
     "ls1_detail.hlsl",
     "anime4k_restore.hlsl",
+    "anime4k_cnn.hlsl",
+    "artcnn_c4f16.hlsl",
     "sgsr_mobile.hlsl",
     "xbr_pixel.hlsl",
     "motion_est.hlsl",
@@ -24,6 +26,16 @@ const SHADERS: &[&str] = &[
     "frame_interp.hlsl",
     "overlay_blend.hlsl",
     "sdr_to_scrgb.hlsl",
+];
+
+const ANIME4K_CNN_ENTRIES: &[&str] = &[
+    "a4k_restore_0", "a4k_restore_1", "a4k_restore_2", "a4k_restore_3",
+    "a4k_restore_4", "a4k_restore_5", "a4k_restore_6", "a4k_restore_7",
+    "a4k_upscale_0", "a4k_upscale_1", "a4k_upscale_2", "a4k_upscale_3", "a4k_upscale_4",
+    "a4k_upscale_5", "a4k_upscale_6", "a4k_upscale_7", "a4k_upscale_8", "a4k_resample",
+];
+const ARTCNN_ENTRIES: &[&str] = &[
+    "artcnn_0", "artcnn_1", "artcnn_2", "artcnn_3", "artcnn_4", "artcnn_5", "artcnn_6", "artcnn_out",
 ];
 
 fn find_fxc() -> PathBuf {
@@ -101,6 +113,15 @@ fn main() {
             entries.push(("motion_est_full_low", "full_low", NONE));
             entries.push(("motion_est_coarse", "coarse", NONE));
             entries.push(("motion_est_coarse_layer", "coarse_layer", NONE));
+        }
+        // One .cso per CNN pass; the entry name doubles as the output stem (see lib.rs `cso!`).
+        let cnn_entries: &[&str] = match stem {
+            "anime4k_cnn" => ANIME4K_CNN_ENTRIES,
+            "artcnn_c4f16" => ARTCNN_ENTRIES,
+            _ => &[],
+        };
+        if !cnn_entries.is_empty() {
+            entries = cnn_entries.iter().map(|e| (*e, *e, NONE)).collect();
         }
         for (stem, entry, defines) in entries {
             let dst = out_dir.join(format!("{stem}.cso"));

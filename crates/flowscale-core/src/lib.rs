@@ -1474,6 +1474,8 @@ fn prepare_output(sc: &OverlaySwapChain, pacer: &HybridPacer, timeline: &mut Out
     Ok(Some(ticket))
 }
 
+mod stats_hud;
+
 fn draw_and_present(
     ctx: &D3d11Context,
     sc: &OverlaySwapChain,
@@ -1548,8 +1550,9 @@ fn draw_and_present(
         };
 
     let overlay_draw_start = trace.as_ref().map(|_| pacer.now_sec());
-    if let Some(overlay_2d) = fps_overlay.filter(|_| profile.draw_fps || cursor_snap.is_some()) {
-        let fps_arg = profile.draw_fps.then_some((
+    if let Some(overlay_2d) = fps_overlay.filter(|_| profile.draw_fps || profile.draw_stats_overlay || cursor_snap.is_some()) {
+        let stats = profile.draw_stats_overlay.then(|| stats_hud::snapshot(&ctx.device, &reporter.telemetry, cap_fps, pres_fps));
+        let fps_arg = (profile.draw_fps && stats.is_none()).then_some((
             cap_fps,
             pres_fps,
             config.fps_counter.offset_x as f32,
@@ -1558,12 +1561,16 @@ fn draw_and_present(
         let cursor_arg = cursor_snap
             .as_ref()
             .map(|(snap, cx, cy, s)| (snap, *cx, *cy, *s));
-        let _ = overlay_2d.draw_overlays_to_uav(
+        let stats_arg = stats.as_ref().map(|s| {
+            (s, config.fps_counter.offset_x as f32, config.fps_counter.offset_y as f32)
+        });
+        let _ = overlay_2d.draw_overlays_to_uav_with_stats(
             &bb_uav,
             [out_w, out_h],
             sc.format,
             fps_arg,
             cursor_arg,
+            stats_arg,
             sdr_white_scale,
         );
     }

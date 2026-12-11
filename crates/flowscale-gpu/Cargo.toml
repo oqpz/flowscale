@@ -9,3 +9,6 @@ flowscale-abi.workspace = true
 flowscale-config.workspace = true
 flowscale-overlay.workspace = true
 windows.workspace = true
+
+[dev-dependencies]
+png = "0.18"

@@ -1,3 +1,0 @@
-   Compiling flowscale-gpu v0.1.0 (D:\flowscale\crates\flowscale-gpu)
-    Finished `release` profile [optimized] target(s) in 5m 18s
-  Executable unittests src\lib.rs (target\release\deps\flowscale_gpu-d1d70165b1fb898c.exe)

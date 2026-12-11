@@ -1,1 +1,0 @@
-﻿label=C2 full l=0.02 source=D:\flowscale-ab\exp interp_hash=A77AD3021A7C stamp=20261122-153307

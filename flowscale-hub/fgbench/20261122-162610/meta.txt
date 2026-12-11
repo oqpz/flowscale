@@ -1,1 +1,0 @@
-﻿label=C6 capped penalty 4px l=0.04 source=D:\flowscale-ab\exp interp_hash=A77AD3021A7C stamp=20261122-162610

@@ -1,1 +1,0 @@
-﻿label=h30e-hud-ghost source=D:\flowscale-ab\exp51 interp_hash=44AFACA8C903 stamp=20261128-215228

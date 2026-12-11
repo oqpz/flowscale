@@ -1,1 +1,0 @@
-﻿label=cubic-gated source=D:\flowscale-ab\expcubic interp_hash=3DC2D8208982 stamp=20261122-200233

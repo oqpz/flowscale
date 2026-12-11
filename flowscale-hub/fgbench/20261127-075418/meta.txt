@@ -1,1 +1,0 @@
-﻿label=exp42-barrier-xfade source=D:\flowscale-ab\exp42 interp_hash=A8DB9601DC16 stamp=20261127-075418

@@ -1,1 +1,0 @@
-﻿label=main-hud-dump source=D:\flowscale interp_hash=5673E5F27A4E stamp=20261127-074014

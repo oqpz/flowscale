@@ -1,1 +1,0 @@
-﻿label=C4 lambda 0.04 source=D:\flowscale-ab\exp interp_hash=A77AD3021A7C stamp=20261122-155245

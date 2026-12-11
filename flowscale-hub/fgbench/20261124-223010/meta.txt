@@ -1,1 +1,0 @@
-﻿label=exp30-sharpbad source=D:\flowscale-ab\exp30 interp_hash=E5D549E207A0 stamp=20261124-223010

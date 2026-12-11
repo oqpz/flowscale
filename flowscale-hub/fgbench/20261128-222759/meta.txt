@@ -1,1 +1,0 @@
-﻿label=h31-hud-fringe source=D:\flowscale-ab\exp52 interp_hash=5F5C5BCCEC08 stamp=20261128-222759

@@ -19,8 +19,3 @@ dist/
 *.dmp
 *.bin
 *.raw
-
-# Bench raw output / caches (keep summary .json, compare.txt, meta.txt)
-flowscale-hub/bench/raw-*/
-flowscale-hub/fgbench/*/*.log
-graphify-out/

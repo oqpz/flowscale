@@ -1,1 +1,0 @@
-﻿label=c21-hud-final source=D:\flowscale interp_hash=6EB9079721CE stamp=20261127-093609

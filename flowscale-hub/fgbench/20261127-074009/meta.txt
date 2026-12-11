@@ -1,1 +1,0 @@
-﻿label=c18-hud-dump source=D:\flowscale-ab\src-c18 interp_hash=8510DA6E2071 stamp=20261127-074009

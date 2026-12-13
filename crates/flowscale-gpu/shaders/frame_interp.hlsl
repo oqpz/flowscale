@@ -163,23 +163,33 @@ float2 WarpBarrier(float2 uv, float2 warp)
 
 // Strength of the first stationary luma edge (same-sign step in Prev and Curr onto a still pixel) met
 // walking `steps` times by `stepPx` from uv. 2 px steps: 4 px skipped a 3 px outline at one pixel phase.
-float StaticEdge(float2 uv, float2 texel, float2 stepPx, int steps)
+// `found` only grows, so the walk stops once it reaches `limit` (callers cannot tell a larger value apart).
+// p0/c0: Prev/Curr luma at uv. Taps are fetched 4 at a time so their latencies overlap (a tap-by-tap walk
+// is one dependent round trip per step); each is then tested in walk order with the same stop rule.
+float StaticEdge(float2 uv, float p0, float c0, float2 texel, float2 stepPx, int steps, float limit)
 {
     const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
     float found = 0.0f;
-    float p0 = dot(PrevFrame.SampleLevel(LinearClamp, uv, 0).rgb, luma);
-    float c0 = dot(CurrFrame.SampleLevel(LinearClamp, uv, 0).rgb, luma);
-    [loop] for (int i = 1; i <= steps && found < 1.0f; ++i)
+    [loop] for (int i = 1; i <= steps && found < limit; i += 4)
     {
-        float2 at = uv + stepPx * texel * i;
-        float p = dot(PrevFrame.SampleLevel(LinearClamp, at, 0).rgb, luma);
-        float c = dot(CurrFrame.SampleLevel(LinearClamp, at, 0).rgb, luma);
-        float g0 = p - p0;
-        float g1 = c - c0;
-        if (g0 * g1 > 0.0f && abs(p - c) < 0.02f)
-            found = max(found, smoothstep(0.08f, 0.19f, min(abs(g0), abs(g1))));
-        p0 = p;
-        c0 = c;
+        float4 p, c;
+        [unroll] for (int j = 0; j < 4; ++j)
+        {
+            float2 at = uv + stepPx * texel * (i + j);
+            p[j] = dot(PrevFrame.SampleLevel(LinearClamp, at, 0).rgb, luma);
+            c[j] = dot(CurrFrame.SampleLevel(LinearClamp, at, 0).rgb, luma);
+        }
+        [unroll] for (int k = 0; k < 4; ++k)
+        {
+            if (i + k > steps || found >= limit)
+                break;
+            float g0 = p[k] - p0;
+            float g1 = c[k] - c0;
+            if (g0 * g1 > 0.0f && abs(p[k] - c[k]) < 0.02f)
+                found = max(found, smoothstep(0.08f, 0.19f, min(abs(g0), abs(g1))));
+            p0 = p[k];
+            c0 = c[k];
+        }
     }
     return found;
 }
@@ -190,19 +200,24 @@ float StaticEdge(float2 uv, float2 texel, float2 stepPx, int steps)
 // its warp, and most moving pixels stop after the short leg walks.
 float StaticOutline(float2 uv, float2 texel, bool anyLeg, float2 legA, float2 legB)
 {
+    const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
+    float p0 = dot(PrevFrame.SampleLevel(LinearClamp, uv, 0).rgb, luma);
+    float c0 = dot(CurrFrame.SampleLevel(LinearClamp, uv, 0).rgb, luma);
     float enclosed = 1.0f;
     [branch] if (!anyLeg)
     {
+        // Legs are only tested against 0.5: stop as soon as a walk exceeds it (limit = next float above 0.5).
+        const float AboveHalf = asfloat(0x3f000001u);
         float lenA = length(legA);
         float lenB = length(legB);
-        float leaves = StaticEdge(uv, texel, legA * (2.0f / max(lenA, 1e-3f)), min(int(ceil(lenA * 0.5f)), 24));
+        float leaves = StaticEdge(uv, p0, c0, texel, legA * (2.0f / max(lenA, 1e-3f)), min(int(ceil(lenA * 0.5f)), 24), AboveHalf);
         if (leaves <= 0.5f)
-            leaves = StaticEdge(uv, texel, legB * (2.0f / max(lenB, 1e-3f)), min(int(ceil(lenB * 0.5f)), 24));
+            leaves = StaticEdge(uv, p0, c0, texel, legB * (2.0f / max(lenB, 1e-3f)), min(int(ceil(lenB * 0.5f)), 24), AboveHalf);
         enclosed = leaves > 0.5f ? 1.0f : 0.0f;
     }
     const float2 dirs[4] = { float2(2, 0), float2(-2, 0), float2(0, 2), float2(0, -2) };
     [loop] for (int d = 0; d < 4 && enclosed > 0.0f; ++d)
-        enclosed = min(enclosed, StaticEdge(uv, texel, dirs[d], 24));
+        enclosed = min(enclosed, StaticEdge(uv, p0, c0, texel, dirs[d], 24, enclosed));
     return enclosed;
 }
 
@@ -391,10 +406,10 @@ void main(uint3 tid : SV_DispatchThreadID)
         // Follow the local trajectory across the gap before looking across its edge.
         float2 gridMotion = abs(mvPx) * invFrame * float2(flowSize);
         int2 axis = gridMotion.x >= gridMotion.y ? int2(1, 0) : int2(0, 1);
-        int2 nearby[3] = { int2(0, 0), -axis, axis };
         [loop] for (int k = 0; k < 3; ++k)
         {
-            int2 cell = clamp(nearestFlow + nearby[k], int2(0,0), maxFlow);
+            // Cells: centre, -axis, +axis (selected, not indexed: no indexable temp).
+            int2 cell = clamp(nearestFlow + (k == 0 ? int2(0, 0) : k == 1 ? -axis : axis), int2(0,0), maxFlow);
             uint packed = ProjectedFlow.Load(int3(cell, 0));
             if (packed == 0xffffffffu) continue;
             int2 at = int2(packed & 0xfffu, (packed >> 12) & 0xfffu);
@@ -508,12 +523,14 @@ void main(uint3 tid : SV_DispatchThreadID)
         uint thirdVotes = 0u;
         [unroll] for (int c = 0; c < 9; ++c)
         {
-            if (cells[c].x >= 1e6f || dot(cells[c], cells[c]) < 1.0f || dot(cells[c] - layerMv, cells[c] - layerMv) < 1.0f)
-                continue;
-            uint votes = 0u;
-            [unroll] for (int m = 0; m < 9; ++m)
-                votes += dot(cells[m] - cells[c], cells[m] - cells[c]) < 1.0f ? 1u : 0u;
-            if (votes > thirdVotes) { thirdVotes = votes; thirdMv = cells[c]; }
+            // No `continue`: it kept fxc from resolving cells[c] statically (an indexable temp).
+            if (!(cells[c].x >= 1e6f || dot(cells[c], cells[c]) < 1.0f || dot(cells[c] - layerMv, cells[c] - layerMv) < 1.0f))
+            {
+                uint votes = 0u;
+                [unroll] for (int m = 0; m < 9; ++m)
+                    votes += dot(cells[m] - cells[c], cells[m] - cells[c]) < 1.0f ? 1u : 0u;
+                if (votes > thirdVotes) { thirdVotes = votes; thirdMv = cells[c]; }
+            }
         }
         float2 tv = thirdMv * invFrame;
         // One-sided layer explanation of the still pixel: its Prev colour left with the layer (show

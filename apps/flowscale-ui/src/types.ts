@@ -86,6 +86,8 @@ export interface ScalingProfile {
   hdr_support: boolean;
   draw_fps: boolean;
   draw_stats_overlay: boolean;
+  smooth_fast_turns: boolean;
+  adaptive_gpu_budget: boolean;
 
   // Capture & Crop
   capture_api: CaptureApi;
@@ -466,6 +468,8 @@ export function createDefaultProfile(dwmRefreshRate = 60, overrides?: Partial<Sc
     hdr_support: false,
     draw_fps: true,
     draw_stats_overlay: false,
+    smooth_fast_turns: true,
+    adaptive_gpu_budget: true,
     capture_api: 'DXGI',
     queue_target: 1,
     crop_enabled: false,

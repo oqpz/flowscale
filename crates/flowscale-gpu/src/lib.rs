@@ -657,6 +657,16 @@ impl OverlaySwapChain {
         }
     }
 
+    /// `present_params` plus VRR: with `Default` sync on a G-Sync/VRR display, tear-allowed
+    /// sync-0 presents scan out immediately instead of waiting in the DWM vblank queue.
+    /// Safe because this overlay is always a windowed flip-discard chain (never FSE).
+    pub fn present_params_ex(sync_mode: SyncMode, tearing_supported: bool, gsync_support: bool) -> (u32, DXGI_PRESENT) {
+        if sync_mode == SyncMode::Default && gsync_support && tearing_supported {
+            return (0, DXGI_PRESENT_ALLOW_TEARING);
+        }
+        Self::present_params(sync_mode, tearing_supported)
+    }
+
     pub fn back_buffer(&self) -> Result<ID3D11Texture2D, GpuError> {
         unsafe {
             self.swap_chain
@@ -715,7 +725,11 @@ impl OverlaySwapChain {
     }
 
     pub fn present_outcome(&self, sync_mode: SyncMode) -> Result<PresentOutcome, GpuError> {
-        let (interval, flags) = Self::present_params(sync_mode, self.tearing_supported);
+        self.present_outcome_ex(sync_mode, false)
+    }
+
+    pub fn present_outcome_ex(&self, sync_mode: SyncMode, gsync_support: bool) -> Result<PresentOutcome, GpuError> {
+        let (interval, flags) = Self::present_params_ex(sync_mode, self.tearing_supported, gsync_support);
         let hr = unsafe { self.swap_chain.Present(interval, flags) };
         if hr == DXGI_STATUS_OCCLUDED {
             return Ok(PresentOutcome::Occluded);
@@ -755,6 +769,19 @@ struct CachedFpsTexture {
     rt: ID2D1RenderTarget,
     brush: ID2D1SolidColorBrush,
     last_fps: Option<(u32, u32)>,
+    last_draw: Option<std::time::Instant>,
+}
+
+/// FPS text re-rasterizes only on a real change: a jump of >= 2 FPS, or any change once 100 ms
+/// have passed, so 143 <-> 144 flicker never costs a D2D BeginDraw/EndDraw per frame.
+fn fps_redraw_due(last: Option<(u32, u32)>, key: (u32, u32), since_draw: Option<std::time::Duration>) -> bool {
+    let Some(last) = last else { return true };
+    if last == key {
+        return false;
+    }
+    last.0.abs_diff(key.0) >= 2
+        || last.1.abs_diff(key.1) >= 2
+        || since_draw.is_none_or(|d| d >= std::time::Duration::from_millis(100))
 }
 
 struct CachedCursorTexture {
@@ -775,6 +802,7 @@ struct FpsGpuResources {
     fps_cache: Option<CachedFpsTexture>,
     stats_cache: Option<CachedFpsTexture>,
     stats_key: String,
+    stats_snap: Option<(StatsHudSnapshot, bool)>,
     cursor_cache: Option<CachedCursorTexture>,
 }
 
@@ -1107,6 +1135,7 @@ impl FpsOverlay {
                 fps_cache: None,
                 stats_cache: None,
                 stats_key: String::new(),
+                stats_snap: None,
                 cursor_cache: None,
             });
         }
@@ -1250,7 +1279,7 @@ impl FpsOverlay {
             let key = (if self.show_captured { cap } else { 0 }, pres);
             let end_res = {
                 let cache = gpu.fps_cache.as_mut().unwrap();
-                if cache.last_fps != Some(key) {
+                if fps_redraw_due(cache.last_fps, key, cache.last_draw.map(|t| t.elapsed())) {
                     fps_utf16.clear();
                     if self.show_captured {
                         push_u32_utf16(fps_utf16, cap);
@@ -1284,6 +1313,7 @@ impl FpsOverlay {
                     };
                     if res.is_ok() {
                         cache.last_fps = Some(key);
+                        cache.last_draw = Some(std::time::Instant::now());
                     }
                     res
                 } else {
@@ -1324,7 +1354,6 @@ impl FpsOverlay {
         }
 
         if let Some((snap, ox, oy)) = stats {
-            let rows = stats_hud_rows(snap, self.show_captured);
             let (fs, cw) = (self.font_size, self.font_size * 0.55);
             let (pad, lh) = ((fs * 0.55).round(), fs * 1.25);
             if gpu.stats_cache.is_none() {
@@ -1332,10 +1361,14 @@ impl FpsOverlay {
                 let h = (pad * 2.0 + lh * HUD_ROWS as f32).ceil() as u32;
                 gpu.stats_cache = Some(self.create_d2d_texture(gpu, w, h, 0xFFFFFF)?);
                 gpu.stats_key.clear();
+                gpu.stats_snap = None;
             }
-            let key = rows.iter().map(|r| r.1.as_str()).collect::<Vec<_>>().join("|");
+            // The sampler hands back the same snapshot for 500 ms: skip all string formatting then.
+            let snap_key = (*snap, self.show_captured);
+            let rows = (gpu.stats_snap != Some(snap_key)).then(|| stats_hud_rows(snap, self.show_captured));
+            let key = rows.as_ref().map(|rows| rows.iter().map(|r| r.1.as_str()).collect::<Vec<_>>().join("|"));
             let cache = gpu.stats_cache.as_ref().unwrap();
-            if gpu.stats_key != key {
+            if let (Some(rows), Some(key)) = (rows, key.filter(|key| gpu.stats_key != *key)) {
                 let (w, h) = (cache.width as f32, cache.height as f32);
                 let text = |s: &str, x: f32, y: f32, w: f32, rgb: u32, a: f32| unsafe {
                     let u: Vec<u16> = s.encode_utf16().collect();
@@ -1372,6 +1405,7 @@ impl FpsOverlay {
                 }
                 gpu.stats_key = key;
             }
+            gpu.stats_snap = Some(snap_key);
             let cache = gpu.stats_cache.as_ref().unwrap();
             if let Some((dst_x, dst_y, dst_w, dst_h, src_off_x, src_off_y)) =
                 clamp_overlay_rect(ox, oy, cache.width as f32, cache.height as f32, bb_width, bb_height)
@@ -1459,6 +1493,7 @@ impl FpsOverlay {
             rt,
             brush,
             last_fps: None,
+            last_draw: None,
         })
     }
 }
@@ -1541,6 +1576,92 @@ impl PlaneMode {
         } else {
             Self::Disabled
         }
+    }
+}
+
+/// VRAM plan for one session: the hard ceiling for FlowScale's own allocations on this adapter
+/// and how many interpolation ring slots fit under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VramPoolBudget {
+    pub ceiling_bytes: u64,
+    pub ring_slots: usize,
+    /// Estimated total with `ring_slots`: swapchain + capture pool + cached pipelines + ring.
+    pub estimated_bytes: u64,
+    /// False when even the 1-slot floor overruns the ceiling (e.g. 4K HDR); FG still needs that slot.
+    pub within_ceiling: bool,
+}
+
+impl VramPoolBudget {
+    pub const MAX_RING_SLOTS: usize = 3;
+    const MIB: u64 = 1024 * 1024;
+    /// Flip-discard back buffers.
+    const SWAPCHAIN_BUFFERS: u64 = 3;
+    /// WGC's 3-surface frame pool plus the current/previous frames the loop holds.
+    const CAPTURE_SURFACES: u64 = 5;
+    /// `activate_cached_pipeline` keeps 2 `ComputePipeline`s, ~14 MiB each at 1080p; scaled by input pixels.
+    const PIPELINES_BYTES_1080P: u64 = 28 * Self::MIB;
+
+    pub fn for_adapter(dedicated_vram_mb: u64, in_w: u32, in_h: u32, out_w: u32, out_h: u32, hdr: bool) -> Self {
+        let ceiling_bytes = match dedicated_vram_mb {
+            0..=1024 => 64,
+            1025..=4096 => 110,
+            _ => 220,
+        } * Self::MIB;
+        let bpp: u64 = if hdr { 8 } else { 4 };
+        let in_px = u64::from(in_w) * u64::from(in_h);
+        let surface = |px: u64| px * bpp;
+        let fixed = Self::SWAPCHAIN_BUFFERS * surface(u64::from(out_w) * u64::from(out_h))
+            + Self::CAPTURE_SURFACES * surface(in_px)
+            + Self::PIPELINES_BYTES_1080P * in_px / (1920 * 1080);
+        let total = |slots: usize| fixed + slots as u64 * surface(in_px);
+        let fit = (1..=Self::MAX_RING_SLOTS).rev().find(|&n| total(n) <= ceiling_bytes);
+        let ring_slots = fit.unwrap_or(1);
+        Self { ceiling_bytes, ring_slots, estimated_bytes: total(ring_slots), within_ceiling: fit.is_some() }
+    }
+}
+
+/// Pre-allocated interpolation targets. Rotating per generated frame means the next
+/// `frame_interp` write never targets the texture the previous present is still reading.
+pub struct InterpRingPool {
+    slots: Vec<(ID3D11Texture2D, ID3D11ShaderResourceView, ID3D11UnorderedAccessView)>,
+    cursor: std::cell::Cell<usize>,
+}
+
+impl InterpRingPool {
+    pub fn new(ctx: &D3d11Context, width: u32, height: u32, format: DXGI_FORMAT, slots: usize) -> Result<Self, GpuError> {
+        let slots = (0..slots.clamp(1, VramPoolBudget::MAX_RING_SLOTS))
+            .map(|_| ctx.create_rw_texture(width, height, format))
+            .collect::<Result<_, _>>()?;
+        Ok(Self { slots, cursor: std::cell::Cell::new(0) })
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Grows or shrinks the ring to `slots` (clamped like `new`), keeping existing slot size/format.
+    pub fn reconcile(&mut self, ctx: &D3d11Context, slots: usize) -> Result<(), GpuError> {
+        let slots = slots.clamp(1, VramPoolBudget::MAX_RING_SLOTS);
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { self.slots[0].0.GetDesc(&mut desc) };
+        while self.slots.len() < slots {
+            self.slots.push(ctx.create_rw_texture(desc.Width, desc.Height, desc.Format)?);
+        }
+        self.slots.truncate(slots);
+        self.cursor.set(0);
+        Ok(())
+    }
+
+    /// Returns the next slot's `(srv, uav)` and advances the ring.
+    pub fn next_slot(&self) -> (&ID3D11ShaderResourceView, &ID3D11UnorderedAccessView) {
+        let index = self.cursor.get();
+        self.cursor.set((index + 1) % self.slots.len());
+        let (_, srv, uav) = &self.slots[index];
+        (srv, uav)
     }
 }
 
@@ -1709,10 +1830,12 @@ struct InterpParams {
     ui_threshold: f32,
     recover_endpoint: u32,
     use_outline_mask: u32,
-    pad: [u32; 2],
+    smooth_fast_turns: u32,
+    pad1: u32,
 }
 
 const _: () = assert!(size_of::<InterpParams>() == 32 && std::mem::offset_of!(InterpParams, use_outline_mask) == 20);
+const _: () = assert!(std::mem::offset_of!(InterpParams, smooth_fast_turns) == 24);
 
 fn outline_input_matches(srv: &ID3D11ShaderResourceView, size: [u32; 2]) -> bool {
     let mut view = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
@@ -2297,7 +2420,7 @@ impl ComputePipeline {
     /// Decodes only encoded SDR captures; genuine FP16 WGC surfaces bypass this dispatch.
     pub fn dispatch_sdr_to_scrgb(&self, ctx: &D3d11Context, input: &ID3D11ShaderResourceView, output: &ID3D11UnorderedAccessView, w: u32, h: u32, white_scale: f32) -> Result<(), GpuError> {
         let params = InterpParams {
-            frame_size: [w, h], alpha: white_scale, ui_threshold: 0.0, recover_endpoint: 0, use_outline_mask: 0, pad: [0; 2],
+            frame_size: [w, h], alpha: white_scale, ui_threshold: 0.0, recover_endpoint: 0, use_outline_mask: 0, smooth_fast_turns: 0, pad1: 0,
         };
         ctx.update_constant_buffer(&self.interp_cb, &params)?;
         unsafe {
@@ -2960,6 +3083,23 @@ impl ComputePipeline {
         alpha: f32,
         ui_threshold: f32,
     ) -> Result<(), GpuError> {
+        self.dispatch_frame_interp_with_options(ctx, prev_srv, curr_srv, out_uav, w, h, alpha, ui_threshold, false)
+    }
+
+    /// Like [`Self::dispatch_frame_interp_ex`], plus the C52 `SmoothFastTurns` shader path (CB0 byte 24).
+    #[allow(clippy::too_many_arguments)] // Mirrors the shader's input/output dispatch parameters.
+    pub fn dispatch_frame_interp_with_options(
+        &self,
+        ctx: &D3d11Context,
+        prev_srv: &ID3D11ShaderResourceView,
+        curr_srv: &ID3D11ShaderResourceView,
+        out_uav: &ID3D11UnorderedAccessView,
+        w: u32,
+        h: u32,
+        alpha: f32,
+        ui_threshold: f32,
+        smooth_fast_turns: bool,
+    ) -> Result<(), GpuError> {
         let radius = self.motion_radius.load(Ordering::Relaxed);
         let alpha = alpha.clamp(0.0, 1.0);
         let use_outline_mask = ui_threshold > 0.0
@@ -2976,7 +3116,8 @@ impl ComputePipeline {
             ui_threshold: ui_threshold.max(0.0),
             recover_endpoint: u32::from(radius == search_radius_for_fg_size(FrameGenerationSize::Performance)),
             use_outline_mask: u32::from(use_outline_mask),
-            pad: [0; 2],
+            smooth_fast_turns: u32::from(smooth_fast_turns),
+            pad1: 0,
         };
         ctx.update_constant_buffer(&self.interp_cb, &params)?;
         let projected_flow = self.projected_flow.as_ref()
@@ -3124,6 +3265,74 @@ mod tests {
         s.dropped_outputs = 1;
         let r = stats_hud_rows(&s, false);
         assert_eq!((r[0].1.as_str(), r[2].2, r[6].2), ("144", 0xF87171, 0xF87171));
+    }
+
+    #[test]
+    fn vram_pool_budget_respects_adapter_ceiling() {
+        const MIB: u64 = 1024 * 1024;
+        // 1080p SDR in -> 1440p out: 3 back buffers + WGC 3-pool + 2 held + 2 pipelines (28 MiB) + 3 slots.
+        let b = VramPoolBudget::for_adapter(8188, 1920, 1080, 2560, 1440, false);
+        let surface = 1920 * 1080 * 4;
+        assert_eq!(b.estimated_bytes, 3 * 2560 * 1440 * 4 + 5 * surface + 28 * MIB + 3 * surface);
+        assert_eq!((b.ceiling_bytes, b.ring_slots, b.within_ceiling), (220 * MIB, 3, true));
+        // 4K HDR: 3 back buffers alone (~190 MiB) + capture pool overrun 220 MiB -> honest 1-slot floor.
+        let b = VramPoolBudget::for_adapter(8188, 2560, 1440, 3840, 2160, true);
+        assert_eq!((b.ring_slots, b.within_ceiling), (1, false));
+        assert!(b.estimated_bytes > b.ceiling_bytes, "{b:?}");
+        // 4 GB: 110 MiB ceiling; 1080p SDR fixed cost (~91 MiB) leaves room for 2 slots only.
+        let b = VramPoolBudget::for_adapter(4096, 1920, 1080, 1920, 1080, false);
+        assert_eq!((b.ceiling_bytes, b.ring_slots, b.within_ceiling), (110 * MIB, 2, true));
+        assert!(b.estimated_bytes <= b.ceiling_bytes, "{b:?}");
+        assert!(!VramPoolBudget::for_adapter(4096, 1920, 1080, 1920, 1080, true).within_ceiling, "HDR doubles bytes");
+        // iGPU: 64 MiB ceiling; 720p SDR keeps 3 slots (pipelines scale to 720p), 1080p overruns.
+        let b = VramPoolBudget::for_adapter(512, 1280, 720, 1280, 720, false);
+        assert_eq!((b.ceiling_bytes, b.ring_slots, b.within_ceiling), (64 * MIB, 3, true));
+        let b = VramPoolBudget::for_adapter(128, 1920, 1080, 1920, 1080, false);
+        assert_eq!((b.ring_slots, b.within_ceiling), (1, false));
+    }
+
+    #[test]
+    fn vram_pool_budget_tracks_output_only_resize() {
+        // Same 1080p input on a 4 GB GPU; only the output (swapchain) size changes.
+        let slots = |w, h| VramPoolBudget::for_adapter(4096, 1920, 1080, w, h, false);
+        assert_eq!((slots(1280, 720).ring_slots, slots(1280, 720).within_ceiling), (3, true));
+        assert_eq!((slots(1920, 1080).ring_slots, slots(1920, 1080).within_ceiling), (2, true));
+        assert_eq!((slots(2880, 1620).ring_slots, slots(2880, 1620).within_ceiling), (1, false));
+        let Ok(ctx) = D3d11Context::new(0) else { return };
+        let mut ring = InterpRingPool::new(&ctx, 16, 8, DXGI_FORMAT_R16G16B16A16_FLOAT, slots(1280, 720).ring_slots).unwrap();
+        ring.reconcile(&ctx, slots(2880, 1620).ring_slots).unwrap();
+        assert_eq!(ring.len(), 1);
+        ring.reconcile(&ctx, slots(1920, 1080).ring_slots).unwrap();
+        assert_eq!(ring.len(), 2);
+        let (a, b) = (ring.next_slot().1.as_raw(), ring.next_slot().1.as_raw());
+        assert!(a != b, "grown slot is a distinct texture");
+    }
+
+    #[test]
+    fn interp_ring_pool_rotates_distinct_preallocated_slots() {
+        let Ok(ctx) = D3d11Context::new(0) else { return };
+        let ring = InterpRingPool::new(&ctx, 64, 32, DXGI_FORMAT_R16G16B16A16_FLOAT, 3).unwrap();
+        assert_eq!(ring.len(), 3);
+        let seen: Vec<usize> = (0..6).map(|_| ring.next_slot().1.as_raw() as usize).collect();
+        assert_eq!(seen[..3], seen[3..], "wraps around");
+        assert!(seen[0] != seen[1] && seen[1] != seen[2] && seen[0] != seen[2], "consecutive frames use different UAVs");
+        assert_eq!(InterpRingPool::new(&ctx, 8, 8, DXGI_FORMAT_R16G16B16A16_FLOAT, 9).unwrap().len(), 3);
+        assert_eq!(InterpRingPool::new(&ctx, 8, 8, DXGI_FORMAT_R16G16B16A16_FLOAT, 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn fps_redraw_debounces_single_step_flicker() {
+        use std::time::Duration;
+        let fresh = Some(Duration::from_millis(5));
+        let stale = Some(Duration::from_millis(100));
+        assert!(fps_redraw_due(None, (72, 144), None), "first draw");
+        assert!(!fps_redraw_due(Some((72, 144)), (72, 144), stale), "unchanged never redraws");
+        assert!(!fps_redraw_due(Some((72, 144)), (72, 143), fresh), "143<->144 inside 100 ms");
+        assert!(!fps_redraw_due(Some((72, 144)), (71, 143), fresh));
+        assert!(fps_redraw_due(Some((72, 144)), (72, 143), stale), "settles after 100 ms");
+        assert!(fps_redraw_due(Some((72, 144)), (72, 142), fresh), "real jump redraws now");
+        assert!(fps_redraw_due(Some((72, 144)), (70, 144), fresh));
+        assert!(fps_redraw_due(Some((72, 144)), (72, 143), None));
     }
     use super::*;
 
@@ -3652,6 +3861,25 @@ mod tests {
             OverlaySwapChain::present_params(SyncMode::Vsync4, true),
             (4, DXGI_PRESENT(0))
         );
+    }
+
+    #[test]
+    fn present_params_ex_tears_for_default_vrr_only_when_supported() {
+        let p = OverlaySwapChain::present_params_ex;
+        assert_eq!(p(SyncMode::Default, true, true), (0, DXGI_PRESENT_ALLOW_TEARING));
+        assert_eq!(p(SyncMode::Default, false, true), (0, DXGI_PRESENT(0)));
+        assert_eq!(p(SyncMode::Default, true, false), (0, DXGI_PRESENT(0)));
+        assert_eq!(p(SyncMode::Default, false, false), (0, DXGI_PRESENT(0)));
+        // Every other mode is unchanged from `present_params`; tearing only ever with sync 0.
+        for mode in [SyncMode::Off, SyncMode::Vsync1, SyncMode::Vsync2, SyncMode::Vsync3, SyncMode::Vsync4] {
+            for tearing in [false, true] {
+                for gsync in [false, true] {
+                    let (sync, flags) = p(mode, tearing, gsync);
+                    assert_eq!((sync, flags), OverlaySwapChain::present_params(mode, tearing));
+                    assert!(flags != DXGI_PRESENT_ALLOW_TEARING || (sync == 0 && tearing));
+                }
+            }
+        }
     }
 
     #[test]

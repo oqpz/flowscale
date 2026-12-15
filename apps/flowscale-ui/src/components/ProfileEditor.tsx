@@ -417,6 +417,18 @@ export function ProfileEditor({
                 onChange={(checked) => patch({draw_fps: checked})}
               />
               <FlowSwitch
+                label="Smooth Fast Turns"
+                description="Reduce tearing and warping on fast camera turns in generated frames"
+                checked={profile.smooth_fast_turns}
+                onChange={(checked) => patch({smooth_fast_turns: checked})}
+              />
+              <FlowSwitch
+                label="Adaptive 3 ms GPU Budget"
+                description="Automatically lower flow scale (then pause generation) when frame generation exceeds 3 ms of GPU time"
+                checked={profile.adaptive_gpu_budget}
+                onChange={(checked) => patch({adaptive_gpu_budget: checked})}
+              />
+              <FlowSwitch
                 label="In-game stats HUD"
                 description="Show live FPS, 1% low, GPU ms, VRAM, RAM, CPU, and drops directly over the game — no Alt-Tab needed"
                 checked={profile.draw_stats_overlay}

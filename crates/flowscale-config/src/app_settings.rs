@@ -52,6 +52,10 @@ impl Default for HotkeyConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn ignore_cpu_vulkan<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     serde::de::IgnoredAny::deserialize(d).map(|_| false)
 }
@@ -98,6 +102,10 @@ pub struct GameProfile {
     pub draw_fps: bool,
     #[serde(default)]
     pub draw_stats_overlay: bool,
+    #[serde(default = "default_true")]
+    pub smooth_fast_turns: bool,
+    #[serde(default = "default_true")]
+    pub adaptive_gpu_budget: bool,
     pub capture_api: CaptureApi,
     pub queue_target: i32,
     pub preferred_gpu_id: i32,
@@ -148,6 +156,8 @@ impl Default for GameProfile {
             hdr_support: false,
             draw_fps: true,
             draw_stats_overlay: false,
+            smooth_fast_turns: true,
+            adaptive_gpu_budget: true,
             capture_api: CaptureApi::Dxgi,
             queue_target: 1,
             preferred_gpu_id: -1,
@@ -219,6 +229,8 @@ impl GameProfile {
             queue_target: self.queue_target.clamp(0, 2),
             draw_fps: self.draw_fps,
             draw_stats_overlay: self.draw_stats_overlay,
+            smooth_fast_turns: self.smooth_fast_turns,
+            adaptive_gpu_budget: self.adaptive_gpu_budget,
             gpu_id: self.preferred_gpu_id.max(-1),
             display_id: self.output_display_id.max(-1),
             capture_offset_left: if self.crop_input {

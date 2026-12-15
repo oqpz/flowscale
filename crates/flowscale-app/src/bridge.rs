@@ -93,6 +93,11 @@ pub struct UiScalingProfile {
     pub draw_fps: bool,
     #[serde(default)]
     pub draw_stats_overlay: bool,
+    /// `None` = omitted by a legacy UI: keep the stored value (new profiles default to on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smooth_fast_turns: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_gpu_budget: Option<bool>,
 
     pub capture_api: String,
     pub queue_target: i32,
@@ -589,6 +594,8 @@ pub fn profile_to_ui(p: &GameProfile) -> UiScalingProfile {
         hdr_support: p.hdr_support,
         draw_fps: p.draw_fps,
         draw_stats_overlay: p.draw_stats_overlay,
+        smooth_fast_turns: Some(p.smooth_fast_turns),
+        adaptive_gpu_budget: Some(p.adaptive_gpu_budget),
         capture_api: match p.capture_api {
             CaptureApi::Dxgi => "DXGI",
             CaptureApi::Wgc => "WGC",
@@ -735,6 +742,8 @@ pub fn ui_to_game_profile(ui: &UiScalingProfile, existing: Option<&GameProfile>)
     base.hdr_support = ui.hdr_support;
     base.draw_fps = ui.draw_fps;
     base.draw_stats_overlay = ui.draw_stats_overlay;
+    base.smooth_fast_turns = ui.smooth_fast_turns.unwrap_or(base.smooth_fast_turns);
+    base.adaptive_gpu_budget = ui.adaptive_gpu_budget.unwrap_or(base.adaptive_gpu_budget);
     base.capture_api = match ui.capture_api.as_str() {
         "WGC" => CaptureApi::Wgc,
         "GDI" => CaptureApi::Gdi,
@@ -1423,6 +1432,21 @@ mod tests {
         ui.scale_factor = 3.7;
         let int_conv = ui_to_game_profile(&ui, None);
         assert_eq!(int_conv.scale_factor, 4.0);
+    }
+
+    #[test]
+    fn legacy_upsert_omitting_fast_turn_fields_keeps_stored_false() {
+        let stored = GameProfile { smooth_fast_turns: false, adaptive_gpu_budget: false, ..Default::default() };
+        let mut json = serde_json::to_value(profile_to_ui(&stored)).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        obj.remove("smooth_fast_turns").expect("field present");
+        obj.remove("adaptive_gpu_budget").expect("field present");
+        let legacy: UiScalingProfile = serde_json::from_value(json).unwrap();
+        assert_eq!((legacy.smooth_fast_turns, legacy.adaptive_gpu_budget), (None, None));
+        let kept = ui_to_game_profile(&legacy, Some(&stored));
+        assert_eq!((kept.smooth_fast_turns, kept.adaptive_gpu_budget), (false, false));
+        let fresh = ui_to_game_profile(&legacy, None);
+        assert_eq!((fresh.smooth_fast_turns, fresh.adaptive_gpu_budget), (true, true), "new profiles default on");
     }
 
     #[test]

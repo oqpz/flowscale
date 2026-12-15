@@ -24,6 +24,16 @@ mod tests {
             assert!(!serde_json::from_str::<super::GameProfile>(json).unwrap().cpu_vulkan);
         }
     }
+
+    #[test]
+    fn legacy_profile_without_c52_toggles_loads_both_enabled() {
+        let p: super::GameProfile = serde_json::from_str(r#"{"title":"Old","gsync_support":false,"draw_fps":true}"#).unwrap();
+        assert!(p.smooth_fast_turns && p.adaptive_gpu_budget && !p.gsync_support);
+        let s: flowscale_abi::ScalingProfile = serde_json::from_str(r#"{"draw_fps":true}"#).unwrap();
+        assert!(s.smooth_fast_turns && s.adaptive_gpu_budget);
+        let off = super::GameProfile { smooth_fast_turns: false, adaptive_gpu_budget: false, ..Default::default() }.to_scaling_profile();
+        assert!(!off.smooth_fast_turns && !off.adaptive_gpu_budget);
+    }
     use super::*;
 
     #[test]

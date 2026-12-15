@@ -6,6 +6,7 @@ cbuffer InterpParams : register(b0)
     float UiThreshold; // static-UI confidence threshold (0 disables)
     uint RecoverEndpoint; // Performance motion field
     uint UseOutlineMask;
+    uint SmoothFastTurns;
 };
 
 Texture2D<float4> PrevFrame : register(t0);
@@ -13,7 +14,7 @@ Texture2D<float4> CurrFrame : register(t1);
 Texture2D<float2> MotionVectors : register(t2);
 Texture2D<float> OcclusionMask : register(t3);
 Texture2D<uint> ProjectedFlow : register(t4);
-Texture2D<float4> GlobalModel : register(t5); // texel 0 w=3 selects a sharp source; texel 1 stores the scroll layer
+Texture2D<float4> GlobalModel : register(t5); // texel 0 stores camera, texel 1 scroll, texel 5.w the w=3 fit ratio
 Texture2D<uint4> OutlineMask : register(t6); // StaticOutline's axial walks, exact (outline_classify/reach)
 RWTexture2D<uint> Projection : register(u1);
 RWTexture2D<float4> OutputFrame : register(u0);
@@ -53,6 +54,48 @@ float4 AxialLumaDelta(Texture2D<float4> frame, float2 uv, float2 texel, float ce
     float dy = dot(frame.SampleLevel(LinearClamp, uv + float2(0.0f, texel.y), 0).rgb, luma);
     float uy = dot(frame.SampleLevel(LinearClamp, uv - float2(0.0f, texel.y), 0).rgb, luma);
     return float4(rx, lx, dy, uy) - centerLuma;
+}
+
+// Protect opaque and semi-transparent/anti-aliased HUDs via axial luma gradient agreement.
+float StationaryHudMask(float2 uv, float2 invFrame, float3 linearPrev, float3 linearCurr,
+    float staticDiff, float diff, float uiGate, bool protectFlatInterior, bool requireEdge)
+{
+    const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
+    float4 pAxial = AxialLumaDelta(PrevFrame, uv, invFrame, dot(linearPrev, luma));
+    float4 qAxial = AxialLumaDelta(CurrFrame, uv, invFrame, dot(linearCurr, luma));
+    float2 gPrev = pAxial.xz - pAxial.yw;
+    float2 gCurr = qAxial.xz - qAxial.yw;
+    float4 pMagnitude = abs(pAxial);
+    float4 qMagnitude = abs(qAxial);
+    float cPrev = max(max(pMagnitude.x, pMagnitude.y), max(pMagnitude.z, pMagnitude.w));
+    float cCurr = max(max(qMagnitude.x, qMagnitude.y), max(qMagnitude.z, qMagnitude.w));
+    float edge = min(length(gPrev), length(gCurr));
+    float gradErr = length(gPrev - gCurr) / (length(gPrev) + length(gCurr) + 0.02f);
+
+    float diffThresh = min(UiThreshold, 0.025f);
+    float contrast = max(cPrev, cCurr);
+    float staticSteady = (staticDiff < 0.004f) ? 1.0f : saturate(1.0f - staticDiff / max(contrast * 0.35f, 0.005f));
+    // Opposing edges cancel the centered gradient of thin opaque lines.
+    float lineContrast = min(cPrev, cCurr);
+    float thinLine = smoothstep(0.08f, 0.16f, lineContrast);
+    float opaqueMask = (1.0f - saturate(staticDiff / max(diffThresh, 1e-4f))) * staticSteady
+        * max(thinLine, 1.0f - smoothstep(0.02f, 0.10f, gradErr));
+    if (requireEdge)
+        opaqueMask *= max(thinLine, smoothstep(0.03f, 0.10f, edge));
+
+    float transUpper = max(0.09f, uiGate);
+    float transLo = min(0.08f, transUpper - 0.01f);
+    float transHud = smoothstep(0.03f, 0.10f, edge)
+        * (1.0f - smoothstep(0.28f, 0.62f, gradErr))
+        * (1.0f - smoothstep(transLo, transUpper, staticDiff))
+        * smoothstep(0.01f, 0.06f, diff - staticDiff);
+
+    // At an opaque boundary, the moving exterior can disagree while the interior stays flat.
+    float4 flat = max(pMagnitude, qMagnitude);
+    if (protectFlatInterior && staticDiff < 0.002f
+        && min(flat.x, flat.y) < 0.001f && min(flat.z, flat.w) < 0.001f)
+        return 1.0f;
+    return max(opaqueMask, transHud);
 }
 
 float SourceFlowError(float2 uv, float2 candidate, float2 invFrame, uint2 flowSize)
@@ -310,21 +353,143 @@ void project_flow(uint3 tid : SV_DispatchThreadID)
     ProjectFlow(tid.xy, flowSize);
 }
 
+float4 SmoothFastTurnSample(uint2 pixel, float3 turn)
+{
+    float2 frame = float2(FrameSize);
+    float2 invFrame = 1.0f / frame;
+    float2 uv = (float2(pixel) + 0.5f) / frame;
+    float aspect = frame.x / frame.y;
+    float partialYaw = tan(Alpha * atan(turn.y));
+
+    // Invert the partial turn: undo vertical shift, roll, then yaw.
+    float2 p = 2.0f * uv - 1.0f;
+    p.y -= Alpha * turn.z;
+    float rollSin, rollCos;
+    sincos(-Alpha * turn.x, rollSin, rollCos);
+    float2 q = float2(rollCos * p.x + rollSin * p.y / aspect, -rollSin * p.x * aspect + rollCos * p.y);
+    float prevDenom = 1.0f + partialYaw * q.x;
+    float2 pPrev = float2(q.x - partialYaw, sqrt(1.0f + partialYaw * partialYaw) * q.y) / max(prevDenom, 0.1f);
+
+    // Map that same point forward through the full turn. The divisor floors keep invalid taps finite.
+    float currDenom = 1.0f - turn.y * pPrev.x;
+    q = float2(pPrev.x + turn.y, sqrt(1.0f + turn.y * turn.y) * pPrev.y) / max(currDenom, 0.1f);
+    sincos(turn.x, rollSin, rollCos);
+    float2 pCurr = float2(rollCos * q.x + rollSin * q.y / aspect, -rollSin * q.x * aspect + rollCos * q.y + turn.z);
+    float2 uvPrev = 0.5f * pPrev + 0.5f;
+    float2 uvCurr = 0.5f * pCurr + 0.5f;
+    float2 border = 0.5f * invFrame;
+    bool prevDenomOk = prevDenom > 0.1f;
+    bool currDenomOk = prevDenomOk && currDenom > 0.1f;
+    bool prevValid = prevDenomOk && all(uvPrev >= border) && all(uvPrev <= 1.0f - border);
+    bool currValid = currDenomOk && all(uvCurr >= border) && all(uvCurr <= 1.0f - border);
+    float4 prevSample = PrevFrame.SampleLevel(LinearClamp, saturate(uvPrev), 0);
+    float4 currSample = CurrFrame.SampleLevel(LinearClamp, saturate(uvCurr), 0);
+    float diff = length(prevSample.rgb - currSample.rgb);
+    float4 warped = prevValid && currValid ? lerp(prevSample, currSample, Alpha)
+        : (prevValid || (!currValid && Alpha < 0.5f) ? prevSample : currSample);
+    [branch] if (UiThreshold > 0.0f)
+    {
+        float4 linearPrev = PrevFrame.Load(int3(pixel, 0));
+        float4 linearCurr = CurrFrame.Load(int3(pixel, 0));
+        float4 hudTarget = lerp(linearPrev, linearCurr, Alpha);
+        float staticDiff = length(linearPrev.rgb - linearCurr.rgb);
+        float uiGate = min(UiThreshold * 0.45f, 0.22f);
+        float staticMask = 0.0f;
+        [branch] if (staticDiff < uiGate)
+            staticMask = StationaryHudMask(uv, invFrame, linearPrev.rgb, linearCurr.rgb,
+                staticDiff, diff, uiGate, false, true);
+
+        [branch] if (!prevValid || !currValid || diff > 0.22f)
+        {
+            bool blockPrev = false;
+            bool blockCurr = false;
+            float prevContrast = min(length(prevSample.rgb - linearPrev.rgb), length(prevSample.rgb - linearCurr.rgb));
+            float currContrast = min(length(currSample.rgb - linearPrev.rgb), length(currSample.rgb - linearCurr.rgb));
+            [branch] if (prevValid && prevContrast > 0.22f)
+            {
+                float2 prevShape = InPlaceStructureError(uvPrev, invFrame);
+                blockPrev = prevShape.y > 0.04f && prevShape.x < 0.03f
+                    && length(prevSample.rgb - CurrFrame.SampleLevel(LinearClamp, uvPrev, 0).rgb) < 0.25f * prevContrast;
+            }
+            [branch] if (currValid && currContrast > 0.22f)
+            {
+                float2 currShape = InPlaceStructureError(uvCurr, invFrame);
+                blockCurr = currShape.y > 0.04f && currShape.x < 0.03f
+                    && length(currSample.rgb - PrevFrame.SampleLevel(LinearClamp, uvCurr, 0).rgb) < 0.25f * currContrast;
+            }
+            if (blockPrev || blockCurr)
+                warped = prevValid && !blockPrev ? prevSample : currValid && !blockCurr ? currSample : hudTarget;
+        }
+
+        float insideOutline = 0.0f;
+        [branch] if (staticDiff > 0.02f || staticDiff < 0.004f)
+        {
+#ifdef OUTLINE_AXIAL_FALLBACK
+            float axial = 1.0f;
+#else
+            float axial = AxialEnclosure(pixel);
+#endif
+            [branch] if (axial != 0.0f)
+                insideOutline = StaticOutline(uv, invFrame, false, (uvPrev - uv) * frame, (uvCurr - uv) * frame, axial);
+        }
+        float3 prevChroma = Chroma(linearPrev.rgb);
+        float3 currChroma = Chroma(linearCurr.rgb);
+        float3 warpedChroma = Chroma(warped.rgb);
+        float changedHue = smoothstep(0.045f, 0.15f, length(warpedChroma - currChroma));
+        float colorAnchor = StationaryChroma(prevChroma, currChroma) * changedHue;
+        [branch] if (colorAnchor > 0.0f)
+        {
+            const float2 dirs[4] = { float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1) };
+            bool nearBoundary = false;
+            [unroll] for (int d = 0; d < 4; ++d)
+            {
+                [unroll] for (int step = 1; step <= 2; ++step)
+                {
+                    float2 at = saturate(uv + dirs[d] * (4.0f * float(step)) * invFrame);
+                    float3 pN = PrevFrame.SampleLevel(LinearClamp, at, 0).rgb;
+                    float3 qN = CurrFrame.SampleLevel(LinearClamp, at, 0).rgb;
+                    if (length(pN - linearPrev.rgb) > 0.12f && length(qN - linearCurr.rgb) > 0.12f)
+                        nearBoundary = true;
+                }
+            }
+            if (!nearBoundary)
+                colorAnchor = 0.0f;
+        }
+        staticMask = max(staticMask, colorAnchor);
+        warped = lerp(warped, hudTarget, max(staticMask, insideOutline));
+    }
+    return warped;
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 tid : SV_DispatchThreadID)
 {
-    uint2 flowSize;
-    MotionVectors.GetDimensions(flowSize.x, flowSize.y);
     if (tid.x >= FrameSize.x || tid.y >= FrameSize.y)
         return;
 
-    bool sharpSource = GlobalModel.Load(int3(0, 0, 0)).w == 3.0f;
-    if (Alpha <= 0.0f || Alpha >= 1.0f || sharpSource)
+    [branch] if (Alpha <= 0.0f || Alpha >= 1.0f)
     {
         OutputFrame[tid.xy] = Alpha < 0.5f ? PrevFrame.Load(int3(tid.xy, 0)) : CurrFrame.Load(int3(tid.xy, 0));
         return;
     }
 
+    float4 camera = GlobalModel.Load(int3(0, 0, 0));
+    [branch] if (camera.w == 3.0f)
+    {
+        [branch] if (SmoothFastTurns != 0u)
+        {
+            [branch] if (GlobalModel.Load(int3(5, 0, 0)).w < 0.72f)
+            {
+                OutputFrame[tid.xy] = SmoothFastTurnSample(tid.xy, camera.xyz);
+                return;
+            }
+        }
+        OutputFrame[tid.xy] = Alpha < 0.5f ? PrevFrame.Load(int3(tid.xy, 0)) : CurrFrame.Load(int3(tid.xy, 0));
+        return;
+    }
+
+    uint2 flowSize;
+    MotionVectors.GetDimensions(flowSize.x, flowSize.y);
     float2 uv = (float2(tid.xy) + 0.5f) / float2(FrameSize);
     // Edge-preserving 4-tap bilateral MV + occlusion upsampling removes 8x8 block stepping without blurring motion edges.
     float2 fc = uv * float2(flowSize) - 0.5f;
@@ -705,48 +870,12 @@ void main(uint3 tid : SV_DispatchThreadID)
         }
     }
 
-    // Protect opaque and semi-transparent/anti-aliased HUDs via axial luma gradient agreement.
     float staticDiff = length(linearPrev.rgb - linearCurr.rgb);
     float uiGate = min(UiThreshold * 0.45f, 0.22f);
     float staticMask = 0.0f;
-    [branch]
-    if (UiThreshold > 0.0f && staticDiff < uiGate)
-    {
-        const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
-        float4 pAxial = AxialLumaDelta(PrevFrame, uv, invFrame, dot(linearPrev.rgb, luma));
-        float4 qAxial = AxialLumaDelta(CurrFrame, uv, invFrame, dot(linearCurr.rgb, luma));
-        float2 gPrev = pAxial.xz - pAxial.yw;
-        float2 gCurr = qAxial.xz - qAxial.yw;
-        float4 pMagnitude = abs(pAxial);
-        float4 qMagnitude = abs(qAxial);
-        float cPrev = max(max(pMagnitude.x, pMagnitude.y), max(pMagnitude.z, pMagnitude.w));
-        float cCurr = max(max(qMagnitude.x, qMagnitude.y), max(qMagnitude.z, qMagnitude.w));
-        float edge = min(length(gPrev), length(gCurr));
-        float gradErr = length(gPrev - gCurr) / (length(gPrev) + length(gCurr) + 0.02f);
-
-        float diffThresh = min(UiThreshold, 0.025f);
-        float contrast = max(cPrev, cCurr);
-        float staticSteady = (staticDiff < 0.004f) ? 1.0f : saturate(1.0f - staticDiff / max(contrast * 0.35f, 0.005f));
-        // Opposing edges cancel the centered gradient of thin opaque lines.
-        float lineContrast = min(cPrev, cCurr);
-        float thinLine = smoothstep(0.08f, 0.16f, lineContrast);
-        float opaqueMask = (1.0f - saturate(staticDiff / max(diffThresh, 1e-4f))) * staticSteady
-            * max(thinLine, 1.0f - smoothstep(0.02f, 0.10f, gradErr));
-
-        float transUpper = max(0.09f, uiGate);
-        float transLo = min(0.08f, transUpper - 0.01f);
-        float transHud = smoothstep(0.03f, 0.10f, edge)
-            * (1.0f - smoothstep(0.28f, 0.62f, gradErr))
-            * (1.0f - smoothstep(transLo, transUpper, staticDiff))
-            * smoothstep(0.01f, 0.06f, diff - staticDiff);
-
-        staticMask = max(opaqueMask, transHud);
-        // At an opaque boundary, the moving exterior can disagree while the interior stays flat.
-        float4 flat = max(pMagnitude, qMagnitude);
-        if (projectedSize.x > 0 && staticDiff < 0.002f
-            && min(flat.x, flat.y) < 0.001f && min(flat.z, flat.w) < 0.001f)
-            staticMask = 1.0f;
-    }
+    [branch] if (UiThreshold > 0.0f && staticDiff < uiGate)
+        staticMask = StationaryHudMask(uv, invFrame, linearPrev.rgb, linearCurr.rgb,
+            staticDiff, diff, uiGate, projectedSize.x > 0, false);
 
     // Slight motion (<=8 px): thin HUD glyphs and their AA/shadow pixels share 8x8 flow blocks with
     // moving scenery. Pin a pixel when its 3x3 neighbourhood holds stationary high-contrast

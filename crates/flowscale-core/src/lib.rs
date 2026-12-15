@@ -25,7 +25,8 @@ use flowscale_config::{
 };
 use flowscale_gpu::{
     compute_dst_rect, search_radius_for_fg_size, LOW_END_SEARCH_RADIUS, ComputePipeline, D3d11Context, FpsOverlay,
-    FrameLatencyWait, GpuError, GpuTimingSample, OverlaySwapChain, PlaneMode, PresentOutcome,
+    FrameLatencyWait, GpuError, GpuTimingSample, InterpRingPool, OverlaySwapChain, PlaneMode, PresentOutcome,
+    VramPoolBudget,
 };
 use flowscale_overlay::{
     enumerate_adapters, enumerate_displays, extract_cursor_rgba, get_adapter_names_joined,
@@ -1307,6 +1308,19 @@ fn budget_search_radius(user_radius: i32, level: u8) -> i32 {
     }
 }
 
+/// Makes `key`'s pipeline active (slot 0), keeping only the active and previous one so moving
+/// between budget levels never accumulates a pipeline per level.
+fn activate_cached_pipeline<T, E>(cache: &mut Vec<(i32, T)>, key: i32, make: impl FnOnce() -> Result<T, E>) -> Result<(), E> {
+    match cache.iter().position(|(cached, _)| *cached == key) {
+        Some(index) => cache.swap(0, index),
+        None => {
+            cache.insert(0, (key, make()?));
+            cache.truncate(2);
+        }
+    }
+    Ok(())
+}
+
 /// Output slot the cost guard budgets against: the planned slot rescaled to the rolling-average
 /// capture cadence. Hitch bursts shrink the fast pacing EMA (`schedule_dt`) for a moment, which
 /// must not read as GPU overload; the slot is never tighter than planned.
@@ -1392,10 +1406,35 @@ fn wait_admission_capacity(
     Ok(result)
 }
 
+/// A capacity-wait timeout whose source expired meanwhile is a stale source, not backpressure:
+/// `render_loop` then skips that source's remaining interpolants.
+fn timeout_drop_reason(wait_end: f64, source_expiry: Option<f64>) -> &'static str {
+    if source_expiry.is_some_and(|expiry| wait_end >= expiry) { "SupersededExpiredSource" } else { "LatencyBackpressure" }
+}
+
+/// When a newer capture is waiting, the source's remaining outputs stop being useful at this time.
+/// Real frames (`alpha >= 0.999`) never expire: they are always delivered. Interpolants get two
+/// source intervals, enough for a 3-step burst under WGC/DXGI timestamp jitter.
+fn source_expiry_for(alpha: f32, fresh_source_waiting: bool, source_time: f64, source_interval: f64) -> Option<f64> {
+    (alpha < 0.999 && fresh_source_waiting).then_some(source_time + 2.0 * source_interval)
+}
+
+/// Slot for a real frame shown without generation. With FG on, one skipped pair must cost one
+/// output slot, not a whole source interval of timeline stall.
+fn fallback_output_interval(fg_requested: bool, mode: InterpolationMode, dt: f64) -> f64 {
+    let slot = match mode {
+        _ if !fg_requested => dt,
+        InterpolationMode::Fixed { multiplier } => dt / multiplier.max(1.0),
+        InterpolationMode::Adaptive { target_fps } => 1.0 / target_fps,
+    };
+    if slot.is_finite() && slot > 0.0 { slot.min(dt) } else { dt }
+}
+
+/// `Ok(Err(reason))` = this output is dropped (no Present); `reason` is the telemetry drop reason.
 fn prepare_output(sc: &OverlaySwapChain, pacer: &HybridPacer, timeline: &mut OutputTimeline, reporter: &SessionReporter,
     source_id: i64, source_time: f64, alpha: f32, interval: f64, work_hint_sec: f64,
     producer: &CaptureProducer, source_interval: f64, latency_ready: &mut bool,
-    mut trace: Option<&mut OutputTrace>) -> Result<Option<ScheduledOutput>, GpuError> {
+    mut trace: Option<&mut OutputTrace>) -> Result<Result<ScheduledOutput, &'static str>, GpuError> {
     let available = pacer.now_sec();
     let ready = available + work_hint_sec.max(0.0);
     let previous_expired = timeline.expired_slots;
@@ -1404,11 +1443,9 @@ fn prepare_output(sc: &OverlaySwapChain, pacer: &HybridPacer, timeline: &mut Out
         if let Some(trace) = trace {
             trace.event("schedule_rejected", pacer.now_sec(), format_args!("source={source_id} alpha={alpha:.6}"));
         }
-        return Ok(None);
+        return Ok(Err("ScheduleRejected"));
     };
-    let source_expiry = || {
-        producer.has_fresh_frame().then_some(source_time + 1.5 * source_interval)
-    };
+    let source_expiry = || source_expiry_for(alpha, producer.has_fresh_frame(), source_time, source_interval);
     let wait_start = pacer.now_sec();
     let already_ready = *latency_ready;
     let waited = if already_ready {
@@ -1433,7 +1470,7 @@ fn prepare_output(sc: &OverlaySwapChain, pacer: &HybridPacer, timeline: &mut Out
             *latency_ready = rejection.is_some();
             rejection
         }
-        Ok(FrameLatencyWait::Timeout) => Some("LatencyBackpressure"),
+        Ok(FrameLatencyWait::Timeout) => Some(timeout_drop_reason(wait_end, source_expiry())),
         Ok(FrameLatencyWait::Failed(code)) => {
             return Err(GpuError::Dxgi(format!("frame latency wait failed: Win32 {code}")));
         }
@@ -1466,14 +1503,15 @@ fn prepare_output(sc: &OverlaySwapChain, pacer: &HybridPacer, timeline: &mut Out
                 "source={source_id} alpha={alpha:.6} reason={reason}",
             ));
         }
-        return Ok(None);
+        return Ok(Err(reason));
     }
     if skipped > 0 {
         t.last_output_drop_reason = "ExpiredDeadline".into();
     }
-    Ok(Some(ticket))
+    Ok(Ok(ticket))
 }
 
+mod gpu_budget;
 mod stats_hud;
 
 fn draw_and_present(
@@ -1583,7 +1621,7 @@ fn draw_and_present(
     pacer.wait_until_sec(ticket.deadline);
 
     let present_start = pacer.now_sec();
-    let outcome = sc.present_outcome(profile.sync_mode).map_err(|error| match error {
+    let outcome = sc.present_outcome_ex(profile.sync_mode, profile.gsync_support).map_err(|error| match error {
         GpuError::DeviceLost(_) => unsafe { ctx.device.GetDeviceRemovedReason() }
             .err()
             .map_or(error, |reason| GpuError::DeviceLost(reason.to_string())),
@@ -1597,7 +1635,7 @@ fn draw_and_present(
             Err(_) => "error",
         };
         let (requested_sync, requested_flags) =
-            flowscale_gpu::OverlaySwapChain::present_params(profile.sync_mode, sc.tearing_supported());
+            flowscale_gpu::OverlaySwapChain::present_params_ex(profile.sync_mode, sc.tearing_supported(), profile.gsync_support);
         trace.event("present", present_end, format_args!(
             "output={} source={} render_start={:.9} upscale_start={:.9} overlay_start={:.9} overlay_draw_start={:.9} uav_release_start={:.9} flush_start={:.9} pace_start={:.9} start={present_start:.9} requested_sync={requested_sync} requested_flags={} tearing_supported={} result={result}",
             ticket.output_id, ticket.source_id, render_start.unwrap_or_default(),
@@ -2442,7 +2480,7 @@ fn render_loop(
     let mut search_radius = search_radius_for_fg_size(profile.frame_generation_size);
     let mut previous: Option<(ID3D11ShaderResourceView, ID3D11Texture2D, bool)> = None;
     let mut scrgb_pool = ScRgbPool::default();
-    let mut resources = None;
+    let mut resources: Option<(Vec<_>, Option<InterpRingPool>)> = None;
     let mut input_size = (0, 0);
     let mut fg_work = FgWorkEstimate {
         motion_ms: 1.0,
@@ -2450,6 +2488,8 @@ fn render_loop(
         upscale_ms: 0.5,
     };
     let mut budget = FgBudgetGuard::new(budget_max_level(ctx.caps.dedicated_vram_mb));
+    // Absolute 3 ms GPU budget on every adapter; when disabled the legacy iGPU-only ladder runs.
+    let mut adaptive = gpu_budget::AdaptiveGpuBudgetGuard::new(profile.adaptive_gpu_budget);
     let mut timeline = {
         let t = reporter.telemetry.lock().unwrap();
         OutputTimeline::continuing_from(t.output_id,t.expired_output_slots)
@@ -2499,6 +2539,12 @@ fn render_loop(
                     flow_scale_pct = next_flow_pct;
                     if let Some(tex) = invalidate_render_resources(&mut resources, &mut previous).and_then(|(_, tex, _)| scrgb_pool.reclaim(tex)) { producer.recycle_texture(tex); }
                     tracker.break_capture_sequence(); sched.reset_phase(); timeline.reset();
+                }
+                if next_profile.adaptive_gpu_budget != adaptive.enabled {
+                    // Both ladders restart at level 0: a held level measured the other guard's workload.
+                    adaptive = gpu_budget::AdaptiveGpuBudgetGuard::new(next_profile.adaptive_gpu_budget);
+                    budget = FgBudgetGuard::new(budget_max_level(ctx.caps.dedicated_vram_mb));
+                    reporter.telemetry.lock().unwrap().fg_budget_reason.clear();
                 }
                 if next_config.fps_counter != config.fps_counter {
                     fps_overlay = FpsOverlay::from_config(&next_config.fps_counter).ok();
@@ -2659,6 +2705,11 @@ fn render_loop(
                     sc.resize(width, height).map_err(|e| e.to_string())?;
                     (out_w, out_h) = (width, height);
                     back_buffer_needs_frame = true;
+                    // Swapchain bytes changed: re-plan the ring under the same VRAM ceiling.
+                    if let Some((_, Some(ring))) = resources.as_mut() {
+                        let plan = VramPoolBudget::for_adapter(ctx.caps.dedicated_vram_mb, input_size.0, input_size.1, out_w, out_h, profile.hdr_support);
+                        ring.reconcile(&ctx, plan.ring_slots).map_err(|e| e.to_string())?;
+                    }
                 }
                 overlay.set_bounds(new_output).map_err(|e| e.to_string())?;
                 output_rect = new_output;
@@ -2913,7 +2964,10 @@ fn render_loop(
             let size = (captured_frame.width, captured_frame.height);
             if size != input_size || resources.is_none() {
                 let interpolation = fg_requested
-                    .then(|| ctx.create_rw_texture(size.0, size.1, internal_format))
+                    .then(|| {
+                        let plan = VramPoolBudget::for_adapter(ctx.caps.dedicated_vram_mb, size.0, size.1, out_w, out_h, profile.hdr_support);
+                        InterpRingPool::new(&ctx, size.0, size.1, internal_format, plan.ring_slots)
+                    })
                     .transpose()
                     .map_err(|e| e.to_string())?;
                 resources = Some((Vec::new(), interpolation));
@@ -2928,18 +2982,9 @@ fn render_loop(
             }
             // Slot zero is active, including on held-frame redraws. Motion is rebuilt per frame pair.
             let (pipelines, _) = resources.as_mut().unwrap();
-            let pct = budget_flow_pct(flow_scale_pct, budget.level());
-            match pipelines.iter().position(|(cached_pct, _)| *cached_pct == pct) {
-                Some(0) => {}
-                Some(index) => pipelines.swap(0, index),
-                None => {
-                    let pipeline = ComputePipeline::new_with_flow_scale(&ctx, size.0, size.1, pct)
-                        .map_err(|e| e.to_string())?;
-                    let index = pipelines.len();
-                    pipelines.push((pct, pipeline));
-                    pipelines.swap(0, index);
-                }
-            }
+            let pct = if adaptive.enabled { adaptive.flow_pct(flow_scale_pct) } else { budget_flow_pct(flow_scale_pct, budget.level()) };
+            activate_cached_pipeline(pipelines, pct, || ComputePipeline::new_with_flow_scale(&ctx, size.0, size.1, pct))
+                .map_err(|e| e.to_string())?;
             let prev_captured_at = tracker.last_timestamp_sec();
             let tracked_dt = tracker.average_frametime_sec();
             let cadence_ok = tracker.record_superseded_timestamp(captured_at, superseded_count);
@@ -3046,7 +3091,7 @@ fn render_loop(
 
         let mut submitted = false;
         if generate {
-            let (_, interp_srv, interp_uav) = interpolation.as_ref().unwrap();
+            let ring = interpolation.as_ref().unwrap();
             let (prev, _, _) = previous.as_ref().unwrap();
             let schedule_dt = match interp_mode {
                 InterpolationMode::Fixed { .. }
@@ -3056,14 +3101,21 @@ fn render_loop(
                 }
                 InterpolationMode::Fixed { .. } | InterpolationMode::Adaptive { .. } => dt,
             };
-            sched.set_passthrough(budget.is_passthrough());
+            sched.set_passthrough(if adaptive.enabled { adaptive.is_passthrough() } else { budget.is_passthrough() });
             let steps = sched.plan_interval(schedule_dt);
             let mut motion_ready = false;
             if let Some(first) = steps.first() {
-                let prev_level = budget.level();
-                let interval = budget_interval(first.output_dt_sec, capture_dt, schedule_dt);
-                let level = budget.update(pacer.now_sec(), fg_work.seconds_for(true, true), interval);                if level != prev_level {
-                    let reason = budget_reason(level);
+                let reason = if adaptive.enabled {
+                    let prev_level = adaptive.level();
+                    (adaptive.update(pacer.now_sec(), pipeline.last_gpu_timing_sample()) != prev_level)
+                        .then(|| adaptive.reason())
+                } else {
+                    let prev_level = budget.level();
+                    let interval = budget_interval(first.output_dt_sec, capture_dt, schedule_dt);
+                    let level = budget.update(pacer.now_sec(), fg_work.seconds_for(true, true), interval);
+                    (level != prev_level).then(|| budget_reason(level))
+                };
+                if let Some(reason) = reason {
                     eprintln!("{reason}");
                     reporter.telemetry.lock().unwrap().fg_budget_reason = reason.into();
                 }
@@ -3080,9 +3132,15 @@ fn render_loop(
                 } else {
                     0.0
                 };
+            // Set once an interpolant of this source expires: its later interpolants are skipped
+            // without scheduling (no cascade of drops); the real frame is still delivered.
+            let mut source_stale = false;
             for step in &steps {
                 if stop_flag.load(Ordering::Relaxed) {
                     break;
+                }
+                if source_stale && step.is_interpolated {
+                    continue;
                 }
                 pump_window_messages();
                 let mid_state = watcher.snapshot();
@@ -3094,7 +3152,11 @@ fn render_loop(
                     fg_work.observe(sample);
                 }
                 let needs_motion = step.is_interpolated && !motion_ready;
-                let eff_radius = budget_search_radius(search_radius, budget.level());
+                let eff_radius = if adaptive.enabled {
+                    adaptive.search_radius(search_radius)
+                } else {
+                    budget_search_radius(search_radius, budget.level())
+                };
                 let plane_mode = PlaneMode::for_live_radius(eff_radius);
                 // Motion only touches offscreen resources; overlap it with the swapchain-capacity wait.
                 if needs_motion && config.rendering.flush {
@@ -3103,10 +3165,16 @@ fn render_loop(
                     unsafe { ctx.context.Flush(); }
                 }
                 let hint = fg_work.seconds_for(step.is_interpolated, needs_motion);
-                let Some(ticket) = prepare_output(
+                let ticket = match prepare_output(
                     &sc, &pacer, &mut timeline, reporter, source_id, source_time, step.alpha,
                     step.output_dt_sec, hint, &producer, dt, &mut latency_ready, output_trace.as_mut(),
-                ).map_err(|e| e.to_string())? else { continue; };
+                ).map_err(|e| e.to_string())? {
+                    Ok(ticket) => ticket,
+                    Err(reason) => {
+                        source_stale |= reason == "SupersededExpiredSource";
+                        continue;
+                    }
+                };
                 let fg_start = output_trace.as_ref().map(|_| pacer.now_sec());
                 if needs_motion && !motion_ready {
                     pipeline.dispatch_motion_est_ex(&ctx,prev,src,in_w,in_h,eff_radius,plane_mode).map_err(|e|e.to_string())?;
@@ -3114,8 +3182,9 @@ fn render_loop(
                 }
                 let interp_start = output_trace.as_ref().map(|_| pacer.now_sec());
                 let srv = if step.is_interpolated {
+                    let (interp_srv, interp_uav) = ring.next_slot();
                     pipeline
-                        .dispatch_frame_interp_ex(
+                        .dispatch_frame_interp_with_options(
                             &ctx,
                             prev,
                             src,
@@ -3124,6 +3193,7 @@ fn render_loop(
                             in_h,
                             step.alpha,
                             ui_threshold,
+                            profile.smooth_fast_turns,
                         )
                         .map_err(|e| e.to_string())?;
                     interp_srv
@@ -3181,9 +3251,10 @@ fn render_loop(
             let hint = pipeline.last_gpu_timings().map_or(0.001, |(_,_,u)| f64::from(u)/1000.0);
             let ticket = prepare_output(
                 &sc, &pacer, &mut timeline, reporter, source_id,
-                tracker.last_timestamp_sec().unwrap_or(0.0), 1.0, dt, hint,
+                tracker.last_timestamp_sec().unwrap_or(0.0), 1.0,
+                fallback_output_interval(fg_requested, interp_mode, dt), hint,
                 &producer, dt, &mut latency_ready, output_trace.as_mut(),
-            ).map_err(|e| e.to_string())?;
+            ).map_err(|e| e.to_string())?.ok();
             if let Some((presented_at, present_ms)) = ticket.map(|ticket|present(src,presented_fps,ticket,output_trace.as_mut())).transpose()?.flatten() {
             submitted = true;
             if fg_requested {
@@ -3505,6 +3576,14 @@ mod tests {
         });
         assert_eq!(waited, Ok(FrameLatencyWait::Timeout));
         assert_eq!(calls.into_inner(), vec![10]);
+        // That timeout is a stale source (triggers the burst shortcut), not backpressure.
+        assert_eq!(timeout_drop_reason(clock.get(), source_expiry.get()), "SupersededExpiredSource");
+        assert_eq!(timeout_drop_reason(0.004, Some(0.005)), "LatencyBackpressure", "not yet expired");
+        // Real frames never expire, so their timeout stays backpressure and the frame is not skipped.
+        let real = source_expiry_for(1.0, true, 0.0, 0.010);
+        assert_eq!(timeout_drop_reason(1.0, real), "LatencyBackpressure");
+        let interp = source_expiry_for(0.5, true, 0.0, 0.010);
+        assert_eq!(timeout_drop_reason(0.020, interp), "SupersededExpiredSource");
     }
 
     #[test]
@@ -3667,6 +3746,60 @@ mod tests {
         // A stall (pacing slower than the average) keeps the planned slot.
         assert!((budget_interval(0.05, cadence, 0.1) - 0.05).abs() < 1e-12);
         assert_eq!(budget_interval(0.01, 0.0, 0.0), 0.01);
+    }
+
+    #[test]
+    fn real_frames_never_expire_and_interpolants_get_two_source_intervals() {
+        let (captured, src_dt) = (10.0, 1.0 / 60.0);
+        for alpha in [0.999, 1.0] {
+            assert_eq!(source_expiry_for(alpha, true, captured, src_dt), None, "real frame alpha {alpha}");
+        }
+        assert_eq!(source_expiry_for(0.5, false, captured, src_dt), None, "no newer capture waiting");
+        let expiry = source_expiry_for(0.5, true, captured, src_dt);
+        assert_eq!(expiry, Some(captured + 2.0 * src_dt));
+        let out_dt = 1.0 / 144.0;
+        // A 3-step WGC burst finishing at 1.9 source intervals is still admitted ...
+        assert!(admission_wait_budget(captured + 1.9 * src_dt, captured + 1.9 * src_dt, out_dt, expiry).is_ok());
+        // ... (the old 1.5x expiry rejected it) and a genuinely stale one is not.
+        assert_eq!(
+            admission_wait_budget(captured + 1.9 * src_dt, captured + 1.9 * src_dt, out_dt, Some(captured + 1.5 * src_dt)),
+            Err("SupersededExpiredSource"),
+        );
+        assert_eq!(admission_wait_budget(captured + 2.0 * src_dt, captured + 2.0 * src_dt, out_dt, expiry), Err("SupersededExpiredSource"));
+        // A real frame of the same stale source is still admitted.
+        assert!(admission_wait_budget(captured + 2.5 * src_dt, captured + 2.5 * src_dt, out_dt, source_expiry_for(1.0, true, captured, src_dt)).is_ok());
+    }
+
+    #[test]
+    fn skipped_fg_pair_costs_one_output_slot_not_a_source_interval() {
+        let dt = 1.0 / 60.0;
+        let fixed = |m| InterpolationMode::Fixed { multiplier: m };
+        assert_eq!(fallback_output_interval(false, fixed(2.0), dt), dt, "FG off keeps the source cadence");
+        assert!((fallback_output_interval(true, fixed(2.0), dt) - dt / 2.0).abs() < 1e-12);
+        assert!((fallback_output_interval(true, InterpolationMode::Adaptive { target_fps: 144.0 }, dt) - 1.0 / 144.0).abs() < 1e-12);
+        // Clamped to <= dt, and degenerate modes fall back to dt.
+        assert_eq!(fallback_output_interval(true, InterpolationMode::Adaptive { target_fps: 30.0 }, dt), dt);
+        assert_eq!(fallback_output_interval(true, fixed(0.5), dt), dt);
+        assert_eq!(fallback_output_interval(true, InterpolationMode::Adaptive { target_fps: 0.0 }, dt), dt);
+        assert_eq!(fallback_output_interval(true, fixed(f64::NAN), dt), dt);
+    }
+
+    #[test]
+    fn pipeline_cache_keeps_only_active_and_previous() {
+        let mut cache: Vec<(i32, u32)> = Vec::new();
+        let built = std::cell::Cell::new(0);
+        let activate = |cache: &mut Vec<(i32, u32)>, pct| {
+            activate_cached_pipeline(cache, pct, || -> Result<u32, ()> { built.set(built.get() + 1); Ok(built.get()) }).unwrap();
+        };
+        for pct in [100, 75, 50, 35, 50] {
+            activate(&mut cache, pct);
+        }
+        assert_eq!(cache.iter().map(|(p, _)| *p).collect::<Vec<_>>(), [50, 35], "active + previous only");
+        assert_eq!(built.get(), 4, "switching back to the previous level reuses its pipeline");
+        activate(&mut cache, 50);
+        assert_eq!((cache.len(), cache[0].0, built.get()), (2, 50, 4));
+        assert_eq!(activate_cached_pipeline(&mut cache, 25, || Err("oom")), Err("oom"));
+        assert_eq!(cache.iter().map(|(p, _)| *p).collect::<Vec<_>>(), [50, 35], "failed build leaves the cache intact");
     }
 
     #[test]

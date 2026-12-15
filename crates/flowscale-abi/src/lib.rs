@@ -330,6 +330,10 @@ pub struct ScalingProfile {
     pub queue_target: i32,
     pub draw_fps: bool,
     pub draw_stats_overlay: bool,
+    #[serde(default = "default_true")]
+    pub smooth_fast_turns: bool,
+    #[serde(default = "default_true")]
+    pub adaptive_gpu_budget: bool,
     pub gpu_id: i32,
     pub display_id: i32,
     pub capture_offset_left: i32,
@@ -370,6 +374,8 @@ impl Default for ScalingProfile {
             queue_target: 1,
             draw_fps: true,
             draw_stats_overlay: false,
+            smooth_fast_turns: true,
+            adaptive_gpu_budget: true,
             gpu_id: -1,
             display_id: -1,
             capture_offset_left: 0,
@@ -381,6 +387,10 @@ impl Default for ScalingProfile {
             setup_phase: 0,
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn clamp_finite_f32(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
@@ -482,6 +492,8 @@ impl ScalingProfile {
             queue_target: queue_target.clamp(0, 2),
             draw_fps: draw_fps != 0,
             draw_stats_overlay: false,
+            smooth_fast_turns: true,
+            adaptive_gpu_budget: true,
             gpu_id: gpu_id.max(-1),
             display_id: display_id.max(-1),
             capture_offset_left: capture_offset_left.max(0),

@@ -213,7 +213,8 @@ void main(uint lane : SV_GroupIndex)
                 Model[uint2(0, 0)] = float4(FinalRoll, FinalShift, 2.0f);
             else
             {
-                Model[uint2(0, 0)] = float4(fitRatio, FinalShift, 3.0f);
+                Model[uint2(0, 0)] = float4(FinalRoll, FinalShift, 3.0f);
+                Model[uint2(5, 0)] = float4(Model[uint2(5, 0)].xyz, fitRatio);
                 RescueNeeded = 1u;
             }
         }
@@ -223,7 +224,13 @@ void main(uint lane : SV_GroupIndex)
         // 2 stores roll in x and yaw/vertical shift in yz. 3 selects a sharp source when
         // the coarse turn is distinct but the refined alignment is still poor.
         float fitRatio = YawError / Still;
-        Model[uint2(0, 0)] = float4(fitRatio < 0.45f ? FinalRoll : fitRatio, FinalShift, fitRatio < 0.45f ? 2.0f : 3.0f);
+        if (fitRatio < 0.45f)
+            Model[uint2(0, 0)] = float4(FinalRoll, FinalShift, 2.0f);
+        else
+        {
+            Model[uint2(0, 0)] = float4(FinalRoll, FinalShift, 3.0f);
+            Model[uint2(5, 0)] = float4(Model[uint2(5, 0)].xyz, fitRatio);
+        }
 #endif
     }
 #ifdef FLOWSCALE_FAST_YAW

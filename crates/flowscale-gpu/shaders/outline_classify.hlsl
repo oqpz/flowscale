@@ -1,60 +1,39 @@
-// One group per 16x16 source tile; each bit marks a possible directed arrival.
-cbuffer InterpParams : register(b0)
-{
-    uint2 FrameSize;
-};
-
+// For each row/column of a tile, pack possible arrivals by direction and pixel parity.
+cbuffer InterpParams : register(b0) { uint2 FrameSize; };
 Texture2D<float4> PrevFrame : register(t0);
 Texture2D<float4> CurrFrame : register(t1);
-RWTexture2D<uint> TileFlags : register(u0);
+RWTexture2D<uint2> Edges : register(u0);
+groupshared float2 Luma[400];
+groupshared uint Rows[32], Cols[32];
 
-groupshared float2 Luma[400]; // 16x16 plus a two-pixel halo
-groupshared uint Flags;
+uint Arrival(float2 to, float2 from)
+{
+    float2 d = to - from;
+    return d.x * d.y > 0.0f && min(abs(d.x), abs(d.y)) > 0.08f;
+}
 
 [numthreads(16, 16, 1)]
 void main(uint3 tile : SV_GroupID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex)
 {
+    if (lane < 32) { Rows[lane] = 0; Cols[lane] = 0; }
     const float3 weights = float3(0.2126f, 0.7152f, 0.0722f);
-    const int2 origin = int2(tile.xy * 16u);
-    const int2 lastPixel = int2(FrameSize) - int2(1, 1);
-    if (lane == 0u)
+    // Padded coordinates include the partial clamped steps at -1 and FrameSize.
+    for (uint i = lane; i < 400; i += 256)
     {
-        // Keep both axis bits on each border: a clamped walk can take a partial step.
-        uint2 lastTile = (FrameSize - 1u) / 16u;
-        Flags = (tile.x == 0u || tile.x == lastTile.x ? 3u : 0u)
-              | (tile.y == 0u || tile.y == lastTile.y ? 12u : 0u);
-    }
-    for (uint i = lane; i < 400u; i += 256u)
-    {
-        int2 pixel = clamp(origin + int2(int(i % 20u), int(i / 20u)) - int2(2, 2),
-                           int2(0, 0), lastPixel);
-        Luma[i] = float2(dot(PrevFrame.Load(int3(pixel, 0)).rgb, weights),
-                         dot(CurrFrame.Load(int3(pixel, 0)).rgb, weights));
+        int2 p = clamp(int2(tile.xy * 16 + uint2(i % 20, i / 20)) - 3, 0, int2(FrameSize) - 1);
+        Luma[i] = float2(dot(PrevFrame.Load(int3(p,0)).rgb, weights), dot(CurrFrame.Load(int3(p,0)).rgb, weights));
     }
     GroupMemoryBarrierWithGroupSync();
-
-    if (all(tile.xy * 16u + local.xy < FrameSize))
+    uint at = (local.y + 2) * 20 + local.x + 2;
+    float2 to = Luma[at];
+    if (abs(to.x - to.y) < 0.02f)
     {
-        int centre = int((local.y + 2u) * 20u + local.x + 2u);
-        float2 arrival = Luma[centre];
-        // Bound Load vs. LinearClamp at an axial walk tap for the eligible UNORM8 inputs.
-        const float uncertainty = 2.0f * 0.03f;
-        if (abs(arrival.x - arrival.y) <= 0.02f + uncertainty)
-        {
-            // Bits, in walk order: +X, -X, +Y, -Y. Offsets go back to the departure.
-            const int offsets[4] = { -2, 2, -40, 40 };
-            uint bits = 0u;
-            [unroll] for (int d = 0; d < 4; ++d)
-            {
-                float2 gradient = arrival - Luma[centre + offsets[d]];
-                if (all(gradient >= 0.08f - uncertainty) || all(gradient <= -0.08f + uncertainty))
-                    bits |= 1u << uint(d);
-            }
-            if (bits != 0u)
-                InterlockedOr(Flags, bits);
-        }
+        uint x = Arrival(to, Luma[at-2]) | (Arrival(to, Luma[at+2]) << 8);
+        uint y = Arrival(to, Luma[at-40]) | (Arrival(to, Luma[at+40]) << 8);
+        if (x) InterlockedOr(Rows[local.y * 2 + (local.x & 1)], x << (local.x / 2));
+        if (y) InterlockedOr(Cols[local.x * 2 + (local.y & 1)], y << (local.y / 2));
     }
     GroupMemoryBarrierWithGroupSync();
-    if (lane == 0u)
-        TileFlags[tile.xy] = Flags;
+    if (lane < 32)
+        Edges[uint2(tile.x * 32 + lane, tile.y)] = uint2(Rows[lane], Cols[lane]);
 }

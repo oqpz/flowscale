@@ -49,7 +49,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_FORMAT,
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIAdapter3, IDXGIDevice3, IDXGIFactory1,
@@ -132,6 +132,7 @@ pub const MOTION_SMOOTH_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/
 const OUTLINE_CLASSIFY_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/outline_classify.cso"));
 const OUTLINE_REACH_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/outline_reach.cso"));
 pub const FRAME_INTERP_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/frame_interp.cso"));
+const FRAME_INTERP_FALLBACK_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/frame_interp_fallback.cso"));
 const FRAME_INTERP_PROJECT_FLOW_DXBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/frame_interp_project_flow.cso"));
 pub const SDR_TO_SCRGB_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sdr_to_scrgb.cso"));
@@ -1975,6 +1976,7 @@ pub struct ComputePipeline {
     coherence_cb: ID3D11Buffer,
     global_motion: GlobalMotion,
     dense_guide: Option<DenseFlowGuide>,
+    cs_frame_interp_fallback: ID3D11ComputeShader,
     cs_frame_interp: ID3D11ComputeShader,
     cs_project_flow: ID3D11ComputeShader,
     cs_outline_classify: ID3D11ComputeShader,
@@ -2215,12 +2217,11 @@ impl ComputePipeline {
             model_uav,
         };
 
-        let tiles_x = width.div_ceil(16);
-        let tiles_y = height.div_ceil(16);
-        let (_, outline_flags_srv, outline_flags_uav) =
-            ctx.create_rw_texture(tiles_x, tiles_y, DXGI_FORMAT_R32_UINT)?;
-        let (_, outline_mask_srv, outline_mask_uav) =
-            ctx.create_rw_texture(tiles_x, tiles_y, DXGI_FORMAT_R32_UINT)?;
+        // Per 16x16 tile of the 1 px padded frame: 32 words of StaticOutline walk-arrival bits per axis.
+        let tiles_x = (width.min(4096) + 2).div_ceil(16);
+        let tiles_y = (height.min(4096) + 2).div_ceil(16);
+        let (_, outline_flags_srv, outline_flags_uav) = ctx.create_rw_texture(tiles_x * 32, tiles_y, DXGI_FORMAT_R32G32_UINT)?;
+        let (_, outline_mask_srv, outline_mask_uav) = ctx.create_rw_texture(tiles_x * 32, tiles_y, DXGI_FORMAT_R32G32B32A32_UINT)?;
 
         Ok(Self {
             cs_nearest: ctx.create_compute_shader(NEAREST_DXBC)?,
@@ -2244,6 +2245,7 @@ impl ComputePipeline {
             coherence_cb: ctx.create_constant_buffer::<CoherenceParams>()?,
             global_motion,
             dense_guide,
+            cs_frame_interp_fallback: ctx.create_compute_shader(FRAME_INTERP_FALLBACK_DXBC)?,
             cs_frame_interp: ctx.create_compute_shader(FRAME_INTERP_DXBC)?,
             cs_project_flow: ctx.create_compute_shader(FRAME_INTERP_PROJECT_FLOW_DXBC)?,
             cs_outline_classify: ctx.create_compute_shader(OUTLINE_CLASSIFY_DXBC)?,
@@ -2962,7 +2964,7 @@ impl ComputePipeline {
         let alpha = alpha.clamp(0.0, 1.0);
         let use_outline_mask = ui_threshold > 0.0
             && 0.0 < alpha && alpha < 1.0
-            // The classifier's luma bound assumes at most 4096 texels on either axis.
+            // Sample == Load at the outline walk taps is verified for UNORM8 up to 4096 texels per axis.
             && (1..=4096).contains(&w)
             && (1..=4096).contains(&h)
             && [w, h] == self.outline_frame_size
@@ -3002,8 +3004,8 @@ impl ComputePipeline {
                 height: h,
             });
             if outline_key.is_some() && *self.outline_cache.lock().unwrap() != outline_key {
-                let tiles_x = w.div_ceil(16);
-                let tiles_y = h.div_ceil(16);
+                let tiles_x = (w + 2).div_ceil(16);
+                let tiles_y = (h + 2).div_ceil(16);
                 ctx.context.CSSetShader(&self.cs_outline_classify, None);
                 ctx.context.CSSetShaderResources(0, Some(&[Some(prev_srv.clone()), Some(curr_srv.clone())]));
                 ctx.context.CSSetUnorderedAccessViews(0, 1, Some(&Some(self.outline_flags_uav.clone())), None);
@@ -3013,7 +3015,7 @@ impl ComputePipeline {
                 ctx.context.CSSetShader(&self.cs_outline_reach, None);
                 ctx.context.CSSetShaderResources(0, Some(&[Some(self.outline_flags_srv.clone()), None]));
                 ctx.context.CSSetUnorderedAccessViews(0, 1, Some(&Some(self.outline_mask_uav.clone())), None);
-                self.dispatch_fg(ctx, tiles_x.div_ceil(8), tiles_y.div_ceil(8));
+                self.dispatch_fg(ctx, tiles_x, tiles_y.div_ceil(4));
                 ctx.context.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
                 ctx.context.CSSetShaderResources(0, Some(&[None]));
                 *self.outline_cache.lock().unwrap() = outline_key;
@@ -3038,7 +3040,7 @@ impl ComputePipeline {
                 ctx.context.CSSetShaderResources(4, Some(&[Some(srv.clone())]));
                 ctx.context.CSSetConstantBuffers(0, Some(&[Some(self.interp_cb.clone())]));
             }
-            ctx.context.CSSetShader(&self.cs_frame_interp, None);
+            ctx.context.CSSetShader(if use_outline_mask { &self.cs_frame_interp } else { &self.cs_frame_interp_fallback }, None);
             // Global layer model (zeroed when the last motion pass did not fit one).
             ctx.context.CSSetShaderResources(5, Some(&[
                 Some(self.global_motion.model_srv.clone()),
@@ -3180,6 +3182,7 @@ mod tests {
             ("outline_classify", OUTLINE_CLASSIFY_DXBC),
             ("outline_reach", OUTLINE_REACH_DXBC),
             ("frame_interp", FRAME_INTERP_DXBC),
+            ("frame_interp_fallback", FRAME_INTERP_FALLBACK_DXBC),
             ("frame_interp_project_flow", FRAME_INTERP_PROJECT_FLOW_DXBC),
             ("overlay_blend", OVERLAY_BLEND_DXBC),
             ("global_motion_plane_fit_fast", GLOBAL_MOTION_PLANE_FIT_FAST_DXBC),

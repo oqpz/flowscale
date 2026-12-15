@@ -14,7 +14,7 @@ Texture2D<float2> MotionVectors : register(t2);
 Texture2D<float> OcclusionMask : register(t3);
 Texture2D<uint> ProjectedFlow : register(t4);
 Texture2D<float4> GlobalModel : register(t5); // texel 0 w=3 selects a sharp source; texel 1 stores the scroll layer
-Texture2D<uint> OutlineMask : register(t6);
+Texture2D<uint4> OutlineMask : register(t6); // StaticOutline's axial walks, exact (outline_classify/reach)
 RWTexture2D<uint> Projection : register(u1);
 RWTexture2D<float4> OutputFrame : register(u0);
 SamplerState LinearClamp : register(s0);
@@ -194,16 +194,50 @@ float StaticEdge(float2 uv, float p0, float c0, float2 texel, float2 stepPx, int
     return found;
 }
 
+#ifndef OUTLINE_AXIAL_FALLBACK
+float RayMax(int2 p, int2 step, int first, uint bits, float limit)
+{
+    const float3 weights = float3(0.2126f, 0.7152f, 0.0722f);
+    float best = 0.0f;
+    [loop] while (bits && best < limit)
+    {
+        int2 at = p + (first + int(firstbitlow(bits))) * abs(step);
+        int2 from = clamp(at - step, 0, int2(FrameSize) - 1);
+        at = clamp(at, 0, int2(FrameSize) - 1);
+        float gp = dot(PrevFrame.Load(int3(at, 0)).rgb, weights) - dot(PrevFrame.Load(int3(from, 0)).rgb, weights);
+        float gc = dot(CurrFrame.Load(int3(at, 0)).rgb, weights) - dot(CurrFrame.Load(int3(from, 0)).rgb, weights);
+        best = max(best, smoothstep(0.08f, 0.19f, min(abs(gp), abs(gc))));
+        bits &= bits - 1u;
+    }
+    return best;
+}
+
+float AxialEnclosure(uint2 p)
+{
+    uint2 padded = p + 1u, local = padded % 16u, tile = padded / 16u;
+    uint2 at = uint2(tile.x * 32, tile.y);
+    uint2 x = OutlineMask.Load(int3(at + uint2(local.y * 2 + (local.x & 1), 0), 0)).xy;
+    uint2 y = OutlineMask.Load(int3(at + uint2(local.x * 2 + (local.y & 1), 0), 0)).zw;
+    x = (x >> (local.x / 2 + uint2(1,0))) & 0xffffff;
+    y = (y >> (local.y / 2 + uint2(1,0))) & 0xffffff;
+    if (!all(uint4(x, y))) return 0.0f;
+    float v = RayMax(p, int2(2,0), 1, x.x, 1.0f);
+    v = min(v, RayMax(p, int2(-2,0), -24, x.y, v));
+    v = min(v, RayMax(p, int2(0,2), 1, y.x, v));
+    return min(v, RayMax(p, int2(0,-2), -24, y.y, v));
+}
+#endif
+
 // 1 when a stationary edge lies within 48 px in all four axis directions: the pixel is inside a
 // screen-fixed outline (a translucent HUD box), not beside a line. Unless `anyLeg`, one of the warp legs
 // (px from the pixel) must also reach a stationary edge first: content scrolling inside a panel keeps
 // its warp, and most moving pixels stop after the short leg walks.
-float StaticOutline(float2 uv, float2 texel, bool anyLeg, float2 legA, float2 legB)
+float StaticOutline(float2 uv, float2 texel, bool anyLeg, float2 legA, float2 legB, float axial)
 {
     const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
+    float enclosed = axial;
     float p0 = dot(PrevFrame.SampleLevel(LinearClamp, uv, 0).rgb, luma);
     float c0 = dot(CurrFrame.SampleLevel(LinearClamp, uv, 0).rgb, luma);
-    float enclosed = 1.0f;
     [branch] if (!anyLeg)
     {
         // Legs are only tested against 0.5: stop as soon as a walk exceeds it (limit = next float above 0.5).
@@ -213,11 +247,13 @@ float StaticOutline(float2 uv, float2 texel, bool anyLeg, float2 legA, float2 le
         float leaves = StaticEdge(uv, p0, c0, texel, legA * (2.0f / max(lenA, 1e-3f)), min(int(ceil(lenA * 0.5f)), 24), AboveHalf);
         if (leaves <= 0.5f)
             leaves = StaticEdge(uv, p0, c0, texel, legB * (2.0f / max(lenB, 1e-3f)), min(int(ceil(lenB * 0.5f)), 24), AboveHalf);
-        enclosed = leaves > 0.5f ? 1.0f : 0.0f;
+        enclosed = leaves > 0.5f ? enclosed : 0.0f;
     }
+#ifdef OUTLINE_AXIAL_FALLBACK
     const float2 dirs[4] = { float2(2, 0), float2(-2, 0), float2(0, 2), float2(0, -2) };
     [loop] for (int d = 0; d < 4 && enclosed > 0.0f; ++d)
         enclosed = min(enclosed, StaticEdge(uv, p0, c0, texel, dirs[d], 24, enclosed));
+#endif
     return enclosed;
 }
 
@@ -344,7 +380,7 @@ void main(uint3 tid : SV_DispatchThreadID)
     // 1-step forward advection check along Prev(p)->Curr(p+mv) at motion boundaries.
     float2 uvAdv = saturate(uv - Alpha * mv);
     int2 advFlow = clamp(int2(round(uvAdv * float2(flowSize) - 0.5f)), int2(0, 0), maxFlow);
-    float2 mvAdv = MotionVectors.Load(int3(advFlow, 0));
+    float2 mvAdv = all(advFlow == nearestFlow) ? mvNearest : MotionVectors.Load(int3(advFlow, 0));
     float2 advDelta = mvAdv - mvPx;
     float supportError = length(advDelta);
     [branch]
@@ -521,15 +557,16 @@ void main(uint3 tid : SV_DispatchThreadID)
         }
         float2 thirdMv = 0.0f;
         uint thirdVotes = 0u;
-        [unroll] for (int c = 0; c < 9; ++c)
+        [loop] for (uint c = 0; c < 9; ++c)
         {
-            // No `continue`: it kept fxc from resolving cells[c] statically (an indexable temp).
-            if (!(cells[c].x >= 1e6f || dot(cells[c], cells[c]) < 1.0f || dot(cells[c] - layerMv, cells[c] - layerMv) < 1.0f))
+            int2 at = nearestFlow + int2(c % 3 - 1, c / 3 - 1);
+            float2 candidate = MotionVectors.Load(int3(at, 0));
+            if (!(any(at < 0) || any(at > maxFlow) || candidate.x >= 1e6f || dot(candidate, candidate) < 1.0f || dot(candidate - layerMv, candidate - layerMv) < 1.0f))
             {
                 uint votes = 0u;
                 [unroll] for (int m = 0; m < 9; ++m)
-                    votes += dot(cells[m] - cells[c], cells[m] - cells[c]) < 1.0f ? 1u : 0u;
-                if (votes > thirdVotes) { thirdVotes = votes; thirdMv = cells[c]; }
+                    votes += dot(cells[m] - candidate, cells[m] - candidate) < 1.0f ? 1u : 0u;
+                if (votes > thirdVotes) { thirdVotes = votes; thirdMv = candidate; }
             }
         }
         float2 tv = thirdMv * invFrame;
@@ -780,20 +817,6 @@ void main(uint3 tid : SV_DispatchThreadID)
         float3 attenuated = lerp(prevSample.rgb * prevBarrier.y, currSample.rgb * currBarrier.y, Alpha);
         warped.rgb = lerp(warped.rgb, attenuated, paired);
     }
-    // Moving scenery seen through a screen-fixed translucent box: the dimmed copy exists only inside the
-    // box, so a warp that leaves it brings undimmed scenery, and block matches inside it are incoherent
-    // (the outline is in every block) or alias the interior. Neither endpoint holds the midpoint, so the
-    // final colour is the crossfade. A coherent warp that stays inside (a list scrolling in its panel)
-    // and slow content (< 8 px) keep the warp.
-    float insideOutline = 0.0f;
-    bool incoherentField = gridVariation > 16.0f || supportError > 2.0f;
-    [branch] if (UiThreshold > 0.0f && !scrollActive && staticDiff > 0.02f
-        && (incoherentField || dot(mvPx, mvPx) > 64.0f))
-    {
-        [branch] if (UseOutlineMask == 0u || OutlineMask.Load(int3(int2(tid.xy / 16u), 0)) != 0u)
-            insideOutline = StaticOutline(uv, invFrame, incoherentField, -mvPx * Alpha, mvPx * (1.0f - Alpha));
-    }
-
     // Resolve uncertain visibility without snapping between screen positions.
     float uncovered = smoothstep(2.0f, 3.0f, supportError);
     // Flow disagreement alone is not visibility evidence: on flat layers (aperture ambiguity) neighbouring
@@ -1156,5 +1179,24 @@ void main(uint3 tid : SV_DispatchThreadID)
                 resolved = hudTarget;
         }
     }
+    // Moving scenery seen through a screen-fixed translucent box: the dimmed copy exists only inside the
+    // box, so a warp that leaves it brings undimmed scenery, and block matches inside it are incoherent
+    // (the outline is in every block) or alias the interior. Neither endpoint holds the midpoint, so the
+    // final colour is the crossfade. A coherent warp that stays inside (a list scrolling in its panel)
+    // and slow content (< 8 px) keep the warp.
+    float insideOutline = 0.0f;
+    bool incoherentField = gridVariation > 16.0f || supportError > 2.0f;
+    [branch] if (UiThreshold > 0.0f && !scrollActive && staticDiff > 0.02f
+        && (incoherentField || dot(mvPx, mvPx) > 64.0f))
+    {
+#ifdef OUTLINE_AXIAL_FALLBACK
+        float axial = 1.0f;
+#else
+        float axial = AxialEnclosure(tid.xy);
+#endif
+        [branch] if (axial != 0.0f)
+            insideOutline = StaticOutline(uv, invFrame, incoherentField, -mvPx * Alpha, mvPx * (1.0f - Alpha), axial);
+    }
+
     OutputFrame[tid.xy] = lerp(resolved, unwarped, layerFront ? 0.0f : insideOutline);
 }

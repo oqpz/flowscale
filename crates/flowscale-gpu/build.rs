@@ -107,6 +107,7 @@ fn main() {
             entries.push(("wide_yaw_fast", "main", FAST_YAW));
         }
         if stem == "frame_interp" {
+            entries.push(("frame_interp_fallback", "main", &[("OUTLINE_AXIAL_FALLBACK", "1")]));
             entries.push(("frame_interp_project_flow", "project_flow", NONE));
         }
         if stem == "motion_est" {

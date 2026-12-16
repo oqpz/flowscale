@@ -260,6 +260,22 @@ impl GameProfile {
     }
 }
 
+pub(crate) fn default_vram_budget_mb() -> u32 {
+    220
+}
+
+pub(crate) fn default_cpu_allowance() -> u8 {
+    2
+}
+
+fn deserialize_vram_budget_mb<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    u32::deserialize(d).map(|mb| mb.clamp(64, 512))
+}
+
+fn deserialize_cpu_allowance<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    u8::deserialize(d).map(|level| level.min(2))
+}
+
 /// Top-level persistent FlowScale application settings (`settings.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -277,6 +293,10 @@ pub struct AppSettings {
     pub close_to_tray: bool,
     pub start_minimized: bool,
     pub theme: ThemeMode,
+    #[serde(default = "default_vram_budget_mb", deserialize_with = "deserialize_vram_budget_mb")]
+    pub vram_budget_mb: u32,
+    #[serde(default = "default_cpu_allowance", deserialize_with = "deserialize_cpu_allowance")]
+    pub cpu_allowance: u8,
     pub selected_profile_id: String,
     pub profiles: Vec<GameProfile>,
 }
@@ -297,6 +317,8 @@ impl Default for AppSettings {
             close_to_tray: false,
             start_minimized: false,
             theme: ThemeMode::System,
+            vram_budget_mb: default_vram_budget_mb(),
+            cpu_allowance: default_cpu_allowance(),
             selected_profile_id: "default".to_owned(),
             profiles: vec![GameProfile::default()],
         }

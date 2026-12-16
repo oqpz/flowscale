@@ -1579,12 +1579,12 @@ impl PlaneMode {
     }
 }
 
-/// VRAM plan for one session: the hard ceiling for FlowScale's own allocations on this adapter
-/// and how many interpolation ring slots fit under it.
+/// VRAM plan for one session: an estimated allowance for FlowScale's D3D11 resources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VramPoolBudget {
     pub ceiling_bytes: u64,
     pub ring_slots: usize,
+    pub max_cached_pipelines: usize,
     /// Estimated total with `ring_slots`: swapchain + capture pool + cached pipelines + ring.
     pub estimated_bytes: u64,
     /// False when even the 1-slot floor overruns the ceiling (e.g. 4K HDR); FG still needs that slot.
@@ -1598,25 +1598,51 @@ impl VramPoolBudget {
     const SWAPCHAIN_BUFFERS: u64 = 3;
     /// WGC's 3-surface frame pool plus the current/previous frames the loop holds.
     const CAPTURE_SURFACES: u64 = 5;
-    /// `activate_cached_pipeline` keeps 2 `ComputePipeline`s, ~14 MiB each at 1080p; scaled by input pixels.
-    const PIPELINES_BYTES_1080P: u64 = 28 * Self::MIB;
+    /// Estimated bytes per `ComputePipeline`, scaled by input pixels.
+    const PIPELINE_BYTES_1080P: u64 = 14 * Self::MIB;
 
     pub fn for_adapter(dedicated_vram_mb: u64, in_w: u32, in_h: u32, out_w: u32, out_h: u32, hdr: bool) -> Self {
-        let ceiling_bytes = match dedicated_vram_mb {
+        Self::for_adapter_with_budget(dedicated_vram_mb, in_w, in_h, out_w, out_h, hdr, 220)
+    }
+
+    pub fn for_adapter_with_budget(
+        dedicated_vram_mb: u64,
+        in_w: u32,
+        in_h: u32,
+        out_w: u32,
+        out_h: u32,
+        hdr: bool,
+        requested_budget_mb: u32,
+    ) -> Self {
+        let hardware_max = match dedicated_vram_mb {
             0..=1024 => 64,
             1025..=4096 => 110,
-            _ => 220,
-        } * Self::MIB;
+            _ => 512,
+        };
+        let ceiling_mb = requested_budget_mb.clamp(64, hardware_max);
+        let ceiling_bytes = u64::from(ceiling_mb) * Self::MIB;
         let bpp: u64 = if hdr { 8 } else { 4 };
         let in_px = u64::from(in_w) * u64::from(in_h);
         let surface = |px: u64| px * bpp;
         let fixed = Self::SWAPCHAIN_BUFFERS * surface(u64::from(out_w) * u64::from(out_h))
-            + Self::CAPTURE_SURFACES * surface(in_px)
-            + Self::PIPELINES_BYTES_1080P * in_px / (1920 * 1080);
-        let total = |slots: usize| fixed + slots as u64 * surface(in_px);
-        let fit = (1..=Self::MAX_RING_SLOTS).rev().find(|&n| total(n) <= ceiling_bytes);
+            + Self::CAPTURE_SURFACES * surface(in_px);
+        let total = |slots: usize, pipelines: usize| {
+            fixed + slots as u64 * surface(in_px)
+                + pipelines as u64 * Self::PIPELINE_BYTES_1080P * in_px / (1920 * 1080)
+        };
+        // Keep the legacy 4 GB cache where it fits, but reserve tight budgets for the ring.
+        let max_cached_pipelines = if ceiling_mb >= 110 && total(1, 2) <= ceiling_bytes { 2 } else { 1 };
+        let fit = (1..=Self::MAX_RING_SLOTS)
+            .rev()
+            .find(|&n| total(n, max_cached_pipelines) <= ceiling_bytes);
         let ring_slots = fit.unwrap_or(1);
-        Self { ceiling_bytes, ring_slots, estimated_bytes: total(ring_slots), within_ceiling: fit.is_some() }
+        Self {
+            ceiling_bytes,
+            ring_slots,
+            max_cached_pipelines,
+            estimated_bytes: total(ring_slots, max_cached_pipelines),
+            within_ceiling: fit.is_some(),
+        }
     }
 }
 
@@ -1646,10 +1672,16 @@ impl InterpRingPool {
     /// Grows or shrinks the ring to `slots` (clamped like `new`), keeping existing slot size/format.
     pub fn reconcile(&mut self, ctx: &D3d11Context, slots: usize) -> Result<(), GpuError> {
         let slots = slots.clamp(1, VramPoolBudget::MAX_RING_SLOTS);
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { self.slots[0].0.GetDesc(&mut desc) };
-        while self.slots.len() < slots {
-            self.slots.push(ctx.create_rw_texture(desc.Width, desc.Height, desc.Format)?);
+        if slots == self.slots.len() {
+            return Ok(());
+        }
+        if slots > self.slots.len() {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { self.slots[0].0.GetDesc(&mut desc) };
+            let extra = (self.slots.len()..slots)
+                .map(|_| ctx.create_rw_texture(desc.Width, desc.Height, desc.Format))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.slots.extend(extra);
         }
         self.slots.truncate(slots);
         self.cursor.set(0);
@@ -3289,6 +3321,31 @@ mod tests {
         assert_eq!((b.ceiling_bytes, b.ring_slots, b.within_ceiling), (64 * MIB, 3, true));
         let b = VramPoolBudget::for_adapter(128, 1920, 1080, 1920, 1080, false);
         assert_eq!((b.ring_slots, b.within_ceiling), (1, false));
+    }
+
+    #[test]
+    fn requested_vram_allowance_limits_real_pool_capacity() {
+        let plan = |adapter, requested| {
+            VramPoolBudget::for_adapter_with_budget(adapter, 1920, 1080, 2560, 1440, false, requested)
+        };
+        let mib = 1024 * 1024;
+        let low = plan(8192, 64);
+        assert_eq!((low.ceiling_bytes, low.ring_slots, low.max_cached_pipelines), (64 * mib, 1, 1));
+        assert_eq!(plan(8192, 0), low);
+        for requested in [220, 512] {
+            let high = plan(8192, requested);
+            assert_eq!(high.ceiling_bytes, u64::from(requested) * mib);
+            assert_eq!((high.ring_slots, high.max_cached_pipelines), (3, 2));
+        }
+        assert_eq!(plan(8192, u32::MAX), plan(8192, 512));
+        assert_eq!(plan(4096, 512), plan(4096, 110));
+        assert_eq!(plan(4096, 512).ceiling_bytes, 110 * mib);
+        assert_eq!(plan(1024, 512), plan(1024, 64));
+        assert_eq!(plan(1024, 512).ceiling_bytes, 64 * mib);
+        let hdr = |requested| {
+            VramPoolBudget::for_adapter_with_budget(8192, 2560, 1440, 3840, 2160, true, requested)
+        };
+        assert_eq!((hdr(220).ring_slots, hdr(512).ring_slots), (1, 3));
     }
 
     #[test]

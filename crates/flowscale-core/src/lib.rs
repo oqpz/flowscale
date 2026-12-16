@@ -139,6 +139,17 @@ pub struct EngineTelemetry {
     /// Latest runtime auto-degrade decision (never persisted to the profile).
     #[serde(default)]
     pub fg_budget_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_allowance: Option<VramAllowanceStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VramAllowanceStatus {
+    pub requested_mb: u32,
+    pub ceiling_mb: u64,
+    pub ring_slots: usize,
+    pub max_cached_pipelines: usize,
+    pub within_ceiling: bool,
 }
 
 impl Default for EngineTelemetry {
@@ -168,6 +179,7 @@ impl Default for EngineTelemetry {
             output_alpha: 1.0, expired_output_slots: 0, latency_wait_timeouts: 0, latency_wait_ms: 0.0,
             submitted_outputs: 0, occluded_outputs: 0, dropped_outputs: 0, last_output_drop_reason: String::new(),
             processing_backend: "D3D11 GPU".into(), cpu_ms: 0.0, fg_budget_reason: String::new(),
+            vram_allowance: None,
         }
     }
 }
@@ -301,6 +313,7 @@ impl SessionReporter {
                 t.captured_fps = 0.0;
                 t.presented_fps = 0.0;
                 t.queue_depth = 0;
+                t.vram_allowance = None;
             }
         }
         let ev = StatusEvent {
@@ -399,10 +412,21 @@ impl EngineRuntime {
     pub fn apply_engine_config(&mut self, config: EngineConfig) {
         let mut config = config;
         config.lsfg.cpu_vulkan = self.config.lsfg.cpu_vulkan;
+        config.rendering.vram_budget_mb = self.config.rendering.vram_budget_mb;
+        config.rendering.cpu_allowance = self.config.rendering.cpu_allowance;
         self.config = config.clone();
         let mut live = self.live_settings.lock().unwrap();
         live.0 = live.0.wrapping_add(1);
         live.2 = config;
+    }
+
+    pub fn apply_resource_allowance(&mut self, vram_budget_mb: u32, cpu_allowance: u8) {
+        let mut live = self.live_settings.lock().unwrap();
+        self.config.rendering.vram_budget_mb = vram_budget_mb.clamp(64, 512);
+        self.config.rendering.cpu_allowance = cpu_allowance.min(2);
+        // Allowance updates do not invalidate the profile, capture, or pacing scheduler.
+        live.2.rendering.vram_budget_mb = self.config.rendering.vram_budget_mb;
+        live.2.rendering.cpu_allowance = self.config.rendering.cpu_allowance;
     }
 
     /// Returns a thread-safe snapshot of current engine telemetry and counters.
@@ -1309,14 +1333,18 @@ fn budget_search_radius(user_radius: i32, level: u8) -> i32 {
     }
 }
 
-/// Makes `key`'s pipeline active (slot 0), keeping only the active and previous one so moving
-/// between budget levels never accumulates a pipeline per level.
-fn activate_cached_pipeline<T, E>(cache: &mut Vec<(i32, T)>, key: i32, make: impl FnOnce() -> Result<T, E>) -> Result<(), E> {
+/// Makes `key`'s pipeline active (slot 0), retaining the previous one only if allowed.
+fn activate_cached_pipeline<T, E>(
+    cache: &mut Vec<(i32, T)>,
+    key: i32,
+    max_cached_pipelines: usize,
+    make: impl FnOnce() -> Result<T, E>,
+) -> Result<(), E> {
     match cache.iter().position(|(cached, _)| *cached == key) {
         Some(index) => cache.swap(0, index),
         None => {
             cache.insert(0, (key, make()?));
-            cache.truncate(2);
+            cache.truncate(max_cached_pipelines);
         }
     }
     Ok(())
@@ -1674,7 +1702,6 @@ fn run_scaling_session_with_live(
 ) {
     let _finished_guard = SessionFinishedGuard { finished, reporter: &reporter, hwnd: hwnd_raw, restored_rect };
     let _dpi = PhysicalWindowCoordinates::enter();
-    let _priority = ThreadPriorityGuard::raise();
     let result = loop {
         let result = render_loop(
             hwnd_raw,
@@ -2127,6 +2154,9 @@ impl CaptureProducer {
                 return false;
             }
         }
+        if spin_threshold == 0.0 {
+            return self.has_fresh_frame();
+        }
         while pacer.now_sec() < target_sec {
             if self.has_fresh_frame() {
                 return true;
@@ -2312,19 +2342,37 @@ impl ScRgbPool {
     }
 }
 
-/// Registers the current thread with MMCSS Games, falling back to above-normal priority.
+/// Controls this thread's priority and releases any MMCSS registration on exit.
 struct ThreadPriorityGuard {
     mmcss: Option<HANDLE>,
 }
 
 impl ThreadPriorityGuard {
     fn raise() -> Self {
-        let mut task_index = 0;
-        let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Games"), &mut task_index) }.ok();
-        if mmcss.is_none() {
-            Self::set(THREAD_PRIORITY_ABOVE_NORMAL);
+        Self::new(2)
+    }
+
+    fn new(level: u8) -> Self {
+        let mut guard = Self { mmcss: None };
+        guard.apply_cpu_allowance(level);
+        guard
+    }
+
+    fn apply_cpu_allowance(&mut self, level: u8) {
+        if level >= 2 {
+            if self.mmcss.is_some() {
+                return;
+            }
+            Self::set(THREAD_PRIORITY_NORMAL);
+            let mut task_index = 0;
+            self.mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Games"), &mut task_index) }.ok();
+            if self.mmcss.is_some() {
+                return;
+            }
+        } else if let Some(handle) = self.mmcss.take() {
+            let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
         }
-        Self { mmcss }
+        Self::set(if level == 0 { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_ABOVE_NORMAL });
     }
 
     fn set(priority: THREAD_PRIORITY) {
@@ -2337,10 +2385,34 @@ impl Drop for ThreadPriorityGuard {
     fn drop(&mut self) {
         if let Some(handle) = self.mmcss {
             let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
-        } else {
-            Self::set(THREAD_PRIORITY_NORMAL);
+        }
+        Self::set(THREAD_PRIORITY_NORMAL);
+    }
+}
+
+type RenderPools = (Vec<(i32, ComputePipeline)>, Option<InterpRingPool>);
+
+fn reconcile_render_pools(
+    ctx: &D3d11Context,
+    pools: &mut RenderPools,
+    plan: VramPoolBudget,
+    requested_mb: u32,
+    reporter: &SessionReporter,
+) {
+    let (pipelines, ring) = pools;
+    pipelines.truncate(plan.max_cached_pipelines);
+    if let Some(ring) = ring {
+        if let Err(error) = ring.reconcile(ctx, plan.ring_slots) {
+            eprintln!("FlowScale kept its current interpolation ring: {error}");
         }
     }
+    reporter.telemetry.lock().unwrap().vram_allowance = Some(VramAllowanceStatus {
+        requested_mb,
+        ceiling_mb: plan.ceiling_bytes / (1024 * 1024),
+        ring_slots: ring.as_ref().map_or(0, InterpRingPool::len),
+        max_cached_pipelines: plan.max_cached_pipelines,
+        within_ceiling: ring.is_none() || plan.within_ceiling,
+    });
 }
 
 fn render_loop(
@@ -2355,9 +2427,11 @@ fn render_loop(
     resized: bool,
     mut init_tx: Option<mpsc::Sender<Result<(), String>>>,
 ) -> Result<SessionExit, String> {
+    reporter.telemetry.lock().unwrap().vram_allowance = None;
     if config.lsfg.cpu_vulkan {
         return cpu_vulkan::run(hwnd_raw, profile, config, live_settings, stop_flag, reporter, resized, init_tx);
     }
+    let mut priority = ThreadPriorityGuard::new(config.rendering.cpu_allowance);
     {
         let mut telemetry = reporter.telemetry.lock().unwrap();
         telemetry.processing_backend = "D3D11 GPU".into();
@@ -2436,13 +2510,14 @@ fn render_loop(
     let mut flow_scale_pct = resolve_flow_pct(&profile, &config);
     let mut fps_overlay = FpsOverlay::from_config(&config.fps_counter).ok();
     if profile.hide_cursor { eprintln!("hide_cursor suppresses software/capture pointers; the target's native OS pointer is controlled by that application"); }
-    let pacer = match HybridPacer::new() {
+    let mut pacer = match HybridPacer::new() {
         Ok(p) => p,
         Err(e) => {
             notify_init(Err(e.to_string()));
             return Err(e.to_string());
         }
     };
+    pacer.set_spin_threshold_sec(HybridPacer::spin_threshold_for_cpu_allowance(config.rendering.cpu_allowance));
     let allow_dxgi = match overlay.set_exclude_from_capture(true) {
         Ok(()) => true,
         Err(error) => { eprintln!("DXGI disabled: overlay capture exclusion failed: {error}"); false }
@@ -2487,8 +2562,17 @@ fn render_loop(
     let mut search_radius = search_radius_for_fg_size(profile.frame_generation_size);
     let mut previous: Option<(ID3D11ShaderResourceView, ID3D11Texture2D, bool)> = None;
     let mut scrgb_pool = ScRgbPool::default();
-    let mut resources: Option<(Vec<_>, Option<InterpRingPool>)> = None;
+    let mut resources: Option<RenderPools> = None;
     let mut input_size = (0, 0);
+    let hdr = profile.hdr_support;
+    let plan_pools = |(in_w, in_h), (out_w, out_h), requested_mb| {
+        VramPoolBudget::for_adapter_with_budget(
+            ctx.caps.dedicated_vram_mb, in_w, in_h, out_w, out_h, hdr, requested_mb,
+        )
+    };
+    let mut applied_vram_budget_mb = config.rendering.vram_budget_mb;
+    let mut applied_cpu_allowance = config.rendering.cpu_allowance;
+    let mut pool_plan = plan_pools((region.width, region.height), (out_w, out_h), applied_vram_budget_mb);
     let mut fg_work = FgWorkEstimate {
         motion_ms: 1.0,
         interpolation_ms: 0.5,
@@ -2528,8 +2612,9 @@ fn render_loop(
 
     while !stop_flag.load(Ordering::Relaxed) {
         pump_window_messages();
-        {
+        let (requested_mb, cpu_allowance) = {
             let guard = live_settings.lock().unwrap();
+            let allowance = (guard.2.rendering.vram_budget_mb, guard.2.rendering.cpu_allowance);
             if Some(guard.0) != seen_settings_gen {
                 seen_settings_gen = Some(guard.0);
                 let next_profile = guard.1.clone();
@@ -2546,6 +2631,7 @@ fn render_loop(
                 {
                     flow_scale_pct = next_flow_pct;
                     if let Some(tex) = invalidate_render_resources(&mut resources, &mut previous).and_then(|(_, tex, _)| scrgb_pool.reclaim(tex)) { producer.recycle_texture(tex); }
+                    reporter.telemetry.lock().unwrap().vram_allowance = None;
                     tracker.break_capture_sequence(); sched.reset_phase(); timeline.reset();
                 }
                 if next_profile.adaptive_gpu_budget != adaptive.enabled {
@@ -2582,6 +2668,19 @@ fn render_loop(
                 profile = next_profile;
                 config = next_config;
                 back_buffer_needs_frame = true;
+            }
+            allowance
+        };
+        if cpu_allowance != applied_cpu_allowance {
+            priority.apply_cpu_allowance(cpu_allowance);
+            pacer.set_spin_threshold_sec(HybridPacer::spin_threshold_for_cpu_allowance(cpu_allowance));
+            applied_cpu_allowance = cpu_allowance;
+        }
+        if requested_mb != applied_vram_budget_mb {
+            applied_vram_budget_mb = requested_mb;
+            if let Some(pools) = resources.as_mut() {
+                pool_plan = plan_pools(input_size, (out_w, out_h), requested_mb);
+                reconcile_render_pools(&ctx, pools, pool_plan, requested_mb, reporter);
             }
         }
         display_changed |= overlay.take_display_change();
@@ -2713,10 +2812,9 @@ fn render_loop(
                     sc.resize(width, height).map_err(|e| e.to_string())?;
                     (out_w, out_h) = (width, height);
                     back_buffer_needs_frame = true;
-                    // Swapchain bytes changed: re-plan the ring under the same VRAM ceiling.
-                    if let Some((_, Some(ring))) = resources.as_mut() {
-                        let plan = VramPoolBudget::for_adapter(ctx.caps.dedicated_vram_mb, input_size.0, input_size.1, out_w, out_h, profile.hdr_support);
-                        ring.reconcile(&ctx, plan.ring_slots).map_err(|e| e.to_string())?;
+                    if let Some(pools) = resources.as_mut() {
+                        pool_plan = plan_pools(input_size, (out_w, out_h), applied_vram_budget_mb);
+                        reconcile_render_pools(&ctx, pools, pool_plan, applied_vram_budget_mb, reporter);
                     }
                 }
                 overlay.set_bounds(new_output).map_err(|e| e.to_string())?;
@@ -2975,14 +3073,15 @@ fn render_loop(
             let internal_format = if profile.hdr_support { DXGI_FORMAT_R16G16B16A16_FLOAT } else { source_format };
             let size = (captured_frame.width, captured_frame.height);
             if size != input_size || resources.is_none() {
+                pool_plan = plan_pools(size, (out_w, out_h), applied_vram_budget_mb);
+                // Drop the old dimensions before allocating the new ring.
+                drop(resources.take());
                 let interpolation = fg_requested
-                    .then(|| {
-                        let plan = VramPoolBudget::for_adapter(ctx.caps.dedicated_vram_mb, size.0, size.1, out_w, out_h, profile.hdr_support);
-                        InterpRingPool::new(&ctx, size.0, size.1, internal_format, plan.ring_slots)
-                    })
+                    .then(|| InterpRingPool::new(&ctx, size.0, size.1, internal_format, 1))
                     .transpose()
                     .map_err(|e| e.to_string())?;
-                resources = Some((Vec::new(), interpolation));
+                let pools = resources.insert((Vec::new(), interpolation));
+                reconcile_render_pools(&ctx, pools, pool_plan, applied_vram_budget_mb, reporter);
                 input_size = size;
                 if let Some(old_tex) = previous.take().and_then(|(_, tex, _)| scrgb_pool.reclaim(tex)) {
                     producer.recycle_texture(old_tex);
@@ -2995,7 +3094,7 @@ fn render_loop(
             // Slot zero is active, including on held-frame redraws. Motion is rebuilt per frame pair.
             let (pipelines, _) = resources.as_mut().unwrap();
             let pct = if adaptive.enabled { adaptive.flow_pct(flow_scale_pct) } else { budget_flow_pct(flow_scale_pct, budget.level()) };
-            activate_cached_pipeline(pipelines, pct, || ComputePipeline::new_with_flow_scale(&ctx, size.0, size.1, pct))
+            activate_cached_pipeline(pipelines, pct, pool_plan.max_cached_pipelines, || ComputePipeline::new_with_flow_scale(&ctx, size.0, size.1, pct))
                 .map_err(|e| e.to_string())?;
             let prev_captured_at = tracker.last_timestamp_sec();
             let tracked_dt = tracker.average_frametime_sec();
@@ -3940,7 +4039,7 @@ mod tests {
         let mut cache: Vec<(i32, u32)> = Vec::new();
         let built = std::cell::Cell::new(0);
         let activate = |cache: &mut Vec<(i32, u32)>, pct| {
-            activate_cached_pipeline(cache, pct, || -> Result<u32, ()> { built.set(built.get() + 1); Ok(built.get()) }).unwrap();
+            activate_cached_pipeline(cache, pct, 2, || -> Result<u32, ()> { built.set(built.get() + 1); Ok(built.get()) }).unwrap();
         };
         for pct in [100, 75, 50, 35, 50] {
             activate(&mut cache, pct);
@@ -3949,8 +4048,10 @@ mod tests {
         assert_eq!(built.get(), 4, "switching back to the previous level reuses its pipeline");
         activate(&mut cache, 50);
         assert_eq!((cache.len(), cache[0].0, built.get()), (2, 50, 4));
-        assert_eq!(activate_cached_pipeline(&mut cache, 25, || Err("oom")), Err("oom"));
+        assert_eq!(activate_cached_pipeline(&mut cache, 25, 2, || Err("oom")), Err("oom"));
         assert_eq!(cache.iter().map(|(p, _)| *p).collect::<Vec<_>>(), [50, 35], "failed build leaves the cache intact");
+        activate_cached_pipeline(&mut cache, 25, 1, || Ok::<_, ()>(5)).unwrap();
+        assert_eq!(cache, [(25, 5)], "a low allowance drops the previous pipeline on a miss");
     }
 
     #[test]
@@ -3961,6 +4062,22 @@ mod tests {
         assert!(runtime.config().lsfg.cpu_vulkan);
         runtime.apply_game_profile(&GameProfile::default());
         assert!(!runtime.config().lsfg.cpu_vulkan);
+    }
+
+    #[test]
+    fn resource_allowance_is_live_without_invalidating_session_settings() {
+        let mut runtime = EngineRuntime::new();
+        let generation = runtime.live_settings.lock().unwrap().0;
+        runtime.apply_resource_allowance(96, 0);
+        {
+            let live = runtime.live_settings.lock().unwrap();
+            assert_eq!(live.0, generation);
+            assert_eq!((live.2.rendering.vram_budget_mb, live.2.rendering.cpu_allowance), (96, 0));
+        }
+        runtime.apply_engine_config(EngineConfig::default());
+        runtime.apply_game_profile(&GameProfile::default());
+        let rendering = &runtime.config().rendering;
+        assert_eq!((rendering.vram_budget_mb, rendering.cpu_allowance), (96, 0));
     }
     use super::*;
     use std::sync::atomic::{AtomicI32, Ordering};

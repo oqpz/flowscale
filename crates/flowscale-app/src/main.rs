@@ -277,6 +277,7 @@ struct AppController {
     stop_after_engine_start: bool,
     pending_runtime_profile: Option<GameProfile>,
     pending_runtime_config: Option<EngineConfig>,
+    pending_resource_allowance: bool,
     pending_activation: Option<(isize, bool)>,
     shutting_down: Arc<AtomicBool>,
     shutdown_complete: Arc<AtomicBool>,
@@ -333,6 +334,7 @@ impl AppController {
         let mut runtime = EngineRuntime::new();
         let _ = runtime.init(None);
         runtime.apply_engine_config(engine_config.clone());
+        runtime.apply_resource_allowance(settings.vram_budget_mb, settings.cpu_allowance);
         if let Some(selected) = Self::find_selected_profile(&settings) {
             runtime.apply_game_profile(selected);
         }
@@ -371,6 +373,7 @@ impl AppController {
             stop_after_engine_start: false,
             pending_runtime_profile: None,
             pending_runtime_config: None,
+            pending_resource_allowance: false,
             pending_activation: None,
             shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_complete: Arc::new(AtomicBool::new(false)),
@@ -500,7 +503,10 @@ impl AppController {
     }
 
     fn apply_pending_runtime_settings(&mut self) {
-        if self.pending_runtime_profile.is_none() && self.pending_runtime_config.is_none() {
+        if self.pending_runtime_profile.is_none()
+            && self.pending_runtime_config.is_none()
+            && !self.pending_resource_allowance
+        {
             return;
         }
         if let Ok(mut runtime) = self.runtime.try_lock() {
@@ -509,6 +515,9 @@ impl AppController {
             }
             if let Some(profile) = self.pending_runtime_profile.take() {
                 runtime.apply_game_profile(&profile);
+            }
+            if std::mem::take(&mut self.pending_resource_allowance) {
+                runtime.apply_resource_allowance(self.settings.vram_budget_mb, self.settings.cpu_allowance);
             }
         }
     }
@@ -896,8 +905,13 @@ impl AppController {
                 let prev_theme = self.settings.theme;
                 let prev_startup = self.settings.start_at_windows_startup;
                 let prev_profile_id = self.settings.selected_profile_id.clone();
+                let prev_allowance = (self.settings.vram_budget_mb, self.settings.cpu_allowance);
 
                 apply_ui_settings(&mut self.settings, &ui_settings);
+                if (self.settings.vram_budget_mb, self.settings.cpu_allowance) != prev_allowance {
+                    self.pending_resource_allowance = true;
+                    self.apply_pending_runtime_settings();
+                }
                 if self.settings.selected_profile_id != prev_profile_id {
                     if let Some(profile) = Self::find_selected_profile(&self.settings).cloned() {
                         self.apply_runtime_profile(&profile);

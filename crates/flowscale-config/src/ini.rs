@@ -5,6 +5,8 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
+use crate::app_settings::{default_cpu_allowance, default_vram_budget_mb};
+
 pub const MAX_FRAMETIME_BUFFER_SIZE: usize = 1024;
 
 /// `[rendering]` section configuration.
@@ -12,11 +14,20 @@ pub const MAX_FRAMETIME_BUFFER_SIZE: usize = 1024;
 #[serde(default)]
 pub struct RenderingConfig {
     pub flush: bool,
+    // Runtime copies of the global JSON settings, not config.ini keys.
+    #[serde(skip, default = "default_vram_budget_mb")]
+    pub vram_budget_mb: u32,
+    #[serde(skip, default = "default_cpu_allowance")]
+    pub cpu_allowance: u8,
 }
 
 impl Default for RenderingConfig {
     fn default() -> Self {
-        Self { flush: true }
+        Self {
+            flush: true,
+            vram_budget_mb: default_vram_budget_mb(),
+            cpu_allowance: default_cpu_allowance(),
+        }
     }
 }
 

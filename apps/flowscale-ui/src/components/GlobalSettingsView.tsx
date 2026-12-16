@@ -11,6 +11,7 @@ import {
   clampNumber,
   DEFAULT_HOTKEY,
   type EngineConfig,
+  type EngineCounters,
   formatHotkeyDisplay,
   type GlobalSettings,
   type HotkeyBinding,
@@ -22,12 +23,15 @@ import {
   FlowNumber,
   FlowSegmented,
   FlowSelect,
+  FlowSlider,
   FlowSwitch,
 } from './ui/FlowControls';
 
 export interface GlobalSettingsViewProps {
   settings: GlobalSettings;
   engineConfig: EngineConfig;
+  vramAllowance?: EngineCounters['vram_allowance'];
+  isCpuVulkan: boolean;
   isAdmin: boolean;
   onSaveSettings: (updated: GlobalSettings) => void;
   onSetHotkey: (hotkey: HotkeyBinding) => void;
@@ -37,6 +41,17 @@ export interface GlobalSettingsViewProps {
   onSaveEngineConfig: (config: EngineConfig) => void;
   onResetEngineConfig: () => void;
 }
+
+// The exact legacy default is an extra stop between the 16 MB steps.
+const VRAM_ALLOWANCE_STEPS = Array.from({length: 29}, (_, i) => 64 + i * 16)
+  .concat(220)
+  .sort((a, b) => a - b);
+
+const CPU_ALLOWANCES = [
+  {label: 'Low (Eco)', pacing: 'Sleep-only', priority: 'Normal priority'},
+  {label: 'Balanced', pacing: '0.45 ms spin', priority: 'Above Normal'},
+  {label: 'Max Smoothness', pacing: '1.5 ms spin', priority: 'MMCSS Games (Above Normal fallback)'},
+];
 
 const GPU_PREFERENCE_OPTIONS: Array<{value: string; label: string; description: string}> = [
   {value: '0', label: 'Auto', description: 'Let Windows choose the DirectX graphics adapter'},
@@ -65,6 +80,8 @@ function normalizeRecordedKey(rawKey: string, rawCode?: string): string | null {
 export function GlobalSettingsView({
   settings,
   engineConfig,
+  vramAllowance,
+  isCpuVulkan,
   isAdmin,
   onSaveSettings,
   onSetHotkey,
@@ -74,6 +91,19 @@ export function GlobalSettingsView({
   onSaveEngineConfig,
   onResetEngineConfig,
 }: GlobalSettingsViewProps) {
+  const cpu = CPU_ALLOWANCES[settings.cpu_allowance];
+  const vramStep = VRAM_ALLOWANCE_STEPS.findIndex((mb) => mb >= settings.vram_budget_mb);
+  let vramSummary = 'Start a D3D11 session to see the ring and pipeline limits.';
+  if (isCpuVulkan) {
+    vramSummary = 'This allowance controls D3D11 pools, not CPU Vulkan.';
+  } else if (vramAllowance) {
+    const {requested_mb, ceiling_mb, ring_slots, max_cached_pipelines, within_ceiling} = vramAllowance;
+    const ring = ring_slots === 0 ? 'Off' : `${ring_slots} ${ring_slots === 1 ? 'slot' : 'slots'}`;
+    vramSummary = `Ring: ${ring} · Warm pipeline limit: ${max_cached_pipelines}`;
+    if (requested_mb !== settings.vram_budget_mb) vramSummary += ' · Applying change';
+    else if (ceiling_mb < requested_mb) vramSummary += ` · Adapter cap: ${ceiling_mb} MB`;
+    if (!within_ceiling) vramSummary += ' · Estimated minimum exceeds allowance';
+  }
   const [hotkeyDraft, setHotkeyDraft] = useState<HotkeyBinding>(settings.hotkey);
   const [isRecordingHotkey, setIsRecordingHotkey] = useState(false);
   const [gpuPrefDraft, setGpuPrefDraft] = useState<WindowsGpuPreference>(
@@ -316,6 +346,31 @@ export function GlobalSettingsView({
               onClick={onRelaunchAsAdmin}
             />
           </div>
+        </div>
+      </section>
+
+      <section className="fs-card">
+        <h2 className="fs-card-title">Resource Allowance</h2>
+        <div className="fs-divider" />
+        <div className="fs-grid-2">
+          <FlowSlider
+            label="VRAM / RAM Allowance"
+            description={vramSummary}
+            value={vramStep}
+            min={0}
+            max={VRAM_ALLOWANCE_STEPS.length - 1}
+            formatValue={() => `${settings.vram_budget_mb} MB`}
+            onChange={(step) => patchSettings({vram_budget_mb: VRAM_ALLOWANCE_STEPS[step]})}
+          />
+          <FlowSlider
+            label="CPU Allowance"
+            description={`${isCpuVulkan ? 'Fixed sleep polling' : cpu.pacing} · ${cpu.priority}`}
+            value={settings.cpu_allowance}
+            min={0}
+            max={2}
+            formatValue={(level) => CPU_ALLOWANCES[level].label}
+            onChange={(level) => patchSettings({cpu_allowance: level})}
+          />
         </div>
       </section>
 

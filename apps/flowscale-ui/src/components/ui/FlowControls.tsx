@@ -1,4 +1,4 @@
-import {type CSSProperties, type ReactNode, useEffect, useRef, useState} from 'react';
+import {type CSSProperties, type ReactNode, useEffect, useId, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 import {CheckIcon, ChevronDownIcon, XMarkIcon} from '@heroicons/react/24/outline';
 
@@ -352,6 +352,8 @@ export function FlowSlider({
   onChange: (v: number) => void;
 }) {
   const pct = max > min ? Math.min(100, Math.max(0, ((value - min) / (max - min)) * 100)) : 0;
+  const descriptionId = useId();
+  const displayValue = formatValue?.(value);
 
   return (
     <div className="fs-field" title={disabled ? disabledMessage : undefined}>
@@ -367,15 +369,17 @@ export function FlowSlider({
             step={step}
             disabled={disabled}
             aria-label={label}
+            aria-describedby={description ? descriptionId : undefined}
+            aria-valuetext={displayValue}
             style={{
               background: `linear-gradient(to right, var(--fs-accent) ${pct}%, var(--fs-border-strong) ${pct}%)`,
             }}
             onChange={(e) => onChange(Number(e.target.value))}
           />
         </div>
-        <span className="fs-slider-value">{formatValue ? formatValue(value) : value}</span>
+        <span className="fs-slider-value">{displayValue ?? value}</span>
       </div>
-      {description && <div className="fs-field-desc">{description}</div>}
+      {description && <div id={descriptionId} className="fs-field-desc">{description}</div>}
     </div>
   );
 }

@@ -43,6 +43,8 @@ const NAV_ORDER: Record<NavSection, number> = {
 
 // `resources` is deliberately not compared: recordTick feeds it to the session log and the Stats modal polls that.
 function isSameTelemetry(a: TelemetryState, b: TelemetryState): boolean {
+  const previousAllowance = a.engine?.vram_allowance;
+  const nextAllowance = b.engine?.vram_allowance;
   return (
     a.status === b.status &&
     a.countdown_seconds === b.countdown_seconds &&
@@ -58,7 +60,12 @@ function isSameTelemetry(a: TelemetryState, b: TelemetryState): boolean {
     a.processing_backend === b.processing_backend &&
     a.cpu_ms === b.cpu_ms &&
     a.processing_status === b.processing_status &&
-    a.error_message === b.error_message
+    a.error_message === b.error_message &&
+    previousAllowance?.requested_mb === nextAllowance?.requested_mb &&
+    previousAllowance?.ceiling_mb === nextAllowance?.ceiling_mb &&
+    previousAllowance?.ring_slots === nextAllowance?.ring_slots &&
+    previousAllowance?.max_cached_pipelines === nextAllowance?.max_cached_pipelines &&
+    previousAllowance?.within_ceiling === nextAllowance?.within_ceiling
   );
 }
 
@@ -500,11 +507,15 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
     [activeProfile, state.hardware, handleEditorChange, handleEditMeta],
   );
 
+  const vramAllowance = telemetry.engine?.vram_allowance;
+  const isCpuVulkan = telemetry.engine != null && telemetry.processing_backend?.startsWith('CPU Vulkan') === true;
   const settingsNode = useMemo(
     () => (
       <GlobalSettingsView
         settings={state.settings}
         engineConfig={state.engine_config}
+        vramAllowance={vramAllowance}
+        isCpuVulkan={isCpuVulkan}
         isAdmin={state.hardware.is_admin}
         onSaveSettings={handleSaveSettings}
         onSetHotkey={handleSetHotkey}
@@ -518,6 +529,8 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
     [
       state.settings,
       state.engine_config,
+      vramAllowance,
+      isCpuVulkan,
       state.hardware.is_admin,
       handleSaveSettings,
       handleSetHotkey,

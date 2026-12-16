@@ -49,6 +49,10 @@ pub struct UiGlobalSettings {
     pub start_at_startup: bool,
     pub windows_gpu_preference: i32,
     pub selected_profile_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_budget_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_allowance: Option<u8>,
 }
 
 /// Profile object matching `ScalingProfile` in `IPC_CONTRACT.md`.
@@ -424,6 +428,8 @@ pub fn settings_to_ui(settings: &AppSettings, actual_startup: bool) -> UiGlobalS
         start_at_startup: actual_startup,
         windows_gpu_preference: settings.gpu_preference.clamp(0, 2),
         selected_profile_id: settings.selected_profile_id.clone(),
+        vram_budget_mb: Some(settings.vram_budget_mb),
+        cpu_allowance: Some(settings.cpu_allowance),
     }
 }
 
@@ -444,6 +450,12 @@ pub fn apply_ui_settings(settings: &mut AppSettings, ui: &UiGlobalSettings) {
     settings.start_minimized = ui.start_minimized;
     settings.start_as_admin = ui.start_as_admin;
     settings.start_at_windows_startup = ui.start_at_startup;
+    if let Some(mb) = ui.vram_budget_mb {
+        settings.vram_budget_mb = mb.clamp(64, 512);
+    }
+    if let Some(level) = ui.cpu_allowance {
+        settings.cpu_allowance = level.min(2);
+    }
     let pref = ui.windows_gpu_preference.clamp(0, 2);
     if settings.gpu_preference != pref {
         settings.gpu_preference = pref;
@@ -1590,6 +1602,28 @@ mod tests {
             other => panic!("expected Trigger, got {other:?}"),
         }
         assert_eq!(tracker.active_countdown(), None);
+    }
+
+    #[test]
+    fn legacy_settings_update_preserves_resource_allowances() {
+        let mut settings = AppSettings {
+            vram_budget_mb: 320,
+            cpu_allowance: 1,
+            ..AppSettings::default()
+        };
+        let mut payload = serde_json::to_value(settings_to_ui(&settings, false)).unwrap();
+        let fields = payload.as_object_mut().unwrap();
+        fields.remove("vram_budget_mb");
+        fields.remove("cpu_allowance");
+        fields.insert("minimize_to_tray".into(), true.into());
+        let patch = serde_json::from_value::<UiGlobalSettings>(payload).unwrap();
+        apply_ui_settings(&mut settings, &patch);
+        assert!(settings.minimize_to_tray);
+        assert_eq!((settings.vram_budget_mb, settings.cpu_allowance), (320, 1));
+
+        let patch = UiGlobalSettings { vram_budget_mb: Some(900), ..patch };
+        apply_ui_settings(&mut settings, &patch);
+        assert_eq!((settings.vram_budget_mb, settings.cpu_allowance), (512, 1));
     }
 
     #[test]

@@ -122,6 +122,8 @@ export interface GlobalSettings {
   start_at_startup: boolean;
   windows_gpu_preference: WindowsGpuPreference;
   selected_profile_id: string;
+  vram_budget_mb: number;
+  cpu_allowance: number;
 }
 
 export interface EngineConfig {
@@ -242,6 +244,13 @@ export interface EngineCounters {
   dropped_outputs: number;
   last_output_drop_reason: string;
   occluded_outputs: number;
+  vram_allowance?: {
+    requested_mb: number;
+    ceiling_mb: number;
+    ring_slots: number;
+    max_cached_pipelines: number;
+    within_ceiling: boolean;
+  };
 }
 
 export interface AppState {

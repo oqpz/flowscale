@@ -824,6 +824,7 @@ html.flowscale-theme-switching *::after {
 .fs-preset-pill:focus-visible,
 .fs-segmented-item:focus-visible,
 .fs-number-step:focus-visible,
+.fs-slider-range:focus-visible,
 .fs-profile-item:focus-visible,
 .fs-switch-row:focus-visible,
 .fs-accordion-trigger:focus-visible {

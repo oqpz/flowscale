@@ -1,7 +1,7 @@
 //! Frame-time tracking, queue draining, interpolation scheduling, and hybrid waitable-timer + QPC pacing.
 
 use std::collections::VecDeque;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
     CreateWaitableTimerExW, SetWaitableTimerEx, WaitForSingleObject,
@@ -988,7 +988,7 @@ impl HybridPacer {
         Ok(Self {
             timer,
             qpc_freq: freq.max(1),
-            spin_threshold_sec: 0.0015, // 1.5 ms spin tail
+            spin_threshold_sec: Self::spin_threshold_for_cpu_allowance(2),
         })
     }
 
@@ -1011,6 +1011,18 @@ impl HybridPacer {
         self.spin_threshold_sec
     }
 
+    pub fn set_spin_threshold_sec(&mut self, sec: f64) {
+        self.spin_threshold_sec = sec.clamp(0.0, 0.005).max(0.0);
+    }
+
+    pub fn spin_threshold_for_cpu_allowance(level: u8) -> f64 {
+        match level {
+            0 => 0.0,
+            1 => 0.00045,
+            _ => 0.0015,
+        }
+    }
+
     /// Sleeps until `target_sec` (in QPC seconds) using `SetWaitableTimerEx` + QPC spin-wait.
     pub fn wait_until_sec(&self, target_sec: f64) {
         let now = self.now_sec();
@@ -1024,12 +1036,17 @@ impl HybridPacer {
             // Relative due time in negative 100-nanosecond intervals.
             let due_100ns = -((coarse_sec * 10_000_000.0) as i64).max(1);
             unsafe {
-                if SetWaitableTimerEx(self.timer, &due_100ns, 0, None, None, None, 0).is_ok() {
-                    WaitForSingleObject(self.timer, INFINITE);
+                if SetWaitableTimerEx(self.timer, &due_100ns, 0, None, None, None, 0).is_err()
+                    || WaitForSingleObject(self.timer, INFINITE) != WAIT_OBJECT_0
+                {
+                    std::thread::sleep(std::time::Duration::from_secs_f64(coarse_sec));
                 }
             }
         }
 
+        if self.spin_threshold_sec == 0.0 {
+            return;
+        }
         while self.now_sec() < target_sec {
             std::hint::spin_loop();
         }
@@ -1052,6 +1069,22 @@ unsafe impl Send for HybridPacer {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_allowance_sets_the_spin_tail() {
+        let mut pacer = HybridPacer::new().unwrap();
+        for (level, expected) in [(0, 0.0), (1, 0.00045), (2, 0.0015)] {
+            pacer.set_spin_threshold_sec(HybridPacer::spin_threshold_for_cpu_allowance(level));
+            assert_eq!(pacer.spin_threshold_sec(), expected);
+        }
+        pacer.set_spin_threshold_sec(0.01);
+        assert_eq!(pacer.spin_threshold_sec(), 0.005);
+        pacer.set_spin_threshold_sec(-0.001);
+        assert_eq!(pacer.spin_threshold_sec(), 0.0);
+        let target = pacer.now_sec() + 0.002;
+        pacer.wait_until_sec(target);
+        assert!(pacer.now_sec() >= target);
+    }
 
     fn run_guard(guard: &mut FgBudgetGuard, t: &mut f64, secs: f64, work: f64, interval: f64) -> u8 {
         let end = *t + secs;

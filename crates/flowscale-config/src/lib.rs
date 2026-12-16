@@ -262,6 +262,17 @@ show_captured = 1
     }
 
     #[test]
+    fn legacy_app_settings_use_default_resource_allowances() {
+        let legacy: AppSettings = serde_json::from_str(r#"{"window_width": 1440}"#).unwrap();
+        assert_eq!(legacy.window_width, 1440);
+        assert_eq!((legacy.vram_budget_mb, legacy.cpu_allowance), (220, 2));
+
+        let out_of_range: AppSettings =
+            serde_json::from_str(r#"{"vram_budget_mb": 24, "cpu_allowance": 7}"#).unwrap();
+        assert_eq!((out_of_range.vram_budget_mb, out_of_range.cpu_allowance), (64, 2));
+    }
+
+    #[test]
     fn app_settings_json_roundtrip_and_default_profile() {
         let tmp = std::env::temp_dir().join(format!(
             "flowscale_settings_test_{}.json",

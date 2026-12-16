@@ -148,6 +148,8 @@ fn run_inner(
     resized: bool,
     init: &mut Option<mpsc::Sender<Result<(), String>>>,
 ) -> Result<SessionExit, String> {
+    let mut cpu_allowance = config.rendering.cpu_allowance;
+    let mut priority = ThreadPriorityGuard::new(cpu_allowance);
     if profile.hdr_support
         || profile.scaling_type != ScalingType::Off
         || profile.frame_generation_type != FrameGenerationType::Lsfg3
@@ -237,8 +239,16 @@ fn run_inner(
                 DispatchMessageW(&msg);
             }
         }
-        if live.lock().unwrap().0 != version {
+        let (next_version, next_cpu_allowance) = {
+            let settings = live.lock().unwrap();
+            (settings.0, settings.2.rendering.cpu_allowance)
+        };
+        if next_version != version {
             return Ok(SessionExit::Restart);
+        }
+        if next_cpu_allowance != cpu_allowance {
+            priority.apply_cpu_allowance(next_cpu_allowance);
+            cpu_allowance = next_cpu_allowance;
         }
         let state = watcher.snapshot();
         if state.destroyed {

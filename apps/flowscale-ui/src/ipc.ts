@@ -81,6 +81,8 @@ export function createMockInitialState(): AppState {
       start_at_startup: false,
       windows_gpu_preference: 2,
       selected_profile_id: 'default',
+      vram_budget_mb: 220,
+      cpu_allowance: 2,
     },
     profiles: [defaultProfile, eldenProfile, animePlayerProfile],
     telemetry: {

@@ -24,7 +24,7 @@ Every command envelope has the form:
 | Command `type` | Payload schema | Behavior |
 | --- | --- | --- |
 | `get_initial_state` | `{}` | Requests a full `state_sync` event on startup. |
-| `save_settings` | `GlobalSettings` | Persists global settings (tray behavior, startup, theme, hotkey, Windows GPU preference, selected profile ID). |
+| `save_settings` | `GlobalSettings` | Persists global settings. If either resource allowance field is omitted, its stored value is preserved. |
 | `select_profile` | `{ "id": string }` | Sets the active profile ID in host state. |
 | `upsert_profile` | `ScalingProfile` plus optional `client_revision` | Creates or updates a profile (`Default` uses `"id": "default"`). When supplied, the host emits `profile_upserted` after the matching settings save completes. |
 | `delete_profile` | `{ "id": string }` | Deletes a custom profile. Ignored if `"id" === "default"`. |
@@ -138,6 +138,8 @@ Every event envelope pushed by the host has the form:
   start_at_startup: boolean;
   windows_gpu_preference: 0 | 1 | 2;
   selected_profile_id: string;
+  vram_budget_mb: number; // 64–512 MB requested; the D3D11 adapter can cap it lower
+  cpu_allowance: 0 | 1 | 2;
 }
 ```
 
@@ -188,6 +190,16 @@ type TelemetryState = {
   cpu_ms?: number; // Most recently completed CPU interpolation, including initial compilation.
   processing_status?: string; // Includes missed-deadline and unavailable-runtime explanations.
   error_message?: string;
+  engine?: {
+    vram_allowance?: {
+      requested_mb: number;
+      ceiling_mb: number;
+      ring_slots: number; // Actual D3D11 allocations; 0 when frame generation is off.
+      max_cached_pipelines: number; // Capacity, not the number currently cached.
+      within_ceiling: boolean;
+    };
+    // Other session counters omitted.
+  };
 };
 
 type HardwareInfo = {

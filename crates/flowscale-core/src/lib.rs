@@ -18,7 +18,7 @@ use flowscale_capture::{
     CaptureBackend, CaptureError, CaptureRegion, CapturedFrame, DxgiDuplicationCapture,
     FrameRingQueue, GdiCapture, WgcCapture,
 };
-use flowscale_config::pacer::{present_deadline, FrametimeProfiler, OutputTimeline, ScheduledOutput};
+use flowscale_config::pacer::{present_deadline, FrametimeProfiler, OutputTimeline, ScheduledOutput, Step0Anchor};
 use flowscale_config::{
     EngineConfig, FgBudgetGuard, FrametimeTracker, GameProfile, HybridPacer, InterpolationMode,
     InterpolationScheduler, QueueDrainingController,
@@ -1432,14 +1432,14 @@ fn fallback_output_interval(fg_requested: bool, mode: InterpolationMode, dt: f64
 
 /// `Ok(Err(reason))` = this output is dropped (no Present); `reason` is the telemetry drop reason.
 fn prepare_output(sc: &OverlaySwapChain, pacer: &HybridPacer, timeline: &mut OutputTimeline, reporter: &SessionReporter,
-    source_id: i64, source_time: f64, alpha: f32, interval: f64, work_hint_sec: f64,
+    source_id: i64, source_time: f64, alpha: f32, interval: f64, work_hint_sec: f64, step0_anchor: Option<Step0Anchor>,
     producer: &CaptureProducer, source_interval: f64, latency_ready: &mut bool,
     mut trace: Option<&mut OutputTrace>) -> Result<Result<ScheduledOutput, &'static str>, GpuError> {
     let available = pacer.now_sec();
     let ready = available + work_hint_sec.max(0.0);
     let previous_expired = timeline.expired_slots;
     let mut candidate = timeline.clone();
-    let Some(ticket) = candidate.schedule(available, interval, source_id, source_time, alpha) else {
+    let Some(ticket) = candidate.schedule_locked(available, interval, source_id, source_time, alpha, step0_anchor) else {
         if let Some(trace) = trace {
             trace.event("schedule_rejected", pacer.now_sec(), format_args!("source={source_id} alpha={alpha:.6}"));
         }
@@ -3101,8 +3101,28 @@ fn render_loop(
                 }
                 InterpolationMode::Fixed { .. } | InterpolationMode::Adaptive { .. } => dt,
             };
-            sched.set_passthrough(if adaptive.enabled { adaptive.is_passthrough() } else { budget.is_passthrough() });
-            let steps = sched.plan_interval(schedule_dt);
+            let passthrough = if adaptive.enabled { adaptive.is_passthrough() } else { budget.is_passthrough() };
+            sched.set_passthrough(passthrough);
+            // Phase-locked pair: Adaptive runs on the continuous visual clock, Fixed keeps its
+            // alphas; step 0 goes to its planned slot (Adaptive) or slews toward `anchor + latency`
+            // (Fixed) so its GPU work ends before the flip.
+            let locked_curr = tracker.locked_timestamp_sec().or(tracker.last_timestamp_sec()).unwrap_or(0.0);
+            let step0_ready = pacer.now_sec() + fg_work.seconds_for(true, true);
+            let (steps, step0_anchor) = match (interp_mode, tracker.previous_locked_timestamp_sec()) {
+                (InterpolationMode::Adaptive { target_fps }, Some(t_prev)) if locked_curr > t_prev && !passthrough => {
+                    let (next_d, lat) = timeline.anchor_pair(t_prev, pacer.now_sec(), step0_ready, 1.0 / target_fps, dt);
+                    let (steps, d0) = sched.plan_anchored(t_prev, locked_curr, next_d, lat);
+                    (steps, Some(Step0Anchor::Planned(d0)))
+                }
+                (InterpolationMode::Fixed { .. }, _) => {
+                    let steps = sched.plan_interval(schedule_dt);
+                    if let Some(first) = steps.first() {
+                        timeline.observe_ready(locked_curr, step0_ready, first.output_dt_sec);
+                    }
+                    (steps, Some(Step0Anchor::Slew(locked_curr)))
+                }
+                _ => (sched.plan_interval(schedule_dt), None),
+            };
             let mut motion_ready = false;
             if let Some(first) = steps.first() {
                 let reason = if adaptive.enabled {
@@ -3135,7 +3155,7 @@ fn render_loop(
             // Set once an interpolant of this source expires: its later interpolants are skipped
             // without scheduling (no cascade of drops); the real frame is still delivered.
             let mut source_stale = false;
-            for step in &steps {
+            for (step_idx, step) in steps.iter().enumerate() {
                 if stop_flag.load(Ordering::Relaxed) {
                     break;
                 }
@@ -3159,15 +3179,16 @@ fn render_loop(
                 };
                 let plane_mode = PlaneMode::for_live_radius(eff_radius);
                 // Motion only touches offscreen resources; overlap it with the swapchain-capacity wait.
-                if needs_motion && config.rendering.flush {
+                if needs_motion {
                     pipeline.dispatch_motion_est_ex(&ctx,prev,src,in_w,in_h,eff_radius,plane_mode).map_err(|e|e.to_string())?;
                     motion_ready=true;
-                    unsafe { ctx.context.Flush(); }
+                    if config.rendering.flush { unsafe { ctx.context.Flush(); } }
                 }
                 let hint = fg_work.seconds_for(step.is_interpolated, needs_motion);
                 let ticket = match prepare_output(
                     &sc, &pacer, &mut timeline, reporter, source_id, source_time, step.alpha,
-                    step.output_dt_sec, hint, &producer, dt, &mut latency_ready, output_trace.as_mut(),
+                    step.output_dt_sec, hint, step0_anchor.filter(|_| step_idx == 0), &producer, dt,
+                    &mut latency_ready, output_trace.as_mut(),
                 ).map_err(|e| e.to_string())? {
                     Ok(ticket) => ticket,
                     Err(reason) => {
@@ -3176,10 +3197,6 @@ fn render_loop(
                     }
                 };
                 let fg_start = output_trace.as_ref().map(|_| pacer.now_sec());
-                if needs_motion && !motion_ready {
-                    pipeline.dispatch_motion_est_ex(&ctx,prev,src,in_w,in_h,eff_radius,plane_mode).map_err(|e|e.to_string())?;
-                    motion_ready=true;
-                }
                 let interp_start = output_trace.as_ref().map(|_| pacer.now_sec());
                 let srv = if step.is_interpolated {
                     let (interp_srv, interp_uav) = ring.next_slot();
@@ -3252,7 +3269,7 @@ fn render_loop(
             let ticket = prepare_output(
                 &sc, &pacer, &mut timeline, reporter, source_id,
                 tracker.last_timestamp_sec().unwrap_or(0.0), 1.0,
-                fallback_output_interval(fg_requested, interp_mode, dt), hint,
+                fallback_output_interval(fg_requested, interp_mode, dt), hint, None,
                 &producer, dt, &mut latency_ready, output_trace.as_mut(),
             ).map_err(|e| e.to_string())?.ok();
             if let Some((presented_at, present_ms)) = ticket.map(|ticket|present(src,presented_fps,ticket,output_trace.as_mut())).transpose()?.flatten() {

@@ -65,7 +65,7 @@ impl Default for LsfgConfig {
             ui_detection_rate: 1,
             ui_detection_threshold: 0.5,
             ui_detection_debug: false,
-            real_timestamp_tolerance: 0.05,
+            real_timestamp_tolerance: 0.005,
             base_framerate_threshold: 10.0,
             iteration_delta: None,
             flow_scale: None,

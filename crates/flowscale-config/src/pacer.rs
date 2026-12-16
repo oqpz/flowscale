@@ -23,6 +23,11 @@ pub struct FrametimeTracker {
     recovery_streak: u8,
     /// Signed run of consecutive samples >2% above (+) or below (-) the average.
     shift_streak: i8,
+    /// Phase-locked source clock: capture timestamps with jitter filtered out.
+    lock_sec: Option<f64>,
+    prev_lock_sec: Option<f64>,
+    /// Signed run of consecutive large (>30% of a frame) same-direction phase errors.
+    pll_err_streak: i8,
 }
 
 /// Intervals below this fraction of the average count toward a moderate FPS recovery.
@@ -53,6 +58,9 @@ impl FrametimeTracker {
             fast_outlier_streak: 0,
             recovery_streak: 0,
             shift_streak: 0,
+            lock_sec: None,
+            prev_lock_sec: None,
+            pll_err_streak: 0,
         }
     }
 
@@ -75,6 +83,63 @@ impl FrametimeTracker {
         if !self.is_new_capture_timestamp(timestamp_sec) {
             return false;
         }
+        let previous = self.last_timestamp_sec;
+        let accepted = self.record_capture_cadence(timestamp_sec);
+        // A sub-0.5 ms sample is rejected by the cadence; it must not move the phase lock either.
+        if previous.is_none_or(|prev| timestamp_sec - prev >= 0.0005) {
+            self.advance_lock(timestamp_sec, previous);
+        }
+        accepted
+    }
+
+    /// Advances the phase-locked clock: 5% correction per frame absorbs capture jitter; a dropped
+    /// frame (n >= 2) or two consecutive >30% errors in one direction resync to the timestamp.
+    /// A resync pairs it with `previous` (the measured span), never the stale predicted phase:
+    /// an FPS step would otherwise invent a compressed (0.9 ms) or stretched pair span.
+    fn advance_lock(&mut self, timestamp_sec: f64, previous: Option<f64>) {
+        let p = self.pacing_frametime_sec();
+        let snap = |this: &mut Self| {
+            this.prev_lock_sec = previous;
+            this.lock_sec = Some(timestamp_sec);
+            this.pll_err_streak = 0;
+        };
+        // idle_streak > 0: this timestamp followed an idle gap, so the old phase is meaningless.
+        let prev_lock = match self.lock_sec {
+            Some(lock) if previous.is_some() && self.idle_streak == 0 && p > 0.0 => lock,
+            _ => return snap(self),
+        };
+        let n = ((timestamp_sec - prev_lock) / p).round().max(1.0);
+        if n >= 2.0 {
+            return snap(self);
+        }
+        let pred = prev_lock + p;
+        let err = timestamp_sec - pred;
+        let new_lock = if err.abs() > 0.3 * p {
+            let sign: i8 = if err > 0.0 { 1 } else { -1 };
+            self.pll_err_streak = if self.pll_err_streak.signum() == sign { self.pll_err_streak.saturating_add(sign) } else { sign };
+            if self.pll_err_streak.abs() >= 2 {
+                return snap(self);
+            }
+            prev_lock + p + 0.05 * err
+        } else {
+            self.pll_err_streak = 0;
+            pred + 0.05 * err
+        };
+        self.prev_lock_sec = Some(prev_lock);
+        self.lock_sec = Some(new_lock.max(prev_lock + 0.0005));
+    }
+
+    /// Phase-locked time of the latest capture.
+    pub fn locked_timestamp_sec(&self) -> Option<f64> {
+        self.lock_sec
+    }
+
+    /// Phase-locked time of the capture before it (`None` right after a sequence (re)start).
+    pub fn previous_locked_timestamp_sec(&self) -> Option<f64> {
+        self.prev_lock_sec
+    }
+
+    fn record_capture_cadence(&mut self, timestamp_sec: f64) -> bool {
         let Some(previous) = self.last_timestamp_sec.replace(timestamp_sec) else {
             self.idle_streak = 0;
             self.fast_outlier_streak = 0;
@@ -143,6 +208,9 @@ impl FrametimeTracker {
         self.last_timestamp_sec = None;
         self.idle_streak = 0;
         self.fast_outlier_streak = 0;
+        self.lock_sec = None;
+        self.prev_lock_sec = None;
+        self.pll_err_streak = 0;
     }
 
     /// Records a positive frametime delta in seconds and returns whether it was accepted.
@@ -270,6 +338,9 @@ impl FrametimeTracker {
         self.fast_outlier_streak = 0;
         self.recovery_streak = 0;
         self.shift_streak = 0;
+        self.lock_sec = None;
+        self.prev_lock_sec = None;
+        self.pll_err_streak = 0;
     }
 }
 
@@ -414,6 +485,58 @@ impl InterpolationScheduler {
         steps
     }
 
+    /// Adaptive mode on a continuous visual clock: every output slot `d` (from `next_deadline`,
+    /// spaced `1 / target_fps`) shows source time `d - latency`, so visual steps stay uniform
+    /// across source pairs. Emits the slots whose visual time falls in `(t_prev, t_curr]` (locked
+    /// timestamps), so every alpha is in `(0, 1]`. Returns the plan and step 0's slot (`>=
+    /// next_deadline`; leading slots at or before `t_prev` are skipped). When no slot falls in the
+    /// pair, the real frame is shown at the first slot so the pair is never dropped. Other modes,
+    /// passthrough and invalid input fall back to `plan_interval(t_curr - t_prev)` at `next_deadline`.
+    pub fn plan_anchored(&mut self, t_prev: f64, t_curr: f64, next_deadline: f64, latency: f64) -> (Vec<ScheduledStep>, f64) {
+        let dt = t_curr - t_prev;
+        let target_fps = match self.mode {
+            InterpolationMode::Adaptive { target_fps } => target_fps,
+            InterpolationMode::Fixed { .. } => return (self.plan_interval(dt), next_deadline),
+        };
+        if self.passthrough
+            || !(dt.is_finite() && dt > 0.0 && next_deadline.is_finite() && latency.is_finite())
+            || !target_fps.is_finite()
+            || 1.0 / dt < self.base_framerate_threshold
+            || target_fps <= 1.005 / dt
+        {
+            return (self.plan_interval(dt), next_deadline);
+        }
+        let out_dt = 1.0 / target_fps;
+        // Old configs default to 0.05: snapping a 5% interpolant to the real frame is a visible pop.
+        let snap_tol = self.real_timestamp_tolerance.min(0.005);
+        let mut first = next_deadline;
+        let behind = t_prev + 1e-9 - (first - latency);
+        if behind >= 0.0 {
+            first += ((behind / out_dt).floor() + 1.0) * out_dt;
+            if first - latency <= t_prev + 1e-9 {
+                first += out_dt; // float rounding at an exact slot boundary
+            }
+        }
+        let mut steps = Vec::new();
+        for i in 0..20 {
+            let vis_t = first + i as f64 * out_dt - latency;
+            if vis_t > t_curr + 1e-9 {
+                break;
+            }
+            let raw_alpha = ((vis_t - t_prev) / dt).min(1.0);
+            let is_real = (1.0 - raw_alpha) <= snap_tol;
+            steps.push(ScheduledStep {
+                alpha: if is_real { 1.0 } else { raw_alpha as f32 },
+                is_interpolated: !is_real,
+                output_dt_sec: out_dt,
+            });
+        }
+        if steps.is_empty() {
+            steps.push(ScheduledStep { alpha: 1.0, is_interpolated: false, output_dt_sec: out_dt });
+        }
+        (steps, first)
+    }
+
     /// Discards fractional output phase when the source sequence is interrupted.
     pub fn reset_phase(&mut self) {
         self.accumulator = 0.0;
@@ -501,6 +624,18 @@ pub struct OutputTimeline {
     last_source: Option<i64>,
     output_id: u64,
     pub expired_slots: u64,
+    /// Output deadline minus the locked source time it is anchored to (`None`: unlocked).
+    latency: Option<f64>,
+}
+
+/// How a source's first output is pinned to the output grid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Step0Anchor {
+    /// Adaptive: the exact slot `plan_anchored` computed the alphas for; submitted at
+    /// `slot.max(earliest)` (never a burst).
+    Planned(f64),
+    /// Fixed: locked source time; the grid slews toward `time + latency` by <= 0.2% of an interval.
+    Slew(f64),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -519,10 +654,54 @@ impl OutputTimeline {
         self.last_phase = None;
         self.last_submission = None;
         self.last_source = None;
+        self.latency = None;
     }
 
     pub fn record_submission(&mut self, submitted_at: f64) {
         self.last_submission = Some(submitted_at);
+    }
+
+    pub fn latency_sec(&self) -> Option<f64> {
+        self.latency
+    }
+
+    /// Next output slot on the current grid, never before `available_at`.
+    pub fn next_deadline_hint(&self, available_at: f64, interval: f64) -> f64 {
+        self.last_phase.map_or(available_at + interval, |last| (last + interval).max(available_at))
+    }
+
+    /// Learns the latency that lets a step 0 anchored at `locked_source_sec` finish its GPU work
+    /// (`ready_sec`) 0.5 ms before its slot, so VRR never flips on GPU completion. Rises at once,
+    /// decays by 0.2% of `interval` per call; capped at 2.5 intervals so a stall cannot lock it high.
+    pub fn observe_ready(&mut self, locked_source_sec: f64, ready_sec: f64, interval: f64) -> f64 {
+        let cap = interval * 2.5;
+        let needed = (ready_sec - locked_source_sec + 0.0005).max(0.001).min(cap);
+        let lat = match self.latency {
+            // `min(cap)`: a shrinking interval must not keep a latency learned at the slower rate.
+            Some(lat) if lat.is_finite() && needed <= lat => (lat - 0.002 * interval).max(needed).min(cap),
+            _ => needed,
+        };
+        self.latency = Some(lat);
+        lat
+    }
+
+    /// Adaptive pair setup on the visual clock (`visual time = deadline - latency`). Returns step 0's
+    /// slot and the latency for `plan_anchored`. When step 0 would not be GPU-ready (`ready`) 0.5 ms
+    /// before its slot, latency rises and the grid shifts by the same shortfall: one longer display
+    /// interval, no visual jump. An expired grid (stall) reseeds at `ready` without raising latency.
+    /// The grid itself only moves when step 0 is admitted (`schedule_locked` with `Step0Anchor::Planned`).
+    pub fn anchor_pair(&mut self, t_prev: f64, now: f64, ready: f64, out_dt: f64, source_dt: f64) -> (f64, f64) {
+        let live = self.last_phase.filter(|last| last + 2.0 * out_dt > now);
+        // Source time step 0 shows if the grid and latency stay as they are.
+        let vis0 = match (self.latency, live) {
+            (Some(lat), Some(last)) => last + out_dt - lat,
+            (Some(lat), None) => ready + 0.0005 - lat,
+            (None, _) => t_prev,
+        };
+        let lat = self.observe_ready(vis0, ready, source_dt);
+        // Expired grid: match `schedule_locked`'s `earliest` floor (`lat` may have been capped down after a rate rise).
+        let earliest = if live.is_none() { self.last_submission.map_or(now, |s| now.max(s + 0.75 * out_dt)) } else { f64::NEG_INFINITY };
+        (self.next_deadline_hint((vis0 + lat).max(earliest), out_dt), lat)
     }
 
     pub fn schedule(
@@ -533,6 +712,28 @@ impl OutputTimeline {
         source_time: f64,
         alpha: f32,
     ) -> Option<ScheduledOutput> {
+        self.schedule_locked(available_at, interval, source_id, source_time, alpha, None)
+    }
+
+    /// `schedule` plus phase lock for a source's first output (`step0_anchor`); see `Step0Anchor`.
+    pub fn schedule_locked(
+        &mut self,
+        available_at: f64,
+        interval: f64,
+        source_id: i64,
+        source_time: f64,
+        alpha: f32,
+        step0_anchor: Option<Step0Anchor>,
+    ) -> Option<ScheduledOutput> {
+        let lock = match step0_anchor {
+            Some(Step0Anchor::Slew(anchor)) => self.latency.map(|lat| anchor + lat),
+            _ => None,
+        }
+        .filter(|t| t.is_finite());
+        let planned = match step0_anchor {
+            Some(Step0Anchor::Planned(d)) if d.is_finite() => Some(d),
+            _ => None,
+        };
         if !available_at.is_finite()
             || !source_time.is_finite()
             || !interval.is_finite()
@@ -546,25 +747,39 @@ impl OutputTimeline {
         let earliest = self.last_submission.map_or(available_at, |last| {
             available_at.max(last + (1.0 - JITTER_FRACTION) * interval)
         });
-        let (deadline, phase) = self.last_phase.map_or_else(
-            || {
-                // Reserve capture headroom when seeding the clock.
-                let headroom = if alpha < 1.0 && self.last_source != Some(source_id) {
-                    JITTER_FRACTION * interval
-                } else {
-                    0.0
-                };
-                let first = earliest.max(available_at + headroom) + interval;
-                (first, first)
-            },
-            |last| {
-                // A late output (even several slots late) is shown when ready and re-anchors the grid there:
-                // holding it for the next slot adds latency, and keeping the old grid makes the following
-                // outputs catch up at the 0.75-slot spacing floor (a burst).
-                let deadline = (last + interval).max(earliest);
-                (deadline, deadline)
-            },
-        );
+        // The planned slot is the one the pair's alphas were computed for: submit exactly there
+        // (on a live grid it already continues `last_phase`; after a stall it re-anchors the grid).
+        let (deadline, phase) = if let Some(d) = planned {
+            let d = d.max(earliest);
+            (d, d)
+        } else {
+            self.last_phase.map_or_else(
+                || {
+                    if let Some(target) = lock {
+                        let first = earliest.max(target).max(available_at + JITTER_FRACTION * interval);
+                        return (first, first);
+                    }
+                    // Reserve capture headroom when seeding the clock.
+                    let headroom = if alpha < 1.0 && self.last_source != Some(source_id) {
+                        JITTER_FRACTION * interval
+                    } else {
+                        0.0
+                    };
+                    let first = earliest.max(available_at + headroom) + interval;
+                    (first, first)
+                },
+                |last| {
+                    let nominal = last + interval;
+                    let max_slew = 0.002 * interval;
+                    let nominal = lock.map_or(nominal, |target| nominal + (target - nominal).clamp(-max_slew, max_slew));
+                    // A late output (even several slots late) is shown when ready and re-anchors the grid there:
+                    // holding it for the next slot adds latency, and keeping the old grid makes the following
+                    // outputs catch up at the 0.75-slot spacing floor (a burst).
+                    let deadline = nominal.max(earliest);
+                    (deadline, deadline)
+                },
+            )
+        };
         if let Some(last) = self.last_phase {
             self.expired_slots += (((deadline - last) / interval + 1e-6).floor() as u64).saturating_sub(1);
         }
@@ -1575,5 +1790,304 @@ mod tests {
             t.record_delta(1.0 / 60.0);
         }
         assert!(t.pacing_frametime_sec() > t.average_frametime_sec() * 1.02, "real 71->60 shift must follow EMA");
+    }
+
+    // C53 wobble regression: deterministic render-loop simulation (mirrors flowscale-core render_loop).
+    // VRR display: flip = max(deadline, gpu_done). Step 0 carries motion (2.9 ms), later interpolants 1.1 ms.
+
+    /// One capture: game content time and its reported capture timestamp.
+    struct Frame {
+        content: f64,
+        ts: f64,
+    }
+
+    struct WobbleRun {
+        vis_saw_p90: f64,
+        disp_saw_p90: f64,
+        drops: u64,
+        alphas: Vec<f32>,
+        /// (capture index, latency) per anchored pair.
+        latency: Vec<(usize, f64)>,
+    }
+
+    /// Deterministic uniform noise in [-1, 1].
+    fn noise(seed: &mut u64) -> f64 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*seed >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+    }
+
+    fn jittered(contents: &[f64], jitter: f64) -> Vec<Frame> {
+        let mut seed = 0xC53;
+        contents.iter().map(|&c| Frame { content: c, ts: 1.0 + c + jitter * noise(&mut seed) }).collect()
+    }
+
+    fn uniform(fps: f64, n: usize) -> Vec<f64> {
+        (0..n).map(|k| k as f64 / fps).collect()
+    }
+
+    /// p90 of |dt[i] - dt[i-1]| / mean(dt).
+    fn saw_p90(times: &[f64]) -> f64 {
+        let dts: Vec<f64> = times.windows(2).map(|w| w[1] - w[0]).collect();
+        let mean = dts.iter().sum::<f64>() / dts.len() as f64;
+        let mut saw: Vec<f64> = dts.windows(2).map(|w| (w[1] - w[0]).abs() / mean).collect();
+        saw.sort_by(f64::total_cmp);
+        saw[saw.len() * 9 / 10]
+    }
+
+    fn simulate(mode: InterpolationMode, frames: &[Frame]) -> WobbleRun {
+        const DELIVERY: f64 = 0.001;
+        const STEP0_GPU: f64 = 0.0029;
+        const STEP_GPU: f64 = 0.0011;
+        const REAL_GPU: f64 = 0.0004;
+        let mut tracker = FrametimeTracker::new(15, 6.0);
+        let mut sched = InterpolationScheduler::new(mode, 10.0, 0.005);
+        let mut tl = OutputTimeline::default();
+        let (mut cpu_free, mut gpu_free, mut drops) = (0.0f64, 0.0f64, 0u64);
+        let (mut outputs, mut alphas, mut latency) = (Vec::new(), Vec::new(), Vec::new());
+        let mut prev_content = None;
+        for (k, f) in frames.iter().enumerate() {
+            tracker.record_capture_timestamp(f.ts);
+            let Some(content_prev) = prev_content.replace(f.content) else { continue };
+            let now = (f.ts + DELIVERY).max(cpu_free);
+            let p = tracker.pacing_frametime_sec();
+            let dt = if p > 0.0 { p } else { 1.0 / 60.0 };
+            let ready = now + STEP0_GPU;
+            let t_curr = tracker.locked_timestamp_sec().unwrap();
+            let (steps, anchor) = match (mode, tracker.previous_locked_timestamp_sec()) {
+                (InterpolationMode::Adaptive { target_fps }, Some(t_prev)) if t_curr > t_prev => {
+                    let (next_d, lat) = tl.anchor_pair(t_prev, now, ready, 1.0 / target_fps, dt);
+                    latency.push((k, lat));
+                    let (steps, d0) = sched.plan_anchored(t_prev, t_curr, next_d, lat);
+                    (steps, Some(Step0Anchor::Planned(d0)))
+                }
+                (InterpolationMode::Fixed { .. }, _) => {
+                    let steps = sched.plan_interval(dt);
+                    if let Some(first) = steps.first() {
+                        latency.push((k, tl.observe_ready(t_curr, ready, first.output_dt_sec)));
+                    }
+                    (steps, Some(Step0Anchor::Slew(t_curr)))
+                }
+                _ => (sched.plan_interval(dt), None),
+            };
+            let (mut cpu, mut motion) = (now, false);
+            for (i, step) in steps.iter().enumerate() {
+                let expired = tl.expired_slots;
+                let lock = anchor.filter(|_| i == 0);
+                let Some(ticket) = tl.schedule_locked(cpu, step.output_dt_sec, k as i64, f.ts, step.alpha, lock) else {
+                    drops += 1;
+                    continue;
+                };
+                drops += tl.expired_slots - expired;
+                let cost = if !step.is_interpolated {
+                    REAL_GPU
+                } else if motion {
+                    STEP_GPU
+                } else {
+                    motion = true;
+                    STEP0_GPU
+                };
+                let done = cpu.max(gpu_free) + cost;
+                gpu_free = done;
+                cpu = ticket.deadline.max(cpu);
+                tl.record_submission(cpu);
+                let vis = content_prev + f64::from(step.alpha) * (f.content - content_prev);
+                outputs.push((ticket.deadline.max(done), vis));
+                alphas.push(step.alpha);
+            }
+            cpu_free = cpu;
+        }
+        // Skip the first second: latency and grid warm-up.
+        let warm = frames[0].ts + 1.0;
+        let kept: Vec<(f64, f64)> = outputs.into_iter().filter(|(flip, _)| *flip >= warm).collect();
+        let flips: Vec<f64> = kept.iter().map(|o| o.0).collect();
+        let vis: Vec<f64> = kept.iter().map(|o| o.1).collect();
+        WobbleRun { vis_saw_p90: saw_p90(&vis), disp_saw_p90: saw_p90(&flips), drops, alphas, latency }
+    }
+
+    fn report(name: &str, run: &WobbleRun) {
+        println!("{name}: vis_saw_p90={:.4} disp_saw_p90={:.4} drops={}", run.vis_saw_p90, run.disp_saw_p90, run.drops);
+    }
+
+    const TO_144: InterpolationMode = InterpolationMode::Adaptive { target_fps: 144.0 };
+
+    #[test]
+    fn wobble_dxgi_60_to_144_jittered() {
+        let run = simulate(TO_144, &jittered(&uniform(60.0, 600), 0.0015));
+        report("dxgi 60->144 +-1.5ms", &run);
+        assert!(run.vis_saw_p90 < 0.03 && run.disp_saw_p90 < 0.02 && run.drops == 0);
+    }
+
+    #[test]
+    fn wobble_wgc_60_to_144_vblank_quantized() {
+        let vblank = 1.0 / 144.0;
+        let frames: Vec<Frame> = uniform(60.0, 600)
+            .into_iter()
+            .map(|c| Frame { content: c, ts: 1.0 + (c / vblank - 1e-9).ceil() * vblank })
+            .collect();
+        let run = simulate(TO_144, &frames);
+        report("wgc 60->144 vblank", &run);
+        assert!(run.vis_saw_p90 < 0.04 && run.disp_saw_p90 < 0.02 && run.drops == 0);
+    }
+
+    #[test]
+    fn wobble_dxgi_64_to_144_jittered() {
+        let run = simulate(TO_144, &jittered(&uniform(64.0, 640), 0.0015));
+        report("dxgi 64->144 +-1.5ms", &run);
+        assert!(run.vis_saw_p90 < 0.05 && run.disp_saw_p90 < 0.02 && run.drops == 0);
+    }
+
+    #[test]
+    fn wobble_variable_52_to_68_ramp() {
+        // Triangle ramp 52 -> 68 -> 52 FPS over 10 s.
+        let mut contents = vec![0.0];
+        while *contents.last().unwrap() < 10.0 {
+            let c = *contents.last().unwrap();
+            let fps = 52.0 + 16.0 * (1.0 - (c / 5.0 - 1.0f64).abs());
+            contents.push(c + 1.0 / fps);
+        }
+        let run = simulate(TO_144, &jittered(&contents, 0.0));
+        report("variable 52..68->144", &run);
+        assert!(run.vis_saw_p90 < 0.05 && run.disp_saw_p90 < 0.02 && run.drops == 0);
+    }
+
+    #[test]
+    fn wobble_fixed_2x_72_to_144() {
+        let run = simulate(InterpolationMode::Fixed { multiplier: 2.0 }, &jittered(&uniform(72.0, 720), 0.0));
+        report("fixed 2x 72->144", &run);
+        assert!(run.alphas.chunks(2).all(|pair| pair == [0.5, 1.0]), "alphas {:?}", &run.alphas[..8]);
+        assert!(run.disp_saw_p90 < 0.02 && run.drops == 0);
+    }
+
+    #[test]
+    fn wobble_hitch_and_rate_step_resync_without_runaway_latency() {
+        // 60 FPS, a 50 ms stall at capture 300, then 45 FPS from capture 450.
+        let mut contents = uniform(60.0, 300);
+        let hitch_at = contents.len();
+        let mut c = contents[hitch_at - 1] + 1.0 / 60.0 + 0.05;
+        for k in hitch_at..700 {
+            contents.push(c);
+            c += if k < 450 { 1.0 / 60.0 } else { 1.0 / 45.0 };
+        }
+        let frames = jittered(&contents, 0.0);
+        let mut tracker = FrametimeTracker::new(15, 6.0);
+        let errs: Vec<f64> = frames
+            .iter()
+            .map(|f| {
+                tracker.record_capture_timestamp(f.ts);
+                tracker.locked_timestamp_sec().unwrap() - f.ts
+            })
+            .collect();
+        let max_err = |r: std::ops::Range<usize>| errs[r].iter().fold(0.0f64, |m, e| m.max(e.abs()));
+        println!("lock error max: hitch+1..20 {:.2} ms, step+1..20 {:.2} ms, k>=500 {:.3} ms",
+            max_err(hitch_at + 1..hitch_at + 20) * 1e3, max_err(451..470) * 1e3, max_err(500..700) * 1e3);
+        assert_eq!(errs[hitch_at], 0.0, "hitch must resync on the hitch frame");
+        assert!(errs[451..=453].contains(&0.0), "60->45 step must resync within 3 frames");
+        assert!(max_err(500..700) < 0.001, "lock must settle at 45 FPS");
+        let run = simulate(TO_144, &frames);
+        report("hitch + 60->45 step", &run);
+        let lat_at = |k: usize| run.latency.iter().find(|(i, _)| *i >= k).unwrap().1;
+        let before = lat_at(hitch_at - 1);
+        println!("latency: before hitch {:.2} ms, hitch+30 {:.2} ms, end {:.2} ms",
+            before * 1e3, lat_at(hitch_at + 30) * 1e3, run.latency.last().unwrap().1 * 1e3);
+        assert!(lat_at(hitch_at + 30) < before + 0.001, "hitch raised latency");
+        assert!(run.latency.iter().all(|&(_, lat)| lat < 2.5 / 45.0));
+        assert!(run.latency.last().unwrap().1 < 1.0 / 45.0 + 0.008, "runaway latency at 45 FPS");
+    }
+
+    #[test]
+    fn pll_fps_step_60_to_120_and_60_to_30_preserves_real_span() {
+        for to_fps in [120.0, 30.0] {
+            let mut tracker = FrametimeTracker::new(15, 6.0);
+            let (mut ts, mut prev_ts) = (1.0, None::<f64>);
+            let (mut min_span, mut max_span, mut snaps) = (f64::MAX, 0.0f64, 0);
+            for k in 0..240 {
+                ts += if k < 120 { 1.0 / 60.0 } else { 1.0 / to_fps };
+                tracker.record_capture_timestamp(ts);
+                if k == 60 {
+                    // A rejected sub-0.5 ms sample must not move the PLL.
+                    let before = (tracker.locked_timestamp_sec(), tracker.previous_locked_timestamp_sec());
+                    tracker.record_capture_timestamp(ts + 0.0003);
+                    assert_eq!((tracker.locked_timestamp_sec(), tracker.previous_locked_timestamp_sec()), before);
+                }
+                if let (Some(lock), Some(prev), true) =
+                    (tracker.locked_timestamp_sec(), tracker.previous_locked_timestamp_sec(), k >= 120)
+                {
+                    if lock == ts {
+                        snaps += 1;
+                        assert_eq!(prev, prev_ts.unwrap(), "snap at {k} must pair with the measured previous capture");
+                    }
+                    min_span = min_span.min(lock - prev);
+                    max_span = max_span.max(lock - prev);
+                }
+                prev_ts = Some(ts);
+            }
+            println!("60->{to_fps}: span min {:.2} ms max {:.2} ms, snaps {snaps}", min_span * 1e3, max_span * 1e3);
+            assert!(snaps > 0, "60->{to_fps} never resynced");
+            assert!(min_span >= 0.9 / to_fps.max(60.0), "60->{to_fps} compressed span {min_span}");
+            assert!(max_span <= 1.05 / to_fps.min(60.0), "60->{to_fps} stretched span {max_span}");
+        }
+    }
+
+    #[test]
+    fn plan_anchored_never_emits_double_zero_or_empty_plan() {
+        let mut sched = InterpolationScheduler::new(TO_144, 10.0, 0.005);
+        let (t_prev, t_curr, lat, out_dt) = (1.0, 1.0 + 1.0 / 60.0, 0.02, 1.0 / 144.0);
+        // Step 0 one slot before t_prev (old: two alpha-0 interpolants), and exactly at t_prev.
+        for (early, skipped) in [(out_dt, 2.0), (0.0, 1.0)] {
+            let next = t_prev - early + lat;
+            let (steps, d0) = sched.plan_anchored(t_prev, t_curr, next, lat);
+            assert!((d0 - (next + skipped * out_dt)).abs() < 1e-12, "first emitted slot {d0}");
+            assert!(d0 - lat > t_prev);
+            assert!(!steps.is_empty() && steps.iter().all(|s| s.alpha > 0.0 && s.alpha <= 1.0), "{steps:?}");
+            assert!(steps.windows(2).all(|w| w[0].alpha < w[1].alpha));
+        }
+        // Every slot past t_curr: the real frame is still shown, at the first slot.
+        let next = t_curr + lat + 0.001;
+        let (steps, d0) = sched.plan_anchored(t_prev, t_curr, next, lat);
+        assert_eq!(d0, next);
+        assert_eq!(steps, vec![ScheduledStep { alpha: 1.0, is_interpolated: false, output_dt_sec: out_dt }]);
+    }
+
+    #[test]
+    fn expired_grid_planned_slot_matches_submitted_ticket() {
+        let (out_dt, src) = (1.0 / 144.0, 1.0 / 60.0);
+        let mut tl = OutputTimeline::default();
+        let mut sched = InterpolationScheduler::new(TO_144, 10.0, 0.005);
+        for k in 1..=40i64 {
+            let t_prev = 1.0 + (k - 1) as f64 * src;
+            let t_curr = t_prev + src;
+            // k == 20: GPU-late step 0 raises latency on a live grid; k == 30: 100 ms stall.
+            let now = t_curr + 0.001 + if k == 30 { 0.1 } else { 0.0 };
+            let ready = now + if k == 20 { 0.008 } else { 0.0029 };
+            let phase_before = tl.last_phase;
+            let (next, lat) = tl.anchor_pair(t_prev, now, ready, out_dt, src);
+            assert_eq!(tl.last_phase, phase_before, "anchor_pair moved the grid before admission");
+            let (steps, d0) = sched.plan_anchored(t_prev, t_curr, next, lat);
+            // A rejected admission discards its candidate; the live timeline is untouched.
+            let mut rejected = tl.clone();
+            rejected.schedule_locked(now, out_dt, k, t_curr, steps[0].alpha, Some(Step0Anchor::Planned(d0)));
+            assert_eq!(tl.last_phase, phase_before);
+            for (i, s) in steps.iter().enumerate() {
+                let anchor = (i == 0).then_some(Step0Anchor::Planned(d0));
+                let ticket = tl.schedule_locked(now, s.output_dt_sec, k, t_curr, s.alpha, anchor).unwrap();
+                if i == 0 {
+                    assert_eq!(ticket.deadline, d0, "pair {k}: planned slot != submitted slot");
+                    if k == 30 {
+                        assert!(ticket.deadline >= ready + 0.0005 - 1e-12, "stalled pair issued before GPU ready");
+                    }
+                }
+                tl.record_submission(ticket.deadline);
+            }
+        }
+    }
+
+    #[test]
+    fn latency_reclamps_when_interval_shrinks() {
+        let mut tl = OutputTimeline::default();
+        let slow = tl.observe_ready(1.0, 1.0 + 0.0174, 1.0 / 30.0);
+        assert!(slow > 0.017);
+        let fast = tl.observe_ready(2.0, 2.0 + 0.001, 1.0 / 240.0);
+        assert!(fast <= 2.5 / 240.0 + 1e-12, "latency {fast} above the 240 FPS cap");
+        assert_eq!(tl.latency_sec(), Some(fast));
     }
 }

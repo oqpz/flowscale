@@ -672,9 +672,12 @@ impl OutputTimeline {
 
     /// Learns the latency that lets a step 0 anchored at `locked_source_sec` finish its GPU work
     /// (`ready_sec`) 0.5 ms before its slot, so VRR never flips on GPU completion. Rises at once,
-    /// decays by 0.2% of `interval` per call; capped at 2.5 intervals so a stall cannot lock it high.
+    /// decays by 0.2% of `interval` per call; capped at 1.65 intervals to stay below source expiry.
     pub fn observe_ready(&mut self, locked_source_sec: f64, ready_sec: f64, interval: f64) -> f64 {
-        let cap = interval * 2.5;
+        self.observe_ready_capped(locked_source_sec, ready_sec, interval, interval * 1.65)
+    }
+
+    fn observe_ready_capped(&mut self, locked_source_sec: f64, ready_sec: f64, interval: f64, cap: f64) -> f64 {
         let needed = (ready_sec - locked_source_sec + 0.0005).max(0.001).min(cap);
         let lat = match self.latency {
             // `min(cap)`: a shrinking interval must not keep a latency learned at the slower rate.
@@ -690,7 +693,7 @@ impl OutputTimeline {
     /// before its slot, latency rises and the grid shifts by the same shortfall: one longer display
     /// interval, no visual jump. An expired grid (stall) reseeds at `ready` without raising latency.
     /// The grid itself only moves when step 0 is admitted (`schedule_locked` with `Step0Anchor::Planned`).
-    pub fn anchor_pair(&mut self, t_prev: f64, now: f64, ready: f64, out_dt: f64, source_dt: f64) -> (f64, f64) {
+    pub fn anchor_pair(&mut self, t_prev: f64, now: f64, ready: f64, out_dt: f64, source_dt: f64, cap_age: f64) -> (f64, f64) {
         let live = self.last_phase.filter(|last| last + 2.0 * out_dt > now);
         // Source time step 0 shows if the grid and latency stay as they are.
         let vis0 = match (self.latency, live) {
@@ -698,7 +701,9 @@ impl OutputTimeline {
             (Some(lat), None) => ready + 0.0005 - lat,
             (None, _) => t_prev,
         };
-        let lat = self.observe_ready(vis0, ready, source_dt);
+        // Latency includes capture age; the source expiry window starts at arrival.
+        let cap = cap_age.max(0.0) + source_dt * 1.65;
+        let lat = self.observe_ready_capped(vis0, ready, source_dt, cap);
         // Expired grid: match `schedule_locked`'s `earliest` floor (`lat` may have been capped down after a rate rise).
         let earliest = if live.is_none() { self.last_submission.map_or(now, |s| now.max(s + 0.75 * out_dt)) } else { f64::NEG_INFINITY };
         (self.next_deadline_hint((vis0 + lat).max(earliest), out_dt), lat)
@@ -1855,7 +1860,7 @@ mod tests {
             let t_curr = tracker.locked_timestamp_sec().unwrap();
             let (steps, anchor) = match (mode, tracker.previous_locked_timestamp_sec()) {
                 (InterpolationMode::Adaptive { target_fps }, Some(t_prev)) if t_curr > t_prev => {
-                    let (next_d, lat) = tl.anchor_pair(t_prev, now, ready, 1.0 / target_fps, dt);
+                    let (next_d, lat) = tl.anchor_pair(t_prev, now, ready, 1.0 / target_fps, dt, 0.0);
                     latency.push((k, lat));
                     let (steps, d0) = sched.plan_anchored(t_prev, t_curr, next_d, lat);
                     (steps, Some(Step0Anchor::Planned(d0)))
@@ -1990,7 +1995,7 @@ mod tests {
         println!("latency: before hitch {:.2} ms, hitch+30 {:.2} ms, end {:.2} ms",
             before * 1e3, lat_at(hitch_at + 30) * 1e3, run.latency.last().unwrap().1 * 1e3);
         assert!(lat_at(hitch_at + 30) < before + 0.001, "hitch raised latency");
-        assert!(run.latency.iter().all(|&(_, lat)| lat < 2.5 / 45.0));
+        assert!(run.latency.iter().all(|&(_, lat)| lat <= 1.65 / 45.0));
         assert!(run.latency.last().unwrap().1 < 1.0 / 45.0 + 0.008, "runaway latency at 45 FPS");
     }
 
@@ -2060,7 +2065,7 @@ mod tests {
             let now = t_curr + 0.001 + if k == 30 { 0.1 } else { 0.0 };
             let ready = now + if k == 20 { 0.008 } else { 0.0029 };
             let phase_before = tl.last_phase;
-            let (next, lat) = tl.anchor_pair(t_prev, now, ready, out_dt, src);
+            let (next, lat) = tl.anchor_pair(t_prev, now, ready, out_dt, src, 0.0);
             assert_eq!(tl.last_phase, phase_before, "anchor_pair moved the grid before admission");
             let (steps, d0) = sched.plan_anchored(t_prev, t_curr, next, lat);
             // A rejected admission discards its candidate; the live timeline is untouched.
@@ -2087,7 +2092,7 @@ mod tests {
         let slow = tl.observe_ready(1.0, 1.0 + 0.0174, 1.0 / 30.0);
         assert!(slow > 0.017);
         let fast = tl.observe_ready(2.0, 2.0 + 0.001, 1.0 / 240.0);
-        assert!(fast <= 2.5 / 240.0 + 1e-12, "latency {fast} above the 240 FPS cap");
+        assert!((fast - 1.65 / 240.0).abs() < 1e-12, "latency {fast} did not match the 240 FPS cap");
         assert_eq!(tl.latency_sec(), Some(fast));
     }
 }

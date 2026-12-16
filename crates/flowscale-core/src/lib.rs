@@ -45,6 +45,7 @@ use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::System::Performance::QueryPerformanceCounter;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
     REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -1432,8 +1433,8 @@ fn fallback_output_interval(fg_requested: bool, mode: InterpolationMode, dt: f64
 
 /// `Ok(Err(reason))` = this output is dropped (no Present); `reason` is the telemetry drop reason.
 fn prepare_output(sc: &OverlaySwapChain, pacer: &HybridPacer, timeline: &mut OutputTimeline, reporter: &SessionReporter,
-    source_id: i64, source_time: f64, alpha: f32, interval: f64, work_hint_sec: f64, step0_anchor: Option<Step0Anchor>,
-    producer: &CaptureProducer, source_interval: f64, latency_ready: &mut bool,
+    source_id: i64, source_time: f64, source_arrived_at: f64, alpha: f32, interval: f64, work_hint_sec: f64,
+    step0_anchor: Option<Step0Anchor>, producer: &CaptureProducer, source_interval: f64, latency_ready: &mut bool,
     mut trace: Option<&mut OutputTrace>) -> Result<Result<ScheduledOutput, &'static str>, GpuError> {
     let available = pacer.now_sec();
     let ready = available + work_hint_sec.max(0.0);
@@ -1445,7 +1446,8 @@ fn prepare_output(sc: &OverlaySwapChain, pacer: &HybridPacer, timeline: &mut Out
         }
         return Ok(Err("ScheduleRejected"));
     };
-    let source_expiry = || source_expiry_for(alpha, producer.has_fresh_frame(), source_time, source_interval);
+    // Expiry runs from when the source actually reached us, not its (possibly aged) capture stamp.
+    let source_expiry = || source_expiry_for(alpha, producer.has_fresh_frame(), source_time.max(source_arrived_at), source_interval);
     let wait_start = pacer.now_sec();
     let already_ready = *latency_ready;
     let waited = if already_ready {
@@ -1758,6 +1760,8 @@ fn pump_window_messages() {
 struct CapturedSlot {
     frame: CapturedFrame,
     cursor_embedded: bool,
+    /// QPC seconds (`HybridPacer::now_sec` clock) when the producer stored the frame.
+    arrived_at: f64,
 }
 
 enum CapturePoll {
@@ -1956,9 +1960,12 @@ impl CaptureProducer {
                                     );
                                 }
                                 if !frame.is_duplicate && frame.texture.is_some() {
+                                    let mut arrived_qpc = 0i64;
+                                    let _ = unsafe { QueryPerformanceCounter(&mut arrived_qpc) };
                                     let superseded = guard.latest.replace(CapturedSlot {
                                         frame,
                                         cursor_embedded: cursor_emb,
+                                        arrived_at: arrived_qpc as f64 * qpc_tick_sec,
                                     });
                                     if superseded.is_some() {
                                         guard.superseded_count =
@@ -2496,6 +2503,7 @@ fn render_loop(
     };
     let mut latency_ready = false;
     let mut source_id = 0i64;
+    let mut source_arrived_at = 0.0f64;
     let mut previous_source_id = 0i64;
     let mut output_trace = OutputTrace::from_env();
     if let Some(trace) = output_trace.as_mut() {
@@ -2778,6 +2786,7 @@ fn render_loop(
                     CapturePoll::Frame(CapturedSlot {
                         frame,
                         cursor_embedded: cursor_emb,
+                        arrived_at: pacer.now_sec(),
                     }),
                     disc,
                     qlen,
@@ -2788,9 +2797,11 @@ fn render_loop(
                 producer.poll_or_wait_latest(!back_buffer_needs_frame, Duration::from_millis(4))
             };
 
+        let mut frame_arrived_at = 0.0;
         let frame = match poll {
             CapturePoll::Frame(slot) => {
                 cursor_embedded = slot.cursor_embedded;
+                frame_arrived_at = slot.arrived_at;
                 if std::mem::take(&mut desktop_unavailable) {
                     geometry_dirty = true;
                     recovered_frame = Some(slot.frame);
@@ -2958,6 +2969,7 @@ fn render_loop(
             }
             resume_at = None;
             source_id = captured_frame.timestamp_qpc;
+            source_arrived_at = frame_arrived_at;
             let source_format = captured_frame.format().unwrap_or(DXGI_FORMAT_B8G8R8A8_UNORM);
             let mut tex = captured_frame.texture.take().unwrap();
             let internal_format = if profile.hdr_support { DXGI_FORMAT_R16G16B16A16_FLOAT } else { source_format };
@@ -3107,10 +3119,13 @@ fn render_loop(
             // alphas; step 0 goes to its planned slot (Adaptive) or slews toward `anchor + latency`
             // (Fixed) so its GPU work ends before the flip.
             let locked_curr = tracker.locked_timestamp_sec().or(tracker.last_timestamp_sec()).unwrap_or(0.0);
-            let step0_ready = pacer.now_sec() + fg_work.seconds_for(true, true);
+            // Latency is learned from true arrival, so render-loop backlog doesn't inflate it.
+            let arrival = if source_arrived_at > 0.0 { source_arrived_at } else { pacer.now_sec() };
+            let step0_ready = arrival + fg_work.seconds_for(true, true);
             let (steps, step0_anchor) = match (interp_mode, tracker.previous_locked_timestamp_sec()) {
                 (InterpolationMode::Adaptive { target_fps }, Some(t_prev)) if locked_curr > t_prev && !passthrough => {
-                    let (next_d, lat) = timeline.anchor_pair(t_prev, pacer.now_sec(), step0_ready, 1.0 / target_fps, dt);
+                    let cap_age = (arrival - locked_curr).max(0.0);
+                    let (next_d, lat) = timeline.anchor_pair(t_prev, pacer.now_sec(), step0_ready, 1.0 / target_fps, dt, cap_age);
                     let (steps, d0) = sched.plan_anchored(t_prev, locked_curr, next_d, lat);
                     (steps, Some(Step0Anchor::Planned(d0)))
                 }
@@ -3186,7 +3201,7 @@ fn render_loop(
                 }
                 let hint = fg_work.seconds_for(step.is_interpolated, needs_motion);
                 let ticket = match prepare_output(
-                    &sc, &pacer, &mut timeline, reporter, source_id, source_time, step.alpha,
+                    &sc, &pacer, &mut timeline, reporter, source_id, source_time, arrival, step.alpha,
                     step.output_dt_sec, hint, step0_anchor.filter(|_| step_idx == 0), &producer, dt,
                     &mut latency_ready, output_trace.as_mut(),
                 ).map_err(|e| e.to_string())? {
@@ -3268,7 +3283,7 @@ fn render_loop(
             let hint = pipeline.last_gpu_timings().map_or(0.001, |(_,_,u)| f64::from(u)/1000.0);
             let ticket = prepare_output(
                 &sc, &pacer, &mut timeline, reporter, source_id,
-                tracker.last_timestamp_sec().unwrap_or(0.0), 1.0,
+                tracker.last_timestamp_sec().unwrap_or(0.0), source_arrived_at, 1.0,
                 fallback_output_interval(fg_requested, interp_mode, dt), hint, None,
                 &producer, dt, &mut latency_ready, output_trace.as_mut(),
             ).map_err(|e| e.to_string())?.ok();
@@ -3763,6 +3778,125 @@ mod tests {
         // A stall (pacing slower than the average) keeps the planned slot.
         assert!((budget_interval(0.05, cadence, 0.1) - 0.05).abs() < 1e-12);
         assert_eq!(budget_interval(0.01, 0.0, 0.0), 0.01);
+    }
+
+    /// Live render_loop pacing sim: real tracker/scheduler/timeline + `prepare_output`'s admission
+    /// (`source_expiry_for` + `admission_wait_budget`, `has_fresh_frame` = next capture delivered).
+    /// Every 30th pair's step-0 GPU work spikes to 8 ms. Latency and expiry run from true arrival.
+    /// Returns (admission drops, output fps, disp_saw p90, vis_saw p90).
+    fn simulate_live_capture(fps: f64, cap_age: f64) -> (u64, f64, f64, f64) {
+        const OUT_DT: f64 = 1.0 / 144.0;
+        const STEP_GPU: f64 = 0.0011;
+        const SPIKE_GPU: f64 = 0.008;
+        let mut seed = 0xC53u64;
+        let mut noise = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+        };
+        // (content time, capture timestamp, arrived-in-mailbox time); +-1.5 ms timestamp jitter.
+        let frames: Vec<(f64, f64, f64)> = (0..(fps * 10.0) as usize)
+            .map(|k| {
+                let c = k as f64 / fps;
+                let ts = 1.0 + c + 0.0015 * noise();
+                (c, ts, ts + cap_age)
+            })
+            .collect();
+        let step0_gpu = |pair: usize| if pair.is_multiple_of(30) { SPIKE_GPU } else { 0.0029 };
+        let mut tracker = FrametimeTracker::new(15, 6.0);
+        let mut sched = InterpolationScheduler::new(InterpolationMode::Adaptive { target_fps: 144.0 }, 10.0, 0.005);
+        let mut timeline = OutputTimeline::default();
+        let (mut cpu_free, mut gpu_free, mut fg_est, mut drops) = (0.0f64, 0.0f64, 0.0029f64, 0u64);
+        let mut outputs = Vec::new();
+        let (mut next, mut prev_content, mut pair) = (0usize, None::<f64>, 0usize);
+        while next < frames.len() {
+            // Latest arrived capture; earlier unconsumed ones are superseded.
+            let now = cpu_free.max(frames[next].2);
+            let mut k = next;
+            while k + 1 < frames.len() && frames[k + 1].2 <= now {
+                k += 1;
+            }
+            let superseded = (k - next) as u32;
+            next = k + 1;
+            let (content, source_time, source_arrived_at) = frames[k];
+            let prev_captured_at = tracker.last_timestamp_sec();
+            let tracked_dt = tracker.average_frametime_sec();
+            let cadence_ok = tracker.record_superseded_timestamp(source_time, superseded);
+            let Some(content_prev) = prev_content.replace(content) else { continue };
+            let p = tracker.pacing_frametime_sec();
+            let dt = if p > 0.0 { p } else { 1.0 / 60.0 };
+            let t_curr = tracker.locked_timestamp_sec().unwrap();
+            let generate = cadence_ok && !should_skip_fg_for_gap(superseded, prev_captured_at, source_time, tracked_dt);
+            let (steps, anchor) = match tracker.previous_locked_timestamp_sec() {
+                Some(t_prev) if generate && t_curr > t_prev => {
+                    let cap_age = (source_arrived_at - t_curr).max(0.0);
+                    let (next_d, lat) = timeline.anchor_pair(t_prev, now, source_arrived_at + fg_est, OUT_DT, dt, cap_age);
+                    let (steps, d0) = sched.plan_anchored(t_prev, t_curr, next_d, lat);
+                    (steps, Some(Step0Anchor::Planned(d0)))
+                }
+                _ => (vec![flowscale_config::pacer::ScheduledStep { alpha: 1.0, is_interpolated: false, output_dt_sec: OUT_DT }], None),
+            };
+            pair += 1;
+            let (mut cpu, mut motion, mut source_stale) = (now, false, false);
+            for (i, step) in steps.iter().enumerate() {
+                if source_stale && step.is_interpolated {
+                    continue;
+                }
+                let mut candidate = timeline.clone();
+                let lock = anchor.filter(|_| i == 0);
+                let ticket = candidate.schedule_locked(cpu, step.output_dt_sec, k as i64, source_time, step.alpha, lock).unwrap();
+                let fresh = frames.get(next).is_some_and(|f| f.2 <= cpu);
+                let expiry = source_expiry_for(step.alpha, fresh, source_time.max(source_arrived_at), dt);
+                if let Err(reason) = admission_wait_budget(cpu, ticket.deadline, step.output_dt_sec, expiry) {
+                    drops += 1;
+                    source_stale |= reason == "SupersededExpiredSource";
+                    continue;
+                }
+                timeline = candidate;
+                let cost = match (step.is_interpolated, motion) {
+                    (false, _) => 0.0004,
+                    (true, true) => STEP_GPU,
+                    (true, false) => step0_gpu(pair),
+                };
+                if step.is_interpolated && !motion {
+                    motion = true;
+                    fg_est = cost;
+                }
+                let done = cpu.max(gpu_free) + cost;
+                gpu_free = done;
+                cpu = ticket.deadline.max(cpu);
+                timeline.record_submission(cpu);
+                outputs.push((ticket.deadline.max(done), content_prev + f64::from(step.alpha) * (content - content_prev)));
+            }
+            cpu_free = cpu;
+        }
+        // Skip the first second (lock + latency warm-up).
+        let kept: Vec<(f64, f64)> = outputs.into_iter().filter(|o| o.0 >= 2.0).collect();
+        let saw_p90 = |xs: Vec<f64>| {
+            let dts: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
+            let mean = dts.iter().sum::<f64>() / dts.len() as f64;
+            let mut saw: Vec<f64> = dts.windows(2).map(|w| (w[1] - w[0]).abs() / mean).collect();
+            saw.sort_by(f64::total_cmp);
+            saw[saw.len() * 9 / 10]
+        };
+        let span = kept.last().unwrap().0 - kept[0].0;
+        let out_fps = (kept.len() - 1) as f64 / span;
+        let disp = saw_p90(kept.iter().map(|o| o.0).collect());
+        let vis = saw_p90(kept.iter().map(|o| o.1).collect());
+        (drops, out_fps, disp, vis)
+    }
+
+    #[test]
+    fn live_capture_age_and_gpu_spikes_never_drop_outputs() {
+        // (source fps, capture age, vis_saw p90 bound)
+        let cases = [(72.0, 0.004, 0.015), (85.0, 0.004, 0.020), (60.0, 0.008, 0.015), (60.0, 0.012, 0.015)];
+        let runs: Vec<_> = cases.iter().map(|&(fps, cap_age, vis_max)| (fps, cap_age, vis_max, simulate_live_capture(fps, cap_age))).collect();
+        for (fps, cap_age, _, (drops, out_fps, disp, vis)) in &runs {
+            println!("{fps}->144 cap_age {:.0} ms: drops={drops} fps={out_fps:.2} disp_saw_p90={disp:.4} vis_saw_p90={vis:.4}", cap_age * 1e3);
+        }
+        for (fps, cap_age, vis_max, (drops, out_fps, disp, vis)) in runs {
+            assert_eq!(drops, 0, "{fps} FPS, cap_age {cap_age}");
+            assert!(out_fps >= 143.0 && disp < 0.01 && vis < vis_max, "{fps} FPS, cap_age {cap_age}: fps={out_fps} disp={disp} vis={vis}");
+        }
     }
 
     #[test]
@@ -4994,6 +5128,7 @@ mod tests {
             guard.latest = Some(CapturedSlot {
                 frame,
                 cursor_embedded: false,
+                arrived_at: 0.0,
             });
             mailbox.frame_cv.notify_one();
         });
@@ -5086,6 +5221,7 @@ mod tests {
             guard.latest = Some(CapturedSlot {
                 frame,
                 cursor_embedded: false,
+                arrived_at: 0.0,
             });
             mailbox.has_latest.store(true, Ordering::Release);
             mailbox.frame_cv.notify_one();

@@ -117,7 +117,8 @@ float2 StructureError(float2 a, float2 b, float2 texel)
     [unroll] for (int i = 0; i < 4; ++i)
     {
         float3 dp = PrevFrame.SampleLevel(LinearClamp, a + taps[i] * texel, 0).rgb - p0;
-        e += float2(length(dp - (CurrFrame.SampleLevel(LinearClamp, b + taps[i] * texel, 0).rgb - c0)), length(dp));
+        e.x += length(dp - (CurrFrame.SampleLevel(LinearClamp, b + taps[i] * texel, 0).rgb - c0));
+        e.y += length(dp);
     }
     return 0.25f * e;
 }
@@ -202,6 +203,72 @@ float2 WarpBarrier(float2 uv, float2 warp)
         c0 = c;
     }
     return float2(smoothstep(0.08f, 0.19f, result.x), result.y);
+}
+
+float2 LoadSilhouetteCorner(int2 i0, int2 maxFlow, int c)
+{
+    int2 cell = clamp(i0 + int2(c & 1, c >> 1), int2(0, 0), maxFlow);
+    return MotionVectors.Load(int3(cell, 0));
+}
+
+float4 ResolveSilhouetteBoundary(float2 uv, float2 invFrame, int2 i0, uint2 flowSize,
+    float2 mvPx, float diff, float4 resolved)
+{
+    float bestErr = 2.0f;
+    float secondErr = 2.0f;
+    float4 bestColor = resolved;
+    float3 secondColor = resolved.rgb;
+    float2 bestMv = mvPx;
+    int2 maxFlow = int2(flowSize) - 1;
+    float2 lo = 1.5f * invFrame;
+    float2 hi = 1.0f - lo;
+
+    [loop] for (int c = 0; c < 4; ++c)
+    {
+        float2 cand = LoadSilhouetteCorner(i0, maxFlow, c);
+        float2 delta = cand - mvPx;
+        if (dot(delta, delta) <= 4.0f || all(cand == bestMv))
+            continue;
+        float2 p = uv - cand * invFrame * Alpha;
+        float2 q = uv + cand * invFrame * (1.0f - Alpha);
+        if (any(p < lo) || any(p > hi) || any(q < lo) || any(q > hi))
+            continue;
+        [branch] if (!(SourceFlowError(uv, cand, invFrame, flowSize) < 2.0f))
+            continue;
+        float4 ps = PrevFrame.SampleLevel(LinearClamp, p, 0);
+        float4 qs = CurrFrame.SampleLevel(LinearClamp, q, 0);
+        float err = length(ps.rgb - qs.rgb);
+        if (err < bestErr)
+        {
+            secondErr = bestErr;
+            secondColor = bestColor.rgb;
+            bestErr = err;
+            bestColor = lerp(ps, qs, Alpha);
+            bestMv = cand;
+        }
+        else if (err < secondErr)
+        {
+            secondErr = err;
+            secondColor = lerp(ps.rgb, qs.rgb, Alpha);
+        }
+    }
+
+    // An equally good match on another layer makes the midpoint ambiguous.
+    if (bestErr >= min(0.045f, diff - 0.02f)
+        || (secondErr <= bestErr + 0.015f && length(secondColor - bestColor.rgb) > 0.05f))
+        return resolved;
+
+    float2 bestP = uv - bestMv * invFrame * Alpha;
+    float2 bestQ = uv + bestMv * invFrame * (1.0f - Alpha);
+    if (UiThreshold > 0.0f && (WarpBarrier(uv, bestP).x > 0.15f || WarpBarrier(uv, bestQ).x > 0.15f))
+        return resolved;
+
+    float2 shape = StructureError(bestP, bestQ, invFrame);
+    if (shape.y < 0.045f || shape.x >= 0.03f + 0.35f * shape.y
+        || PairError(bestP, bestQ, invFrame) >= 0.045f)
+        return resolved;
+
+    return bestColor;
 }
 
 // Strength of the first stationary luma edge (same-sign step in Prev and Curr onto a still pixel) met
@@ -492,7 +559,8 @@ void main(uint3 tid : SV_DispatchThreadID)
     MotionVectors.GetDimensions(flowSize.x, flowSize.y);
     float2 uv = (float2(tid.xy) + 0.5f) / float2(FrameSize);
     // Edge-preserving 4-tap bilateral MV + occlusion upsampling removes 8x8 block stepping without blurring motion edges.
-    float2 fc = uv * float2(flowSize) - 0.5f;
+    // The sign-flipped MAD keeps FXC from carrying this cell into the late silhouette branch.
+    float2 fc = -mad(-uv, float2(flowSize), 0.5f);
     int2 i0 = int2(floor(fc));
     float2 f = fc - float2(i0);
     int2 maxFlow = int2(flowSize) - 1;
@@ -932,6 +1000,8 @@ void main(uint3 tid : SV_DispatchThreadID)
         ? (prevSample * prevValid * (1.0f - Alpha) + currSample * currValid * Alpha) / visibilityWeight
         : nearestReal;
     float4 warped = lerp(baseWarped, nearestReal, bad * archWeight);
+    bool canResolveSilhouette = !scrollActive && !layerFront && gridVariation > 4.0f
+        && diff > 0.04f && (UiThreshold <= 0.0f || staticDiff >= 0.05f);
 
     // Prefer the warp that stays on the same side of a screen-stationary edge.
     [branch] if (UiThreshold > 0.0f && diff > 0.15f && occConf > 0.4f && dot(mvPx, mvPx) > 64.0f
@@ -945,6 +1015,7 @@ void main(uint3 tid : SV_DispatchThreadID)
             * (1.0f - smoothstep(0.15f, 0.40f, abs(prevBarrier.y - currBarrier.y)));
         float3 attenuated = lerp(prevSample.rgb * prevBarrier.y, currSample.rgb * currBarrier.y, Alpha);
         warped.rgb = lerp(warped.rgb, attenuated, paired);
+        canResolveSilhouette = canResolveSilhouette && edge == 0.0f && paired == 0.0f;
     }
     // Resolve uncertain visibility without snapping between screen positions.
     float uncovered = smoothstep(2.0f, 3.0f, supportError);
@@ -1128,6 +1199,7 @@ void main(uint3 tid : SV_DispatchThreadID)
             separated = lerp(separated, clear, (preferCurr > 0.0f ? 1.0f - Alpha : Alpha) * abs(preferCurr) * (1.0f - centerStill));
             float evidence = max(max(blocked.x, blocked.y), centerStill * max(edge.x, edge.y));
             warped.rgb = lerp(warped.rgb, separated, evidence * archWeight);
+            canResolveSilhouette = canResolveSilhouette && evidence == 0.0f;
         }
 
         float3 prevChroma = Chroma(linearPrev.rgb);
@@ -1159,6 +1231,7 @@ void main(uint3 tid : SV_DispatchThreadID)
         staticMask = 1.0f;
     float4 resolved = lerp(warped, hudTarget, layerFront ? 0.0f : staticMask);
     bool foregroundRecovered = false;
+    canResolveSilhouette = canResolveSilhouette && !occluderResolved && !hudTapBlocked && staticMask == 0.0f;
     // The local background can agree in both frames even when a different layer passes over it at the midpoint.
     [branch] if (projectedSize.y == 3u * flowSize.y && !scrollActive
         && !(layer.x >= 1.85f && staticDiff < 0.002f))
@@ -1269,9 +1342,15 @@ void main(uint3 tid : SV_DispatchThreadID)
                         arrived = MovingEndpointMatches(uv - travel * invFrame, uv, invFrame);
                 }
                 if (arrived && !departed && phase > 0.12f)
+                {
                     resolved = linearPrev;
+                    canResolveSilhouette = false;
+                }
                 else if (departed && !arrived && phase < 0.88f)
+                {
                     resolved = linearCurr;
+                    canResolveSilhouette = false;
+                }
             }
         }
     }
@@ -1305,7 +1384,10 @@ void main(uint3 tid : SV_DispatchThreadID)
                 }
             }
             if (stillNearby)
+            {
                 resolved = hudTarget;
+                canResolveSilhouette = false;
+            }
         }
     }
     // Moving scenery seen through a screen-fixed translucent box: the dimmed copy exists only inside the
@@ -1325,6 +1407,13 @@ void main(uint3 tid : SV_DispatchThreadID)
 #endif
         [branch] if (axial != 0.0f)
             insideOutline = StaticOutline(uv, invFrame, incoherentField, -mvPx * Alpha, mvPx * (1.0f - Alpha), axial);
+    }
+
+    canResolveSilhouette = canResolveSilhouette && !foregroundRecovered && insideOutline == 0.0f;
+    [branch] if (canResolveSilhouette)
+    {
+        int2 i0 = int2(floor(uv * float2(flowSize) - 0.5f));
+        resolved = ResolveSilhouetteBoundary(uv, invFrame, i0, flowSize, mvPx, diff, resolved);
     }
 
     OutputFrame[tid.xy] = lerp(resolved, unwarped, layerFront ? 0.0f : insideOutline);

@@ -5,6 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/png" href="./flowscale-logo.png" />
     <title>FlowScale</title>
+    <script>
+      // Apply the persisted UI theme before first paint (key shared with src/uiTheme.ts).
+      try {
+        document.documentElement.dataset.uiTheme =
+          localStorage.getItem('flowscale_ui_theme') === 'material3' ? 'material3' : 'classic';
+      } catch (e) {
+        document.documentElement.dataset.uiTheme = 'classic';
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>

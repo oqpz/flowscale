@@ -10,6 +10,7 @@ import {
 } from '../types';
 import {FlowButton} from './ui/FlowControls';
 import {useSlidingPill} from './ui/useSlidingPill';
+import type {UiTheme} from '../uiTheme';
 
 export interface AppHeaderProps {
   activeNav: NavSection;
@@ -25,6 +26,8 @@ export interface AppHeaderProps {
   onOpenStats: () => void;
   christmasTheme: boolean;
   onToggleChristmas: () => void;
+  uiTheme: UiTheme;
+  onToggleUiTheme: (origin: HTMLElement) => void;
 }
 
 const NAV_TABS: Array<{id: NavSection; label: string}> = [
@@ -67,6 +70,8 @@ export function AppHeader({
   onOpenStats,
   christmasTheme,
   onToggleChristmas,
+  uiTheme,
+  onToggleUiTheme,
 }: AppHeaderProps) {
   const announce = useAnnounce();
   const navRef = useSlidingPill<HTMLElement>(activeNav);
@@ -95,7 +100,14 @@ export function AppHeader({
     <header style={{width: '100%', flexShrink: 0}}>
       <div className="fs-header">
         <div className="fs-brand">
-          <div className="fs-brand-duck-wrap">
+          <button
+            type="button"
+            className="fs-brand-duck-wrap fs-brand-logo"
+            aria-label="Material 3 theme"
+            aria-pressed={uiTheme === 'material3'}
+            title={uiTheme === 'material3' ? 'Switch to Classic' : 'Switch to Material 3'}
+            onClick={(e) => onToggleUiTheme(e.currentTarget)}
+          >
             <img
               src="./flowscale-duck.png"
               alt="FlowScale"
@@ -110,7 +122,7 @@ export function AppHeader({
                 <circle cx="19" cy="4" r="3" fill="#fff" stroke="#d8dee8" strokeWidth=".6" />
               </svg>
             )}
-          </div>
+          </button>
           <div style={{minWidth: 0}}>
             <div className="fs-brand-title">Flow Scale</div>
             <div className="fs-brand-profile" title={activeProfile.title}>

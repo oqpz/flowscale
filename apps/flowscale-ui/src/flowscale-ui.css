@@ -201,6 +201,28 @@ html.flowscale-theme-switching *::after {
   flex-shrink: 0;
 }
 
+/* Logo doubles as the Classic <-> Material 3 toggle; reset so Classic renders exactly as the old wrap div */
+.fs-brand-logo {
+  appearance: none;
+  display: block;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.fs-brand-logo > .fs-brand-duck {
+  display: block;
+}
+
+.fs-brand-logo:focus-visible {
+  outline: 2px solid var(--fs-accent);
+  outline-offset: 3px;
+}
+
 .fs-santa-hat {
   position: absolute;
   top: -9px;

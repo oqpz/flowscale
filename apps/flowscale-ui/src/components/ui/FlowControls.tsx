@@ -373,6 +373,7 @@ export function FlowSlider({
             aria-valuetext={displayValue}
             style={{
               background: `linear-gradient(to right, var(--fs-accent) ${pct}%, var(--fs-border-strong) ${pct}%)`,
+              ['--slider-pct' as string]: `${pct}%`,
             }}
             onChange={(e) => onChange(Number(e.target.value))}
           />

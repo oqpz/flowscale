@@ -1,4 +1,5 @@
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {flushSync} from 'react-dom';
 import {ChevronDoubleRightIcon} from '@heroicons/react/24/outline';
 import {Theme} from '@astryxdesign/core/theme';
 import {ToastViewport, useToast} from '@astryxdesign/core/Toast';
@@ -17,6 +18,7 @@ import {createSessionLog, recordTick} from './sessionLog.js';
 import {defaultThemeSlug, themes} from '../astryx-themes.js';
 import {createIpcClient, createMockInitialState, type FlowScaleIpcClient} from './ipc';
 import {acknowledgeProfileDraft, mergePendingProfiles, takePendingProfiles} from './profileDrafts.js';
+import {installM3Ripple, readUiTheme, switchUiTheme, type UiTheme} from './uiTheme';
 import {
   type AppState,
   type EngineConfig,
@@ -120,6 +122,17 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
       }
       return !on;
     });
+  }, []);
+  const [uiTheme, setUiTheme] = useState<UiTheme>(readUiTheme);
+  const uiThemeRef = useRef(uiTheme);
+  uiThemeRef.current = uiTheme;
+  useLayoutEffect(() => {
+    document.documentElement.dataset.uiTheme = uiTheme;
+  }, [uiTheme]);
+  useEffect(() => installM3Ripple(), []);
+  const toggleUiTheme = useCallback((origin: HTMLElement) => {
+    const next: UiTheme = uiThemeRef.current === 'material3' ? 'classic' : 'material3';
+    switchUiTheme(origin, next, () => flushSync(() => setUiTheme(next)));
   }, []);
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -580,6 +593,8 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
           onOpenStats={() => setStatsOpen(true)}
           christmasTheme={christmasTheme}
           onToggleChristmas={toggleChristmasTheme}
+          uiTheme={uiTheme}
+          onToggleUiTheme={toggleUiTheme}
         />
         <SessionLogModal
           isOpen={isLogOpen}

@@ -18,7 +18,7 @@ import {createSessionLog, recordTick} from './sessionLog.js';
 import {defaultThemeSlug, themes} from '../astryx-themes.js';
 import {createIpcClient, createMockInitialState, type FlowScaleIpcClient} from './ipc';
 import {acknowledgeProfileDraft, mergePendingProfiles, takePendingProfiles} from './profileDrafts.js';
-import {installM3Ripple, readUiTheme, switchUiTheme, type UiTheme} from './uiTheme';
+import {readUiTheme, switchUiTheme, type UiTheme} from './uiTheme';
 import {
   type AppState,
   type EngineConfig,
@@ -129,7 +129,6 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
   useLayoutEffect(() => {
     document.documentElement.dataset.uiTheme = uiTheme;
   }, [uiTheme]);
-  useEffect(() => installM3Ripple(), []);
   const toggleUiTheme = useCallback((origin: HTMLElement) => {
     const next: UiTheme = uiThemeRef.current === 'material3' ? 'classic' : 'material3';
     switchUiTheme(origin, next, () => flushSync(() => setUiTheme(next)));
@@ -562,14 +561,7 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
 
   return (
     <div className="fs-shell">
-      {uiTheme === 'material3' && (
-        <div className="m3-ambient-mesh" aria-hidden="true">
-          <span />
-          <span />
-          <span />
-        </div>
-      )}
-      {christmasTheme && <ChristmasSnow />}
+      {christmasTheme && <ChristmasSnow animated={uiTheme === 'classic'} />}
       <div className="fs-foreground">
         <AppHeader
           activeNav={activeNav}

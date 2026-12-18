@@ -186,10 +186,11 @@ export function FlowSelect({
   const closeMenu = () => {
     if (!open || closing) return;
     setClosing(true);
+    const duration = document.documentElement.dataset.uiTheme === 'material3' ? 160 : 140;
     window.setTimeout(() => {
       setOpen(false);
       setClosing(false);
-    }, 140);
+    }, duration);
   };
 
   const toggleMenu = () => {
@@ -358,12 +359,17 @@ export function FlowSlider({
   const pct = max > min ? Math.min(100, Math.max(0, ((value - min) / (max - min)) * 100)) : 0;
   const descriptionId = useId();
   const displayValue = formatValue?.(value);
+  const [dragging, setDragging] = useState(false);
 
   return (
     <div className="fs-field" title={disabled ? disabledMessage : undefined}>
       <div className="fs-field-label">{label}</div>
       <div className="fs-slider-row">
-        <div className="fs-slider-track-wrap" style={{['--slider-pct' as string]: `${pct}%`}}>
+        <div
+          className="fs-slider-track-wrap"
+          data-dragging={dragging || undefined}
+          style={{['--slider-position' as string]: pct / 100}}
+        >
           <input
             type="range"
             className="fs-slider-range"
@@ -379,6 +385,12 @@ export function FlowSlider({
               background: `linear-gradient(to right, var(--fs-accent) ${pct}%, var(--fs-border-strong) ${pct}%)`,
             }}
             onChange={(e) => onChange(Number(e.target.value))}
+            onPointerDown={(e) => {
+              if (document.documentElement.dataset.uiTheme !== 'material3' || !e.isPrimary || e.button !== 0) return;
+              e.currentTarget.setPointerCapture(e.pointerId);
+              setDragging(true);
+            }}
+            onLostPointerCapture={() => setDragging(false)}
           />
           <span className="m3-only m3-slider-tooltip" aria-hidden="true">
             {displayValue ?? value}

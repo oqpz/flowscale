@@ -10,7 +10,7 @@ import {
 } from '../types';
 import {FlowButton} from './ui/FlowControls';
 import {useSlidingPill} from './ui/useSlidingPill';
-import {M3Icon, M3LogoScallop, type M3IconName} from './ui/M3Icons';
+import {M3Icon, type M3IconName} from './ui/M3Icons';
 import type {UiTheme} from '../uiTheme';
 
 export interface AppHeaderProps {
@@ -77,6 +77,7 @@ export function AppHeader({
   const announce = useAnnounce();
   const navRef = useSlidingPill<HTMLElement>(activeNav);
   const isCountingDown = countdownSeconds !== null || telemetry.status === 'countdown';
+  const isScaling = telemetry.status === 'active' || telemetry.status === 'paused';
   const remainingSeconds = countdownSeconds ?? telemetry.countdown_seconds ?? 5;
   const dot = getTelemetryDot(telemetry, countdownSeconds);
   const kbdKeys = formatHotkeyDisplay(hotkey).split(' + ');
@@ -109,7 +110,6 @@ export function AppHeader({
             title={uiTheme === 'material3' ? 'Switch to Classic' : 'Switch to Material 3'}
             onClick={(e) => onToggleUiTheme(e.currentTarget)}
           >
-            <M3LogoScallop />
             <img
               src="./flowscale-duck.png"
               alt="FlowScale"
@@ -199,7 +199,7 @@ export function AppHeader({
             size="sm"
             title={christmasTheme ? 'Turn the Christmas theme off' : 'Turn the Christmas theme on'}
             ariaLabel="Toggle Christmas theme"
-            icon={<SparklesIcon width={15} height={15} />}
+            icon={uiTheme === 'material3' ? <M3Icon name="snow" /> : <SparklesIcon width={15} height={15} />}
             onClick={onToggleChristmas}
           />
 
@@ -211,7 +211,22 @@ export function AppHeader({
             ))}
           </div>
 
-          {isCountingDown ? (
+          {uiTheme === 'material3' ? (
+            <FlowButton
+              className="fs-scale-action"
+              label={isCountingDown ? 'Cancel' : isScaling ? 'Stop scaling' : 'Scale'}
+              variant={isCountingDown ? 'secondary' : isScaling ? 'danger' : 'primary'}
+              size="sm"
+              icon={
+                <span className="m3-only m3-swap m3-action-swap" data-action={isCountingDown ? 'cancel' : isScaling ? 'stop' : 'play'}>
+                  <M3Icon name="play" className="m3-action-play" />
+                  <M3Icon name="stop" className="m3-action-stop" />
+                  <M3Icon name="cancel" className="m3-action-cancel" />
+                </span>
+              }
+              onClick={isCountingDown ? onCancelCountdown : isScaling ? onStopScaling : onStartCountdown}
+            />
+          ) : isCountingDown ? (
             <FlowButton
               label="Cancel"
               variant="secondary"
@@ -219,17 +234,12 @@ export function AppHeader({
               icon={<XMarkIcon width={15} height={15} />}
               onClick={onCancelCountdown}
             />
-          ) : telemetry.status === 'active' || telemetry.status === 'paused' ? (
+          ) : isScaling ? (
             <FlowButton
               label="Stop scaling"
               variant="danger"
               size="sm"
-              icon={
-                <>
-                  <StopIcon width={15} height={15} className="m3-hide" />
-                  <M3Icon name="stop" />
-                </>
-              }
+              icon={<StopIcon width={15} height={15} />}
               onClick={onStopScaling}
             />
           ) : (
@@ -237,12 +247,7 @@ export function AppHeader({
               label="Scale"
               variant="primary"
               size="sm"
-              icon={
-                <>
-                  <PlayIcon width={15} height={15} className="m3-hide" />
-                  <M3Icon name="play" />
-                </>
-              }
+              icon={<PlayIcon width={15} height={15} />}
               onClick={onStartCountdown}
             />
           )}

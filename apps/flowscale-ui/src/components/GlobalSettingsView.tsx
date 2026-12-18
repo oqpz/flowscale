@@ -18,7 +18,6 @@ import {
   type ThemeMode,
   type WindowsGpuPreference,
 } from '../types';
-import {M3Badge} from './ui/M3Icons';
 import {
   FlowButton,
   FlowNumber,
@@ -180,7 +179,7 @@ export function GlobalSettingsView({
       <section className="fs-card">
         <div className="fs-card-header">
           <div>
-            <h2 className="fs-card-title"><M3Badge icon="keyboard" />Global hotkey</h2>
+            <h2 className="fs-card-title">Global hotkey</h2>
             <p className="fs-card-subtitle">
               Toggle scaling and frame generation on the active foreground window
             </p>
@@ -222,7 +221,7 @@ export function GlobalSettingsView({
             </span>
           </div>
 
-          <div style={{display: 'flex', gap: 8, flexWrap: 'wrap', paddingBottom: 18}}>
+          <div style={{display: 'flex', gap: 8, flexWrap: 'wrap', paddingBottom: 'var(--m3-group-gap, 18px)'}}>
             <FlowButton
               label={isRecordingHotkey ? 'Listening...' : 'Record'}
               variant={isRecordingHotkey ? 'primary' : 'secondary'}
@@ -273,7 +272,7 @@ export function GlobalSettingsView({
       <section className="fs-card">
         <div className="fs-card-header" style={{alignItems: 'center'}}>
           <div>
-            <h2 className="fs-card-title"><M3Badge icon="palette" tone="tertiary" />Appearance and startup</h2>
+            <h2 className="fs-card-title">Appearance and startup</h2>
             <p className="fs-card-subtitle">
               Theme, Windows system tray integration, and launch behavior
             </p>
@@ -332,7 +331,7 @@ export function GlobalSettingsView({
               onChange={(checked) => patchSettings({start_as_admin: checked})}
             />
           </div>
-          <div style={{display: 'flex', alignItems: 'center', gap: 10}}>
+          <div style={{display: 'flex', alignItems: 'center', gap: 'var(--m3-row-gap, 10px)'}}>
             <div className="fs-status-chip">
               <span className="fs-dot" data-variant={isAdmin ? 'success' : 'neutral'} />
               <span>{isAdmin ? 'Elevated' : 'Standard user'}</span>
@@ -351,7 +350,7 @@ export function GlobalSettingsView({
       </section>
 
       <section className="fs-card">
-        <h2 className="fs-card-title"><M3Badge icon="gauge" tone="tertiary" />Resource Allowance</h2>
+        <h2 className="fs-card-title">Resource Allowance</h2>
         <div className="fs-divider" />
         <div className="fs-grid-2">
           <FlowSlider
@@ -377,7 +376,7 @@ export function GlobalSettingsView({
 
       {/* Windows Graphics & Migration */}
       <section className="fs-card">
-        <h2 className="fs-card-title"><M3Badge icon="chip" tone="secondary" />Windows GPU preference and migration</h2>
+        <h2 className="fs-card-title">Windows GPU preference and migration</h2>
         <div className="fs-divider" />
         <div className="fs-grid-2" style={{alignItems: 'end'}}>
           <FlowSelect
@@ -387,7 +386,7 @@ export function GlobalSettingsView({
             options={GPU_PREFERENCE_OPTIONS}
             onChange={(val) => setGpuPrefDraft(Number(val) as WindowsGpuPreference)}
           />
-          <div style={{display: 'flex', gap: 8, flexWrap: 'wrap', paddingBottom: 18}}>
+          <div style={{display: 'flex', gap: 8, flexWrap: 'wrap', paddingBottom: 'var(--m3-group-gap, 18px)'}}>
             <FlowButton
               label="Apply GPU setting"
               variant="secondary"
@@ -412,7 +411,7 @@ export function GlobalSettingsView({
           className="fs-accordion-trigger"
         >
           <div>
-            <h2 className="fs-card-title"><M3Badge icon="wrench" />Advanced engine tuning (config.ini)</h2>
+            <h2 className="fs-card-title">Advanced engine tuning (config.ini)</h2>
             <p className="fs-card-subtitle">Rendering, capture queue, frame-gen thresholds, and FPS overlay</p>
           </div>
           <ChevronDownIcon

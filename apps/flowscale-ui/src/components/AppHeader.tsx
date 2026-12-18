@@ -10,6 +10,7 @@ import {
 } from '../types';
 import {FlowButton} from './ui/FlowControls';
 import {useSlidingPill} from './ui/useSlidingPill';
+import {M3Icon, M3LogoScallop, type M3IconName} from './ui/M3Icons';
 import type {UiTheme} from '../uiTheme';
 
 export interface AppHeaderProps {
@@ -30,11 +31,11 @@ export interface AppHeaderProps {
   onToggleUiTheme: (origin: HTMLElement) => void;
 }
 
-const NAV_TABS: Array<{id: NavSection; label: string}> = [
-  {id: 'profiles', label: 'Profiles'},
-  {id: 'settings', label: 'Settings'},
-  {id: 'manual', label: 'Information'},
-  {id: 'configs', label: 'Config'},
+const NAV_TABS: Array<{id: NavSection; label: string; icon: M3IconName}> = [
+  {id: 'profiles', label: 'Profiles', icon: 'layers'},
+  {id: 'settings', label: 'Settings', icon: 'tune'},
+  {id: 'manual', label: 'Information', icon: 'info'},
+  {id: 'configs', label: 'Config', icon: 'terminal'},
 ];
 
 function getTelemetryDot(
@@ -108,6 +109,7 @@ export function AppHeader({
             title={uiTheme === 'material3' ? 'Switch to Classic' : 'Switch to Material 3'}
             onClick={(e) => onToggleUiTheme(e.currentTarget)}
           >
+            <M3LogoScallop />
             <img
               src="./flowscale-duck.png"
               alt="FlowScale"
@@ -143,7 +145,10 @@ export function AppHeader({
               className="fs-nav-pill"
               onClick={() => onNavChange(tab.id)}
             >
-              <span className="fs-nav-pill-label">{tab.label}</span>
+              <span className="fs-nav-pill-label">
+                <M3Icon name={tab.icon} />
+                {tab.label}
+              </span>
             </button>
           ))}
         </nav>
@@ -219,7 +224,12 @@ export function AppHeader({
               label="Stop scaling"
               variant="danger"
               size="sm"
-              icon={<StopIcon width={15} height={15} />}
+              icon={
+                <>
+                  <StopIcon width={15} height={15} className="m3-hide" />
+                  <M3Icon name="stop" />
+                </>
+              }
               onClick={onStopScaling}
             />
           ) : (
@@ -227,7 +237,12 @@ export function AppHeader({
               label="Scale"
               variant="primary"
               size="sm"
-              icon={<PlayIcon width={15} height={15} />}
+              icon={
+                <>
+                  <PlayIcon width={15} height={15} className="m3-hide" />
+                  <M3Icon name="play" />
+                </>
+              }
               onClick={onStartCountdown}
             />
           )}

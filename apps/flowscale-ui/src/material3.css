@@ -37,18 +37,21 @@ html.fs-theme-morph::view-transition-new(root) {
 :root[data-ui-theme="material3"] {
   color-scheme: dark;
 
-  --m3-bg: #10131a;
-  --m3-surface-container-low: #181c24;
-  --m3-surface-container: #1e222b;
-  --m3-surface-container-high: #282d38;
-  --m3-surface-container-highest: #333946;
-  --m3-primary: #a8c7fa;
+  --m3-bg: #0e121a;
+  --m3-surface-container-low: #161c28;
+  --m3-surface-container: #1e2536;
+  --m3-surface-container-high: #273046;
+  --m3-surface-container-highest: #313c57;
+  --m3-primary: #a6c8ff;
   --m3-on-primary: #062e6f;
-  --m3-primary-container: #1b4482;
-  --m3-on-primary-container: #d3e3fd;
-  --m3-secondary-container: #364257;
+  --m3-primary-container: #1b468c;
+  --m3-on-primary-container: #d6e6ff;
+  --m3-secondary-container: #3a4868;
   --m3-on-secondary-container: #dbe4f8;
-  --m3-tertiary: #dfc0e8;
+  --m3-tertiary: #e8b9f7;
+  --m3-tertiary-container: #4e2c5c;
+  --m3-on-tertiary-container: #fad8ff;
+  --m3-mint: #7ee8b4;
   --m3-outline: #8e919f;
   --m3-outline-variant: rgba(142, 145, 159, 0.22);
   --m3-error: #ffb4ab;
@@ -60,6 +63,8 @@ html.fs-theme-morph::view-transition-new(root) {
   --m3-ease-emphasized: cubic-bezier(0.2, 0, 0, 1);
   --m3-ease-emphasized-decel: cubic-bezier(0.05, 0.7, 0.1, 1);
   --m3-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --m3-spring: var(--m3-ease-spring);
+  --m3-ease-rubber: cubic-bezier(0.34, 1.38, 0.64, 1);
   --m3-font: "Google Sans", "Plus Jakarta Sans", "Segoe UI Variable", system-ui, sans-serif;
   --m3-card-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.06),
@@ -87,9 +92,9 @@ html.fs-theme-morph::view-transition-new(root) {
   --fs-top-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.06);
   --fs-accent: var(--m3-primary);
   --fs-accent-contrast: var(--m3-on-primary);
-  --fs-accent-soft: rgba(168, 199, 250, 0.14);
-  --fs-accent-border: rgba(168, 199, 250, 0.42);
-  --fs-success: #6dd58c;
+  --fs-accent-soft: rgba(166, 200, 255, 0.14);
+  --fs-accent-border: rgba(166, 200, 255, 0.42);
+  --fs-success: var(--m3-mint);
   --fs-danger: var(--m3-error);
   --fs-danger-soft: rgba(255, 180, 171, 0.14);
   --fs-ascii-color: rgba(184, 191, 208, 0.26);
@@ -102,8 +107,8 @@ html.fs-theme-morph::view-transition-new(root) {
   background-color: var(--m3-bg);
   /* static gradients: zero per-frame cost */
   background-image:
-    radial-gradient(900px 520px at -8% -14%, rgba(168, 199, 250, 0.11), transparent 62%),
-    radial-gradient(640px 420px at 22% -22%, rgba(223, 192, 232, 0.07), transparent 66%);
+    radial-gradient(900px 520px at -8% -14%, rgba(166, 200, 255, 0.11), transparent 62%),
+    radial-gradient(640px 420px at 22% -22%, rgba(232, 185, 247, 0.07), transparent 66%);
 }
 
 :root[data-ui-theme="material3"] .fs-header {
@@ -130,10 +135,62 @@ html.fs-theme-morph::view-transition-new(root) {
   background-color: var(--m3-surface-container);
 }
 
+/* 20px reads as a full pill at these heights and still interpolates into the 12px pressed squircle */
 :root[data-ui-theme="material3"] .fs-nav-pill,
 :root[data-ui-theme="material3"] .fs-subtab,
 :root[data-ui-theme="material3"] .fs-segmented-item {
-  border-radius: 9999px;
+  border-radius: 20px;
+  transition:
+    transform 260ms var(--m3-spring),
+    border-radius 260ms var(--m3-spring),
+    background-color 150ms var(--m3-ease-emphasized),
+    color 150ms var(--m3-ease-emphasized);
+}
+
+:root[data-ui-theme="material3"] .fs-nav-pill:active,
+:root[data-ui-theme="material3"] .fs-subtab:active {
+  border-radius: 12px;
+  transform: scale(0.96);
+  transition-duration: 90ms;
+}
+
+/* Tab labels with a leading icon (icon is display:none in Classic, so Classic layout is unchanged) */
+:root[data-ui-theme="material3"] .fs-nav-pill {
+  padding: 8px 14px 8px 12px;
+}
+
+:root[data-ui-theme="material3"] .fs-subtab {
+  padding: 6px 13px 6px 11px;
+}
+
+:root[data-ui-theme="material3"] :is(.fs-nav-pill-label, .fs-tab-inner) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+/* reserved-bold-width ghost must include the icon (18px + 6px gap) or the row shifts on select */
+:root[data-ui-theme="material3"] :is(.fs-nav-pill, .fs-subtab)::after {
+  padding-left: 24px;
+}
+
+:root[data-ui-theme="material3"] :is(.fs-nav-pill, .fs-subtab) .m3-icon {
+  transition: transform 360ms var(--m3-spring);
+}
+
+:root[data-ui-theme="material3"] :is(.fs-nav-pill, .fs-subtab):hover .m3-icon {
+  transform: translate3d(0, -2px, 0) rotate(-8deg) scale(1.12);
+}
+
+:root[data-ui-theme="material3"] :is(.fs-nav-pill, .fs-subtab)[aria-selected="true"] .m3-icon {
+  animation: m3-icon-pop 520ms var(--m3-spring);
+}
+
+@keyframes m3-icon-pop {
+  0% { transform: scale(0.6) rotate(-18deg); }
+  60% { transform: scale(1.18) rotate(6deg); }
+  100% { transform: scale(1) rotate(0); }
 }
 
 :root[data-ui-theme="material3"] .fs-nav-pill:hover:not([aria-selected="true"]),
@@ -143,14 +200,17 @@ html.fs-theme-morph::view-transition-new(root) {
 
 :root[data-ui-theme="material3"] .fs-nav-pills > .fs-slide-pill,
 :root[data-ui-theme="material3"] .fs-subtabs > .fs-slide-pill {
-  border-radius: 9999px;
+  border-radius: 20px;
   border-color: transparent;
   background-color: var(--m3-secondary-container);
 }
 
+/* Rubbery overshoot on travel; size settles without bounce so the pill never overlaps a neighbour */
 :root[data-ui-theme="material3"] [data-pill="ready"] > .fs-slide-pill {
-  transition-duration: 420ms;
-  transition-timing-function: var(--m3-ease-emphasized);
+  transition:
+    transform 460ms var(--m3-ease-rubber),
+    width 320ms var(--m3-ease-emphasized),
+    height 320ms var(--m3-ease-emphasized);
 }
 
 /* 28px = full pill on one row, still a clean rounded rect if the row ever wraps */
@@ -191,13 +251,14 @@ html.fs-theme-morph::view-transition-new(root) {
 
 /* ---------- Buttons ---------- */
 :root[data-ui-theme="material3"] .fs-btn {
-  border-radius: 9999px;
+  border-radius: 20px;
   border-color: transparent;
   background-color: var(--m3-surface-container-high);
   color: var(--m3-on-secondary-container);
   font-weight: 500;
   transition:
     transform 220ms var(--m3-ease-spring),
+    border-radius 260ms var(--m3-spring),
     background-color 150ms var(--m3-ease-emphasized),
     box-shadow 200ms var(--m3-ease-emphasized),
     opacity 150ms ease;
@@ -210,6 +271,7 @@ html.fs-theme-morph::view-transition-new(root) {
 
 :root[data-ui-theme="material3"] .fs-btn:active:not(:disabled) {
   transform: scale(0.96);
+  border-radius: 10px;
   transition-duration: 90ms;
 }
 
@@ -227,13 +289,13 @@ html.fs-theme-morph::view-transition-new(root) {
   background-color: var(--m3-primary);
   color: var(--m3-on-primary);
   font-weight: 600;
-  box-shadow: 0 2px 10px -2px rgba(168, 199, 250, 0.35);
+  box-shadow: 0 2px 10px -2px rgba(166, 200, 255, 0.35);
 }
 
 :root[data-ui-theme="material3"] .fs-btn-primary:hover:not(:disabled) {
   filter: none;
-  background-color: #b9d3fb;
-  box-shadow: 0 6px 18px -4px rgba(168, 199, 250, 0.45);
+  background-color: #bcd6ff;
+  box-shadow: 0 6px 18px -4px rgba(166, 200, 255, 0.45);
   transform: translateY(-1px);
 }
 
@@ -248,16 +310,32 @@ html.fs-theme-morph::view-transition-new(root) {
   color: var(--m3-on-error);
 }
 
-/* Scale CTA: tonal squircle FAB; warm error-container while it is the Stop action */
+/* Scale extended FAB: 14px squircle idle -> pill on hover; Stop (scaling active) stays a warm pill */
 :root[data-ui-theme="material3"] .fs-header-actions .fs-btn-primary,
 :root[data-ui-theme="material3"] .fs-header-actions .fs-btn-danger {
-  border-radius: 16px;
-  min-height: 40px;
-  padding: 0 20px;
+  gap: 8px;
+  border-radius: 14px;
+  min-height: 42px;
+  padding: 0 20px 0 16px;
   font-size: 13.5px;
 }
 
+:root[data-ui-theme="material3"] .fs-header-actions .fs-btn-primary {
+  box-shadow:
+    0 2px 10px -2px rgba(166, 200, 255, 0.4),
+    0 0 26px -6px rgba(166, 200, 255, 0.45);
+}
+
+:root[data-ui-theme="material3"] .fs-header-actions .fs-btn-primary:hover:not(:disabled) {
+  border-radius: 21px;
+  transform: translateY(-2px);
+  box-shadow:
+    0 8px 20px -6px rgba(166, 200, 255, 0.5),
+    0 0 34px -4px rgba(166, 200, 255, 0.5);
+}
+
 :root[data-ui-theme="material3"] .fs-header-actions .fs-btn-danger {
+  border-radius: 21px;
   background-color: var(--m3-error-container);
   color: var(--m3-on-error-container);
   box-shadow: 0 2px 12px -2px rgba(255, 180, 171, 0.3);
@@ -269,9 +347,20 @@ html.fs-theme-morph::view-transition-new(root) {
   transform: translateY(-1px);
 }
 
+/* listed after the FAB hover rule at equal specificity so the squish wins while hovered */
 :root[data-ui-theme="material3"] .fs-btn-primary:active:not(:disabled),
+:root[data-ui-theme="material3"] .fs-header-actions .fs-btn-primary:active:not(:disabled),
 :root[data-ui-theme="material3"] .fs-header-actions .fs-btn-danger:active:not(:disabled) {
-  transform: scale(0.96);
+  transform: scale(0.95);
+  border-radius: 14px;
+}
+
+:root[data-ui-theme="material3"] .fs-header-actions :is(.fs-btn-primary, .fs-btn-danger) .m3-icon {
+  transition: transform 320ms var(--m3-spring);
+}
+
+:root[data-ui-theme="material3"] .fs-header-actions :is(.fs-btn-primary, .fs-btn-danger):hover .m3-icon {
+  transform: scale(1.15);
 }
 
 /* ---------- Cards (tonal elevation, no hard outline) ---------- */
@@ -334,14 +423,20 @@ html.fs-theme-morph::view-transition-new(root) {
 }
 
 /* ---------- Chips ---------- */
+/* Filter chips: 10px squircle idle -> full pill + tertiary when selected; leading icon swaps for a drawn check */
 :root[data-ui-theme="material3"] .fs-preset-pill {
   position: relative;
-  border-radius: 9999px;
-  padding: 6px 16px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  border-radius: 10px;
+  padding: 6px 14px 6px 10px;
   border-color: var(--fs-border-strong);
   background-color: transparent;
   transition:
     transform 220ms var(--m3-ease-spring),
+    border-radius 300ms var(--m3-spring),
     border-color 150ms ease,
     background-color 150ms ease,
     color 150ms ease;
@@ -353,12 +448,42 @@ html.fs-theme-morph::view-transition-new(root) {
 
 :root[data-ui-theme="material3"] .fs-preset-pill:active {
   transform: scale(0.95);
+  border-radius: 6px;
+  transition-duration: 90ms;
 }
 
 :root[data-ui-theme="material3"] .fs-preset-pill[aria-pressed="true"] {
   border-color: transparent;
-  background-color: var(--m3-secondary-container);
-  color: var(--m3-on-secondary-container);
+  border-radius: 16px;
+  background-color: var(--m3-tertiary-container);
+  color: var(--m3-on-tertiary-container);
+}
+
+:root[data-ui-theme="material3"] .fs-preset-pill[aria-pressed="true"]:hover {
+  background-color: #5a3569;
+}
+
+:root[data-ui-theme="material3"] .fs-preset-pill .m3-chip-icon {
+  transition: transform 320ms var(--m3-spring);
+}
+
+:root[data-ui-theme="material3"] .fs-preset-pill:hover .m3-chip-icon {
+  transform: rotate(-10deg) scale(1.15);
+}
+
+:root[data-ui-theme="material3"] .fs-preset-pill[aria-pressed="true"] .m3-chip-icon,
+:root[data-ui-theme="material3"] .fs-preset-pill:not([aria-pressed="true"]) .m3-chip-check {
+  display: none;
+}
+
+:root[data-ui-theme="material3"] .m3-chip-check path {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 0;
+  animation: m3-check-draw 420ms var(--m3-ease-emphasized-decel) 60ms backwards;
+}
+
+@keyframes m3-check-draw {
+  from { stroke-dashoffset: 1; }
 }
 
 :root[data-ui-theme="material3"] .fs-summary-chip {
@@ -441,7 +566,7 @@ html.fs-theme-morph::view-transition-new(root) {
 
 :root[data-ui-theme="material3"] .fs-switch-row:hover:not([data-disabled="true"]) {
   border-color: transparent;
-  background-color: #20242d;
+  background-color: #1a2131;
 }
 
 :root[data-ui-theme="material3"] .fs-switch-row:active:not([data-disabled="true"]) {
@@ -451,7 +576,7 @@ html.fs-theme-morph::view-transition-new(root) {
 :root[data-ui-theme="material3"] .fs-switch-track {
   width: 52px;
   height: 32px;
-  background-color: var(--m3-surface-container-high);
+  background-color: var(--m3-surface-container-highest);
   box-shadow: inset 0 0 0 2px var(--m3-outline);
   transition:
     background-color 200ms var(--m3-ease-emphasized),
@@ -491,6 +616,36 @@ html.fs-theme-morph::view-transition-new(root) {
   transform: translate3d(20px, 0, 0) scale(1.1667);
 }
 
+/* check / cross glyph inside the thumb (scales with it) */
+:root[data-ui-theme="material3"] .fs-switch-thumb {
+  display: grid;
+  place-items: center;
+}
+
+:root[data-ui-theme="material3"] .m3-switch-glyph {
+  width: 16px;
+  height: 16px;
+  color: var(--m3-surface-container-highest);
+}
+
+:root[data-ui-theme="material3"] .fs-switch-track[data-checked="true"] .m3-switch-glyph {
+  color: var(--m3-on-primary-container);
+}
+
+:root[data-ui-theme="material3"] .m3-switch-glyph path {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition:
+    opacity 160ms var(--m3-ease-emphasized),
+    transform 320ms var(--m3-spring);
+}
+
+:root[data-ui-theme="material3"] .fs-switch-track[data-checked="true"] .m3-glyph-x,
+:root[data-ui-theme="material3"] .fs-switch-track[data-checked="false"] .m3-glyph-check {
+  opacity: 0;
+  transform: scale(0.3) rotate(-45deg);
+}
+
 /* ---------- Slider: thick track, stop dot, springy bar handle ---------- */
 :root[data-ui-theme="material3"] .fs-slider-track-wrap {
   height: 40px;
@@ -515,7 +670,7 @@ html.fs-theme-morph::view-transition-new(root) {
   background: linear-gradient(
     to right,
     var(--m3-primary) var(--slider-pct, 0%),
-    var(--m3-secondary-container) var(--slider-pct, 0%)
+    var(--m3-surface-container-highest) var(--slider-pct, 0%)
   ) !important;
 }
 
@@ -526,22 +681,65 @@ html.fs-theme-morph::view-transition-new(root) {
 
 :root[data-ui-theme="material3"] .fs-slider-range::-webkit-slider-thumb {
   width: 4px;
-  height: 36px;
+  height: 28px;
   border: none;
   border-radius: 9999px;
   background: var(--m3-primary);
-  /* card-colored ring reads as the M3 gap between handle and track */
+  /* card-colored ring reads as the M3 cut-out gap between handle and track */
   box-shadow: 0 0 0 4px var(--m3-surface-container);
   transition: transform 240ms var(--m3-ease-spring);
 }
 
-:root[data-ui-theme="material3"] .fs-slider-range:hover::-webkit-slider-thumb {
-  transform: scale(1.25, 1.06);
+:root[data-ui-theme="material3"] .fs-slider-range:hover::-webkit-slider-thumb,
+:root[data-ui-theme="material3"] .fs-slider-range:focus-visible::-webkit-slider-thumb {
+  transform: scale(1.5, 1.1);
 }
 
 :root[data-ui-theme="material3"] .fs-slider-range:active::-webkit-slider-thumb {
-  transform: scale(1.5, 1.12);
+  transform: scale(1.75, 1.18);
   transition-duration: 120ms;
+}
+
+:root[data-ui-theme="material3"] .fs-slider-range:focus-visible {
+  outline: none;
+}
+
+/* Teardrop value indicator above the handle */
+:root[data-ui-theme="material3"] .m3-slider-tooltip {
+  position: absolute;
+  bottom: calc(50% + 20px);
+  left: var(--slider-pct, 0%);
+  z-index: 3;
+  min-width: 32px;
+  height: 30px;
+  padding: 0 9px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 15px 15px 15px 4px;
+  background-color: var(--m3-primary);
+  color: var(--m3-on-primary);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transform-origin: 0 100%;
+  transform: translate3d(0, 6px, 0) scale(0.6);
+  transition:
+    opacity 140ms var(--m3-ease-emphasized),
+    transform 320ms var(--m3-spring);
+}
+
+:root[data-ui-theme="material3"] .fs-slider-track-wrap:hover .m3-slider-tooltip,
+:root[data-ui-theme="material3"] .fs-slider-track-wrap:has(.fs-slider-range:focus-visible) .m3-slider-tooltip,
+:root[data-ui-theme="material3"] .fs-slider-track-wrap:has(.fs-slider-range:active) .m3-slider-tooltip {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+:root[data-ui-theme="material3"] .fs-slider-track-wrap:has(.fs-slider-range:disabled) .m3-slider-tooltip {
+  display: none;
 }
 
 :root[data-ui-theme="material3"] .fs-slider-value {
@@ -643,6 +841,262 @@ html.fs-theme-morph::view-transition-new(root) {
   animation: none;
 }
 
+/* ================= C55.1 Expressive layer ================= */
+
+/* M3-only decorations: never rendered in Classic */
+.m3-only {
+  display: none;
+}
+
+:root[data-ui-theme="material3"] .m3-only {
+  display: inline-flex;
+}
+
+:root[data-ui-theme="material3"] .m3-hide {
+  display: none;
+}
+
+:root[data-ui-theme="material3"] .m3-icon {
+  flex-shrink: 0;
+}
+
+/* ---------- Living ambient mesh (only mounted in Material 3) ---------- */
+.m3-ambient-mesh {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.m3-ambient-mesh > span {
+  position: absolute;
+  width: 64vmax;
+  height: 64vmax;
+  border-radius: 50%;
+  will-change: transform;
+  animation: m3-drift-a 38s ease-in-out infinite alternate;
+}
+
+.m3-ambient-mesh > span:nth-child(1) {
+  top: -26vmax;
+  left: -18vmax;
+  opacity: 0.17;
+  background: radial-gradient(circle, #9ecaff 0%, transparent 64%);
+}
+
+.m3-ambient-mesh > span:nth-child(2) {
+  top: 18%;
+  right: -26vmax;
+  opacity: 0.13;
+  background: radial-gradient(circle, #e9b8f5 0%, transparent 64%);
+  animation-name: m3-drift-b;
+  animation-duration: 46s;
+}
+
+.m3-ambient-mesh > span:nth-child(3) {
+  bottom: -34vmax;
+  left: 22%;
+  opacity: 0.09;
+  background: radial-gradient(circle, #7ee8b4 0%, transparent 64%);
+  animation-name: m3-drift-c;
+  animation-duration: 54s;
+}
+
+@keyframes m3-drift-a {
+  to { transform: translate3d(14vmax, 9vmax, 0) scale(1.12); }
+}
+
+@keyframes m3-drift-b {
+  to { transform: translate3d(-12vmax, -8vmax, 0) scale(0.9); }
+}
+
+@keyframes m3-drift-c {
+  to { transform: translate3d(10vmax, -12vmax, 0) scale(1.1); }
+}
+
+/* ---------- Logo scallop (8-lobe cookie) ---------- */
+:root[data-ui-theme="material3"] .fs-brand-logo {
+  isolation: isolate;
+}
+
+:root[data-ui-theme="material3"] .m3-logo-scallop {
+  position: absolute;
+  top: -6px;
+  left: -6px;
+  z-index: -1;
+  width: 44px;
+  height: 44px;
+  fill: var(--m3-primary-container);
+  transition:
+    transform 260ms var(--m3-spring),
+    fill 160ms var(--m3-ease-emphasized);
+}
+
+:root[data-ui-theme="material3"] .fs-brand-logo:hover .m3-logo-scallop {
+  animation: m3-scallop-breathe 3.2s ease-in-out infinite;
+}
+
+/* 8-fold symmetry: a 45deg turn loops seamlessly */
+@keyframes m3-scallop-breathe {
+  0% { transform: rotate(0deg) scale(1); }
+  50% { transform: rotate(22.5deg) scale(1.08); }
+  100% { transform: rotate(45deg) scale(1); }
+}
+
+:root[data-ui-theme="material3"] .fs-brand-logo:active .m3-logo-scallop {
+  animation: none;
+  transform: scale(0.84);
+  fill: var(--m3-tertiary-container);
+  transition-duration: 90ms;
+}
+
+:root[data-ui-theme="material3"] .fs-brand-logo:active::after {
+  content: "";
+  position: absolute;
+  inset: -8px;
+  z-index: -2;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(232, 185, 247, 0.55), transparent 70%);
+  pointer-events: none;
+  animation: m3-burst 420ms var(--m3-ease-emphasized-decel) forwards;
+}
+
+@keyframes m3-burst {
+  from { opacity: 1; transform: scale(0.5); }
+  to { opacity: 0; transform: scale(1.7); }
+}
+
+/* ---------- Live status: mint pulse ---------- */
+:root[data-ui-theme="material3"] .fs-dot[data-variant="success"] {
+  position: relative;
+}
+
+:root[data-ui-theme="material3"] .fs-dot[data-variant="success"]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background-color: var(--m3-mint);
+  animation: m3-live-pulse 1.8s var(--m3-ease-emphasized-decel) infinite;
+}
+
+@keyframes m3-live-pulse {
+  from { opacity: 0.6; transform: scale(1); }
+  to { opacity: 0; transform: scale(2.8); }
+}
+
+/* ---------- Section badges + card spotlight ---------- */
+:root[data-ui-theme="material3"] :is(.fs-card-title, .m3-badge-host):has(> .m3-badge) {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+:root[data-ui-theme="material3"] .m3-badge {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  background-color: var(--m3-primary-container);
+  color: var(--m3-on-primary-container);
+  transition: transform 420ms var(--m3-spring);
+}
+
+:root[data-ui-theme="material3"] .m3-badge[data-tone="secondary"] {
+  background-color: var(--m3-secondary-container);
+  color: var(--m3-on-secondary-container);
+}
+
+:root[data-ui-theme="material3"] .m3-badge[data-tone="tertiary"] {
+  background-color: var(--m3-tertiary-container);
+  color: var(--m3-on-tertiary-container);
+}
+
+:root[data-ui-theme="material3"] .fs-card:hover .m3-badge {
+  transform: rotate(-4deg) scale(1.08);
+}
+
+/* Sheen sits under the content (z -1 inside the isolated card); uiTheme.ts writes --spot-x/y */
+:root[data-ui-theme="material3"] .fs-card {
+  position: relative;
+  isolation: isolate;
+}
+
+:root[data-ui-theme="material3"] .fs-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: radial-gradient(
+    360px circle at var(--spot-x, 50%) var(--spot-y, 0%),
+    rgba(166, 200, 255, 0.07),
+    transparent 70%
+  );
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 260ms var(--m3-ease-emphasized);
+}
+
+:root[data-ui-theme="material3"] .fs-card:hover::before {
+  opacity: 1;
+}
+
+/* ---------- Number stepper value pop ---------- */
+:root[data-ui-theme="material3"] .fs-number-input {
+  transform-origin: 14px 50%;
+}
+
+:root[data-ui-theme="material3"] .fs-number-input[data-bump="a"] {
+  animation: m3-bump-a 360ms var(--m3-spring);
+}
+
+:root[data-ui-theme="material3"] .fs-number-input[data-bump="b"] {
+  animation: m3-bump-b 360ms var(--m3-spring);
+}
+
+/* two identical keyframes so alternating the attribute restarts the pop */
+@keyframes m3-bump-a {
+  40% { transform: scale(1.16); }
+}
+
+@keyframes m3-bump-b {
+  40% { transform: scale(1.16); }
+}
+
+:root[data-ui-theme="material3"] .fs-number-step {
+  transition:
+    transform 220ms var(--m3-spring),
+    background-color 120ms ease;
+}
+
+:root[data-ui-theme="material3"] .fs-number-step:active:not(:disabled) {
+  transform: scale(0.86);
+  transition-duration: 80ms;
+}
+
+/* ---------- Dropdown: spring chevron + tonal open elevation ---------- */
+/* !important: the chevron's rotate/transition are inline styles shared with Classic */
+:root[data-ui-theme="material3"] .fs-select-chevron {
+  transition: transform 420ms var(--m3-spring), color 150ms ease !important;
+}
+
+:root[data-ui-theme="material3"] .fs-select-trigger:focus-visible .fs-select-chevron,
+:root[data-ui-theme="material3"] .fs-select-trigger[aria-expanded="true"] .fs-select-chevron {
+  color: var(--m3-primary) !important;
+}
+
+:root[data-ui-theme="material3"] .fs-select-trigger[aria-expanded="true"] {
+  background-color: var(--m3-surface-container-highest);
+  box-shadow:
+    0 0 0 2px var(--m3-primary),
+    0 8px 18px -8px rgba(0, 0, 0, 0.6);
+  transform: translateY(-1px);
+}
+
 /* ---------- Narrow layout ---------- */
 @media (max-width: 780px) {
   :root[data-ui-theme="material3"] .fs-sidebar {
@@ -651,19 +1105,29 @@ html.fs-theme-morph::view-transition-new(root) {
   }
 }
 
+/* Reduced motion: every M3 animation/transition resolves instantly; looping and hover-lift motion is removed */
 @media (prefers-reduced-motion: reduce) {
-  :root[data-ui-theme="material3"] .fs-card,
-  :root[data-ui-theme="material3"] :is(.fs-view-enter, .fs-view-enter-left, .fs-view-enter-right),
-  .m3-ripple {
-    animation: none !important;
-  }
-  :root[data-ui-theme="material3"] :is(.fs-card, .fs-btn, .fs-preset-pill, .fs-switch-track, .fs-switch-thumb, .fs-input, .fs-select-trigger),
+  :root[data-ui-theme="material3"] *,
+  :root[data-ui-theme="material3"] *::before,
+  :root[data-ui-theme="material3"] *::after,
   :root[data-ui-theme="material3"] .fs-slider-range::-webkit-slider-thumb {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    animation-delay: 0ms !important;
     transition-duration: 0.01ms !important;
+    transition-delay: 0ms !important;
+  }
+  .m3-ambient-mesh > span,
+  .m3-ripple,
+  :root[data-ui-theme="material3"] .fs-dot[data-variant="success"]::after {
+    animation: none !important;
   }
   :root[data-ui-theme="material3"] .fs-card:hover,
   :root[data-ui-theme="material3"] .fs-btn-primary:hover:not(:disabled),
-  :root[data-ui-theme="material3"] .fs-header-actions .fs-btn-danger:hover:not(:disabled) {
+  :root[data-ui-theme="material3"] .fs-header-actions .fs-btn-danger:hover:not(:disabled),
+  :root[data-ui-theme="material3"] .fs-card:hover .m3-badge,
+  :root[data-ui-theme="material3"] .fs-brand-logo:hover .m3-logo-scallop,
+  :root[data-ui-theme="material3"] :is(.fs-nav-pill, .fs-subtab, .fs-preset-pill):hover .m3-icon {
     transform: none;
   }
 }

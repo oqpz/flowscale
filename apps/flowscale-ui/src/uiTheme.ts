@@ -89,7 +89,7 @@ export function switchUiTheme(origin: HTMLElement, next: UiTheme, commit: () => 
     });
 }
 
-/** Delegated Material 3 ink ripple from the exact pointer position; no-op outside material3. */
+/** Delegated Material 3 ink ripple from the exact pointer position plus card spotlight; no-op outside material3. */
 export function installM3Ripple(): () => void {
   const onPointerDown = (event: PointerEvent) => {
     if (document.documentElement.dataset.uiTheme !== 'material3' || event.button !== 0) return;
@@ -110,6 +110,27 @@ export function installM3Ripple(): () => void {
     layer.append(ink);
     host.append(layer);
   };
+  // Card spotlight: one rAF-coalesced write of --spot-x/--spot-y on the hovered card.
+  let frame = 0;
+  let last: PointerEvent | null = null;
+  const paintSpot = () => {
+    frame = 0;
+    const card = last?.target instanceof Element ? last.target.closest<HTMLElement>('.fs-card') : null;
+    if (!card || !last) return;
+    const box = card.getBoundingClientRect();
+    card.style.setProperty('--spot-x', `${last.clientX - box.left}px`);
+    card.style.setProperty('--spot-y', `${last.clientY - box.top}px`);
+  };
+  const onPointerMove = (event: PointerEvent) => {
+    if (document.documentElement.dataset.uiTheme !== 'material3' || event.pointerType !== 'mouse') return;
+    last = event;
+    if (!frame) frame = requestAnimationFrame(paintSpot);
+  };
   document.addEventListener('pointerdown', onPointerDown, {passive: true});
-  return () => document.removeEventListener('pointerdown', onPointerDown);
+  document.addEventListener('pointermove', onPointerMove, {passive: true});
+  return () => {
+    document.removeEventListener('pointerdown', onPointerDown);
+    document.removeEventListener('pointermove', onPointerMove);
+    cancelAnimationFrame(frame);
+  };
 }

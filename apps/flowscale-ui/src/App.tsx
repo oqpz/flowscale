@@ -562,6 +562,13 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
 
   return (
     <div className="fs-shell">
+      {uiTheme === 'material3' && (
+        <div className="m3-ambient-mesh" aria-hidden="true">
+          <span />
+          <span />
+          <span />
+        </div>
+      )}
       {christmasTheme && <ChristmasSnow />}
       <div className="fs-foreground">
         <AppHeader

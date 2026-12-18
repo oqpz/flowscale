@@ -6,6 +6,7 @@ import {
   TvIcon,
 } from '@heroicons/react/24/outline';
 import {formatHotkeyDisplay, onlyIntegratedGpus, type HardwareInfo, type HotkeyBinding} from '../types';
+import {M3Badge} from './ui/M3Icons';
 
 export interface ManualAboutViewProps {
   hardware: HardwareInfo;
@@ -39,7 +40,7 @@ export function ManualAboutView({hardware, hotkey}: ManualAboutViewProps) {
       <section className="fs-card">
         <div className="fs-card-header">
           <div>
-            <h2 className="fs-card-title">Quick start</h2>
+            <h2 className="fs-card-title"><M3Badge icon="rocket" tone="tertiary" />Quick start</h2>
             <p className="fs-card-subtitle">Three steps to scale or generate frames on any game window</p>
           </div>
           <span className="fs-summary-chip">Hotkey: {formatHotkeyDisplay(hotkey)}</span>
@@ -79,7 +80,7 @@ export function ManualAboutView({hardware, hotkey}: ManualAboutViewProps) {
 
       {/* Windows Configuration Guide */}
       <section className="fs-card">
-        <h2 className="fs-card-title">Windows configuration guide</h2>
+        <h2 className="fs-card-title"><M3Badge icon="book" />Windows configuration guide</h2>
         <div className="fs-divider" />
         <div className="fs-grid-2">
           <div>
@@ -122,7 +123,7 @@ export function ManualAboutView({hardware, hotkey}: ManualAboutViewProps) {
 
       {/* Live Hardware Diagnostics */}
       <section className="fs-card">
-        <h2 className="fs-card-title">Hardware diagnostics</h2>
+        <h2 className="fs-card-title"><M3Badge icon="chip" tone="secondary" />Hardware diagnostics</h2>
         <div className="fs-divider" />
         <div className="fs-grid-2">
           <div style={{display: 'flex', gap: 10, alignItems: 'flex-start'}}>

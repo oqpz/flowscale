@@ -2,6 +2,7 @@ import {type CSSProperties, useRef, useState} from 'react';
 import {isWebView2Available} from '../ipc';
 import type {ConfigAction, ConfigSummary, ScalingProfile} from '../types';
 import {FlowButton} from './ui/FlowControls';
+import {M3Badge} from './ui/M3Icons';
 
 interface ConfigsViewProps {
   entries: ConfigSummary[];
@@ -64,7 +65,7 @@ export function ConfigsView({entries, profile, busy, onAction, onError}: Configs
       >
         <div className="fs-card-header">
           <div>
-            <h2 className="fs-card-title">Profile configs</h2>
+            <h2 className="fs-card-title"><M3Badge icon="folder" />Profile configs</h2>
             <p className="fs-card-subtitle" style={{marginTop: 4}}>
               {available
                 ? 'Drop a JSON config file anywhere inside this card, or import/export manually.'
@@ -105,7 +106,7 @@ export function ConfigsView({entries, profile, busy, onAction, onError}: Configs
       <section className="fs-card">
         <div className="fs-card-header">
           <div>
-            <h3 className="fs-card-title">Saved configs</h3>
+            <h3 className="fs-card-title"><M3Badge icon="bookmark" tone="tertiary" />Saved configs</h3>
             <p className="fs-card-subtitle">Load a stored preset into {profile.title}</p>
           </div>
         </div>

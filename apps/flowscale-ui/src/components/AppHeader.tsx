@@ -1,5 +1,5 @@
 import {useEffect} from 'react';
-import {CpuChipIcon, DocumentTextIcon, PlayIcon, SparklesIcon, StopIcon, XMarkIcon} from '@heroicons/react/24/outline';
+import {DocumentTextIcon, PlayIcon, StopIcon, XMarkIcon} from '@heroicons/react/24/outline';
 import {useAnnounce} from '@astryxdesign/core/hooks';
 import {
   formatHotkeyDisplay,
@@ -24,9 +24,7 @@ export interface AppHeaderProps {
   onCancelCountdown: () => void;
   onStopScaling: () => void;
   onOpenLog: () => void;
-  onOpenStats: () => void;
   christmasTheme: boolean;
-  onToggleChristmas: () => void;
   uiTheme: UiTheme;
   onToggleUiTheme: (origin: HTMLElement) => void;
 }
@@ -68,9 +66,7 @@ export function AppHeader({
   onCancelCountdown,
   onStopScaling,
   onOpenLog,
-  onOpenStats,
   christmasTheme,
-  onToggleChristmas,
   uiTheme,
   onToggleUiTheme,
 }: AppHeaderProps) {
@@ -183,25 +179,6 @@ export function AppHeader({
             title="Session log: frame rate, frames lost, generation time and active settings"
             icon={<DocumentTextIcon width={15} height={15} />}
             onClick={onOpenLog}
-          />
-
-          <FlowButton
-            label="Stats"
-            variant="secondary"
-            size="sm"
-            title="Live CPU, RAM, VRAM, 1% low and dropped frame stats"
-            icon={<CpuChipIcon width={15} height={15} />}
-            onClick={onOpenStats}
-          />
-
-          <FlowButton
-            label="Snow"
-            variant="secondary"
-            size="sm"
-            title={christmasTheme ? 'Turn the Christmas theme off' : 'Turn the Christmas theme on'}
-            ariaLabel="Toggle Christmas theme"
-            icon={uiTheme === 'material3' ? <M3Icon name="snow" /> : <SparklesIcon width={15} height={15} />}
-            onClick={onToggleChristmas}
           />
 
           <div className="fs-kbd-group" aria-label={`Hotkey ${hotkey.display}`}>

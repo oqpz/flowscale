@@ -740,10 +740,6 @@ html.m3-theme-switching *::after {
   padding-block: 4px;
 }
 
-:root[data-ui-theme="material3"] .fs-stat-live {
-  margin-bottom: 8px;
-}
-
 :root[data-ui-theme="material3"] .fs-log-event[data-level="warn"] {
   background-color: var(--fs-bg-pill);
 }

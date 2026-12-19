@@ -12,7 +12,6 @@ import {ConfigsView} from './components/ConfigsView';
 import {ManualAboutView} from './components/ManualAboutView';
 import {ProfileEditor} from './components/ProfileEditor';
 import {ProfileSidebar} from './components/ProfileSidebar';
-import {ResourceMonitorModal} from './components/ResourceMonitorModal';
 import {SessionLogModal} from './components/SessionLogModal';
 import {createSessionLog, recordTick} from './sessionLog.js';
 import {defaultThemeSlug, themes} from '../astryx-themes.js';
@@ -43,7 +42,7 @@ const NAV_ORDER: Record<NavSection, number> = {
   configs: 3,
 };
 
-// `resources` is deliberately not compared: recordTick feeds it to the session log and the Stats modal polls that.
+// `resources` is deliberately not compared: recordTick feeds it to the session log instead.
 function isSameTelemetry(a: TelemetryState, b: TelemetryState): boolean {
   const previousAllowance = a.engine?.vram_allowance;
   const nextAllowance = b.engine?.vram_allowance;
@@ -105,7 +104,6 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
   // Session log is fed every tick but kept out of React state so ticks never re-render the app.
   const sessionLogRef = useRef(createSessionLog());
   const [isLogOpen, setLogOpen] = useState(false);
-  const [isStatsOpen, setStatsOpen] = useState(false);
   const [christmasTheme, setChristmasTheme] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem('flowscale.christmasTheme') !== 'false';
@@ -536,6 +534,8 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
         onImportLosslessXml={handleImportLosslessXml}
         onSaveEngineConfig={handleSaveEngineConfig}
         onResetEngineConfig={handleResetEngineConfig}
+        christmasTheme={christmasTheme}
+        onToggleChristmas={toggleChristmasTheme}
       />
     ),
     [
@@ -551,6 +551,8 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
       handleImportLosslessXml,
       handleSaveEngineConfig,
       handleResetEngineConfig,
+      christmasTheme,
+      toggleChristmasTheme,
     ],
   );
 
@@ -589,22 +591,13 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
             sendCommand({type: 'stop_scaling', payload: {}});
           }}
           onOpenLog={() => setLogOpen(true)}
-          onOpenStats={() => setStatsOpen(true)}
           christmasTheme={christmasTheme}
-          onToggleChristmas={toggleChristmasTheme}
           uiTheme={uiTheme}
           onToggleUiTheme={toggleUiTheme}
         />
         <SessionLogModal
           isOpen={isLogOpen}
           onClose={() => setLogOpen(false)}
-          log={sessionLogRef.current}
-          getProfile={runningProfile}
-          onReset={() => Object.assign(sessionLogRef.current, createSessionLog())}
-        />
-        <ResourceMonitorModal
-          isOpen={isStatsOpen}
-          onClose={() => setStatsOpen(false)}
           log={sessionLogRef.current}
           getProfile={runningProfile}
           onReset={() => Object.assign(sessionLogRef.current, createSessionLog())}

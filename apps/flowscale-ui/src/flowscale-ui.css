@@ -162,17 +162,17 @@ html.flowscale-theme-switching *::after {
 }
 
 /* Header */
+/* Equal side columns keep the nav dead-center regardless of brand/actions width. */
 .fs-header {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
-  justify-content: space-between;
   gap: 16px;
   padding: 10px 20px;
   background-color: var(--fs-bg-chrome);
   border-bottom: 1px solid var(--fs-border-hairline);
   box-shadow: var(--fs-top-highlight);
   flex-shrink: 0;
-  flex-wrap: wrap;
 }
 
 .fs-brand {
@@ -180,6 +180,21 @@ html.flowscale-theme-switching *::after {
   align-items: center;
   gap: 10px;
   min-width: 0;
+  justify-self: start;
+}
+
+.fs-header > .fs-nav-pills {
+  justify-self: center;
+}
+
+@media (max-width: 1080px) {
+  .fs-header {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .fs-header > .fs-nav-pills {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
 }
 
 .fs-brand-duck {
@@ -393,7 +408,23 @@ html.flowscale-theme-switching *::after {
   display: flex;
   align-items: center;
   gap: 10px;
-  flex-wrap: wrap;
+  min-width: 0;
+  justify-self: end;
+}
+
+/* Long active-session text truncates instead of pushing the nav off-center. */
+.fs-header-actions > .fs-status-chip {
+  min-width: 0;
+}
+
+.fs-header-actions > .fs-status-chip > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fs-header-actions > :not(.fs-status-chip) {
+  flex-shrink: 0;
 }
 
 .fs-status-chip {
@@ -1458,13 +1489,6 @@ html.flowscale-theme-switching *::after {
   letter-spacing: 0.04em;
   text-transform: uppercase;
   color: var(--fs-text-muted);
-}
-
-.fs-stat-live {
-  margin: 0 0 6px;
-  font-size: 22px;
-  font-weight: 600;
-  color: var(--fs-text-primary);
 }
 
 .fs-log-rows {

@@ -41,6 +41,8 @@ export interface GlobalSettingsViewProps {
   onImportLosslessXml: () => void;
   onSaveEngineConfig: (config: EngineConfig) => void;
   onResetEngineConfig: () => void;
+  christmasTheme: boolean;
+  onToggleChristmas: () => void;
 }
 
 // The exact legacy default is an extra stop between the 16 MB steps.
@@ -91,6 +93,8 @@ export function GlobalSettingsView({
   onImportLosslessXml,
   onSaveEngineConfig,
   onResetEngineConfig,
+  christmasTheme,
+  onToggleChristmas,
 }: GlobalSettingsViewProps) {
   const cpu = CPU_ALLOWANCES[settings.cpu_allowance];
   const vramStep = VRAM_ALLOWANCE_STEPS.findIndex((mb) => mb >= settings.vram_budget_mb);
@@ -318,6 +322,12 @@ export function GlobalSettingsView({
             description="Register FlowScale to launch automatically on Windows sign-in"
             checked={settings.start_at_startup}
             onChange={(checked) => patchSettings({start_at_startup: checked})}
+          />
+          <FlowSwitch
+            label="Snow"
+            description="Christmas theme: falling snow, snowman and Santa hat"
+            checked={christmasTheme}
+            onChange={onToggleChristmas}
           />
         </div>
 

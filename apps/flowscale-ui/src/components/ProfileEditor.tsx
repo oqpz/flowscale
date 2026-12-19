@@ -1,7 +1,7 @@
 import {useState} from 'react';
 import {PencilSquareIcon} from '@heroicons/react/24/outline';
 import {useSlidingPill} from './ui/useSlidingPill';
-import {M3ChipIcons, M3Icon, type M3IconName} from './ui/M3Icons';
+import {M3Badge, M3ChipIcons, M3Icon, type M3IconName} from './ui/M3Icons';
 import {
   applyScalingTypeRules,
   clampNumber,
@@ -352,7 +352,7 @@ export function ProfileEditor({
       <FlowCrossfade activeKey={activeTab} direction={tabDirection}>
         {activeTab === 'overview' && (
           <section className="fs-card">
-            <h3 className="fs-card-title">Core profile settings</h3>
+            <h3 className="fs-card-title"><M3Badge icon="tune" />Core profile settings</h3>
             <p className="fs-card-subtitle" style={{marginTop: 2}}>
               Set your game to Windowed or Borderless (never Exclusive Fullscreen), pick a preset or engine below, then press Scale in the top right.
             </p>
@@ -461,7 +461,7 @@ export function ProfileEditor({
 
         {activeTab === 'scaling' && (
           <section className="fs-card">
-            <h3 className="fs-card-title">Spatial scaling</h3>
+            <h3 className="fs-card-title"><M3Badge icon="expand" />Spatial scaling</h3>
             <p className="fs-card-subtitle">Configure upscaling shader, sizing behavior, and sharpness.</p>
             <div className="fs-divider" />
 
@@ -567,7 +567,7 @@ export function ProfileEditor({
 
         {activeTab === 'framegen' && (
           <section className="fs-card">
-            <h3 className="fs-card-title">Frame generation</h3>
+            <h3 className="fs-card-title"><M3Badge icon="bolt" />Frame generation</h3>
             <p className="fs-card-subtitle">Optical-flow motion estimation and intermediate frame synthesis.</p>
             <div className="fs-divider" />
 
@@ -681,7 +681,7 @@ export function ProfileEditor({
 
         {activeTab === 'display' && (
           <section className="fs-card">
-            <h3 className="fs-card-title">Display, presentation & capture</h3>
+            <h3 className="fs-card-title"><M3Badge icon="monitor" tone="secondary" />Display, presentation & capture</h3>
             <p className="fs-card-subtitle">Swapchain pacing, capture queue, HDR, and adapter routing.</p>
             <div className="fs-divider" />
 
@@ -775,7 +775,7 @@ export function ProfileEditor({
 
         {activeTab === 'cursor' && (
           <section className="fs-card">
-            <h3 className="fs-card-title">Cursor & input crop</h3>
+            <h3 className="fs-card-title"><M3Badge icon="crop" tone="secondary" />Cursor & input crop</h3>
             <p className="fs-card-subtitle">Confine or scale mouse pointers and trim black bars before scaling.</p>
             <div className="fs-divider" />
 

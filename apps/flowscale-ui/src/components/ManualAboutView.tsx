@@ -6,6 +6,7 @@ import {
   TvIcon,
 } from '@heroicons/react/24/outline';
 import {formatHotkeyDisplay, onlyIntegratedGpus, type HardwareInfo, type HotkeyBinding} from '../types';
+import {M3Badge} from './ui/M3Icons';
 
 export interface ManualAboutViewProps {
   hardware: HardwareInfo;
@@ -39,7 +40,7 @@ export function ManualAboutView({hardware, hotkey}: ManualAboutViewProps) {
       <section className="fs-card">
         <div className="fs-card-header">
           <div>
-            <h2 className="fs-card-title">Quick start</h2>
+            <h2 className="fs-card-title"><M3Badge icon="rocket" />Quick start</h2>
             <p className="fs-card-subtitle">Three steps to scale or generate frames on any game window</p>
           </div>
           <span className="fs-summary-chip">Hotkey: {formatHotkeyDisplay(hotkey)}</span>
@@ -48,7 +49,7 @@ export function ManualAboutView({hardware, hotkey}: ManualAboutViewProps) {
         <div className="fs-divider" />
 
         <div className="fs-grid-3">
-          <div style={{padding: 'var(--m3-row-gap, 10px) 12px', borderRadius: 8, backgroundColor: 'var(--fs-bg-pill)', border: '1px solid var(--fs-border-hairline)'}}>
+          <div style={{padding: 'var(--m3-row-gap, 10px) 12px', borderRadius: 'var(--m3-tile-radius, 8px)', backgroundColor: 'var(--fs-bg-pill)', border: '1px solid var(--fs-border-hairline)'}}>
             <div style={{fontSize: 12, fontWeight: 'var(--m3-label-weight, 700)', color: 'var(--fs-accent)', marginBottom: 4}}>
               1 · Switch game to Windowed
             </div>
@@ -57,7 +58,7 @@ export function ManualAboutView({hardware, hotkey}: ManualAboutViewProps) {
             </p>
           </div>
 
-          <div style={{padding: 'var(--m3-row-gap, 10px) 12px', borderRadius: 8, backgroundColor: 'var(--fs-bg-pill)', border: '1px solid var(--fs-border-hairline)'}}>
+          <div style={{padding: 'var(--m3-row-gap, 10px) 12px', borderRadius: 'var(--m3-tile-radius, 8px)', backgroundColor: 'var(--fs-bg-pill)', border: '1px solid var(--fs-border-hairline)'}}>
             <div style={{fontSize: 12, fontWeight: 'var(--m3-label-weight, 700)', color: 'var(--fs-accent)', marginBottom: 4}}>
               2 · Pick Scaling or FlowGen 3
             </div>
@@ -66,7 +67,7 @@ export function ManualAboutView({hardware, hotkey}: ManualAboutViewProps) {
             </p>
           </div>
 
-          <div style={{padding: 'var(--m3-row-gap, 10px) 12px', borderRadius: 8, backgroundColor: 'var(--fs-bg-pill)', border: '1px solid var(--fs-border-hairline)'}}>
+          <div style={{padding: 'var(--m3-row-gap, 10px) 12px', borderRadius: 'var(--m3-tile-radius, 8px)', backgroundColor: 'var(--fs-bg-pill)', border: '1px solid var(--fs-border-hairline)'}}>
             <div style={{fontSize: 12, fontWeight: 'var(--m3-label-weight, 700)', color: 'var(--fs-accent)', marginBottom: 4}}>
               3 · Click Scale or press Hotkey
             </div>
@@ -79,7 +80,7 @@ export function ManualAboutView({hardware, hotkey}: ManualAboutViewProps) {
 
       {/* Windows Configuration Guide */}
       <section className="fs-card">
-        <h2 className="fs-card-title">Windows configuration guide</h2>
+        <h2 className="fs-card-title"><M3Badge icon="book" tone="secondary" />Windows configuration guide</h2>
         <div className="fs-divider" />
         <div className="fs-grid-2">
           <div>
@@ -122,7 +123,7 @@ export function ManualAboutView({hardware, hotkey}: ManualAboutViewProps) {
 
       {/* Live Hardware Diagnostics */}
       <section className="fs-card">
-        <h2 className="fs-card-title">Hardware diagnostics</h2>
+        <h2 className="fs-card-title"><M3Badge icon="chip" />Hardware diagnostics</h2>
         <div className="fs-divider" />
         <div className="fs-grid-2">
           <div style={{display: 'flex', gap: 'var(--m3-row-gap, 10px)', alignItems: 'flex-start'}}>

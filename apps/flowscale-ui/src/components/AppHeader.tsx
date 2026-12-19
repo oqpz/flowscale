@@ -10,7 +10,7 @@ import {
 } from '../types';
 import {FlowButton} from './ui/FlowControls';
 import {useSlidingPill} from './ui/useSlidingPill';
-import {M3Icon, type M3IconName} from './ui/M3Icons';
+import {M3Icon, M3LogoScallop, type M3IconName} from './ui/M3Icons';
 import type {UiTheme} from '../uiTheme';
 
 export interface AppHeaderProps {
@@ -110,6 +110,7 @@ export function AppHeader({
             title={uiTheme === 'material3' ? 'Switch to Classic' : 'Switch to Material 3'}
             onClick={(e) => onToggleUiTheme(e.currentTarget)}
           >
+            <M3LogoScallop />
             <img
               src="./flowscale-duck.png"
               alt="FlowScale"

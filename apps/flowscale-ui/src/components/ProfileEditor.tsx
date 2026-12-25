@@ -713,7 +713,7 @@ export function ProfileEditor({
 
               <FlowNumber
                 label="Max frame latency"
-                description="Queued frames before display (3 = default, 1 = crispest mouse feel)"
+                description="Queued frames before display (1 = lowest input lag; raise to 2 if you see drops)"
                 value={profile.max_frame_latency}
                 min={1}
                 max={15}

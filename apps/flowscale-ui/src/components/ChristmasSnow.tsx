@@ -22,7 +22,7 @@ const RIDGE_LINE = Array.from({length: 121}, (_, i) => {
 const STRIP_RIDGE = `M${RIDGE_LINE}`;
 const STRIP_PATH = `M0 18 L${RIDGE_LINE} L1200 18 Z`;
 
-export function ChristmasSnow() {
+export function ChristmasSnow({animated}: {animated: boolean}) {
   const ref = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
@@ -107,11 +107,11 @@ export function ChristmasSnow() {
       document.removeEventListener('visibilitychange', sync);
       reduced.removeEventListener('change', sync);
     };
-  }, []);
+  }, [animated]);
 
   return (
     <>
-      <canvas ref={ref} className="fs-snow" aria-hidden="true" />
+      {animated && <canvas ref={ref} className="fs-snow" aria-hidden="true" />}
       <svg
         className="fs-snow-strip"
         viewBox="0 0 1200 18"

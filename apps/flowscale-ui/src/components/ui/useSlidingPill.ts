@@ -31,6 +31,9 @@ export function useSlidingPill<T extends HTMLElement>(activeKey: unknown) {
     place();
     const observer = new ResizeObserver(place);
     observer.observe(track);
+    // Theme/font swaps can resize the active tab without resizing the track.
+    const active = track.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (active) observer.observe(active);
     return () => observer.disconnect();
   }, [activeKey]);
   return ref;

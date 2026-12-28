@@ -1,4 +1,5 @@
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {flushSync} from 'react-dom';
 import {ChevronDoubleRightIcon} from '@heroicons/react/24/outline';
 import {Theme} from '@astryxdesign/core/theme';
 import {ToastViewport, useToast} from '@astryxdesign/core/Toast';
@@ -11,12 +12,12 @@ import {ConfigsView} from './components/ConfigsView';
 import {ManualAboutView} from './components/ManualAboutView';
 import {ProfileEditor} from './components/ProfileEditor';
 import {ProfileSidebar} from './components/ProfileSidebar';
-import {ResourceMonitorModal} from './components/ResourceMonitorModal';
 import {SessionLogModal} from './components/SessionLogModal';
 import {createSessionLog, recordTick} from './sessionLog.js';
 import {defaultThemeSlug, themes} from '../astryx-themes.js';
 import {createIpcClient, createMockInitialState, type FlowScaleIpcClient} from './ipc';
 import {acknowledgeProfileDraft, mergePendingProfiles, takePendingProfiles} from './profileDrafts.js';
+import {readUiTheme, switchUiTheme, type UiTheme} from './uiTheme';
 import {
   type AppState,
   type EngineConfig,
@@ -41,7 +42,7 @@ const NAV_ORDER: Record<NavSection, number> = {
   configs: 3,
 };
 
-// `resources` is deliberately not compared: recordTick feeds it to the session log and the Stats modal polls that.
+// `resources` is deliberately not compared: recordTick feeds it to the session log instead.
 function isSameTelemetry(a: TelemetryState, b: TelemetryState): boolean {
   const previousAllowance = a.engine?.vram_allowance;
   const nextAllowance = b.engine?.vram_allowance;
@@ -103,7 +104,6 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
   // Session log is fed every tick but kept out of React state so ticks never re-render the app.
   const sessionLogRef = useRef(createSessionLog());
   const [isLogOpen, setLogOpen] = useState(false);
-  const [isStatsOpen, setStatsOpen] = useState(false);
   const [christmasTheme, setChristmasTheme] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem('flowscale.christmasTheme') !== 'false';
@@ -120,6 +120,16 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
       }
       return !on;
     });
+  }, []);
+  const [uiTheme, setUiTheme] = useState<UiTheme>(readUiTheme);
+  const uiThemeRef = useRef(uiTheme);
+  uiThemeRef.current = uiTheme;
+  useLayoutEffect(() => {
+    document.documentElement.dataset.uiTheme = uiTheme;
+  }, [uiTheme]);
+  const toggleUiTheme = useCallback((origin: HTMLElement) => {
+    const next: UiTheme = uiThemeRef.current === 'material3' ? 'classic' : 'material3';
+    switchUiTheme(origin, next, () => flushSync(() => setUiTheme(next)));
   }, []);
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -524,6 +534,8 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
         onImportLosslessXml={handleImportLosslessXml}
         onSaveEngineConfig={handleSaveEngineConfig}
         onResetEngineConfig={handleResetEngineConfig}
+        christmasTheme={christmasTheme}
+        onToggleChristmas={toggleChristmasTheme}
       />
     ),
     [
@@ -539,6 +551,8 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
       handleImportLosslessXml,
       handleSaveEngineConfig,
       handleResetEngineConfig,
+      christmasTheme,
+      toggleChristmasTheme,
     ],
   );
 
@@ -549,7 +563,7 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
 
   return (
     <div className="fs-shell">
-      {christmasTheme && <ChristmasSnow />}
+      {christmasTheme && <ChristmasSnow animated={uiTheme === 'classic'} />}
       <div className="fs-foreground">
         <AppHeader
           activeNav={activeNav}
@@ -577,20 +591,13 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
             sendCommand({type: 'stop_scaling', payload: {}});
           }}
           onOpenLog={() => setLogOpen(true)}
-          onOpenStats={() => setStatsOpen(true)}
           christmasTheme={christmasTheme}
-          onToggleChristmas={toggleChristmasTheme}
+          uiTheme={uiTheme}
+          onToggleUiTheme={toggleUiTheme}
         />
         <SessionLogModal
           isOpen={isLogOpen}
           onClose={() => setLogOpen(false)}
-          log={sessionLogRef.current}
-          getProfile={runningProfile}
-          onReset={() => Object.assign(sessionLogRef.current, createSessionLog())}
-        />
-        <ResourceMonitorModal
-          isOpen={isStatsOpen}
-          onClose={() => setStatsOpen(false)}
           log={sessionLogRef.current}
           getProfile={runningProfile}
           onReset={() => Object.assign(sessionLogRef.current, createSessionLog())}

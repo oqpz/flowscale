@@ -559,12 +559,20 @@ impl Drop for GlobalHotkeyHook {
     }
 }
 
+/// Tests that register hooks take turns: `hook_entries` is process-wide and one test counts it.
+#[cfg(test)]
+pub(crate) fn registry_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn spawn_failure_cleans_up_registry_and_callback() {
+        let _turn = registry_test_lock();
         let sentinel = Arc::new(());
         let weak = Arc::downgrade(&sentinel);
         let before = hook_entries().lock().unwrap().len();
@@ -594,6 +602,7 @@ mod tests {
 
     #[test]
     fn delayed_hotkey_startup_returns_within_timeout_and_cleans_registry() {
+        let _turn = registry_test_lock();
         let binding = HotkeyBinding {
             vk: u32::MAX,
             ..HotkeyBinding::default()

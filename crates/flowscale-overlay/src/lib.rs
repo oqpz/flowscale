@@ -120,6 +120,7 @@ mod tests {
 
     #[test]
     fn hotkey_vk_mapping_and_hook_lifecycle() {
+        let _turn = crate::hotkey::registry_test_lock();
         assert_eq!(key_name_to_vk("S"), Some(0x53));
         assert_eq!(key_name_to_vk("F10"), Some(0x79));
         assert_eq!(key_name_to_vk("Space"), Some(0x20));

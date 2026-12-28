@@ -1,6 +1,7 @@
 import {useState} from 'react';
 import {PencilSquareIcon} from '@heroicons/react/24/outline';
 import {useSlidingPill} from './ui/useSlidingPill';
+import {M3Badge, M3ChipIcons, M3Icon, type M3IconName} from './ui/M3Icons';
 import {
   applyScalingTypeRules,
   clampNumber,
@@ -39,12 +40,12 @@ export interface ProfileEditorProps {
 
 type EditorTab = 'overview' | 'scaling' | 'framegen' | 'display' | 'cursor';
 
-const EDITOR_TABS: Array<{id: EditorTab; label: string}> = [
-  {id: 'overview', label: 'Overview'},
-  {id: 'scaling', label: 'Scaling'},
-  {id: 'framegen', label: 'Frame Gen'},
-  {id: 'display', label: 'Display & Capture'},
-  {id: 'cursor', label: 'Cursor & Crop'},
+const EDITOR_TABS: Array<{id: EditorTab; label: string; icon: M3IconName}> = [
+  {id: 'overview', label: 'Overview', icon: 'overview'},
+  {id: 'scaling', label: 'Scaling', icon: 'expand'},
+  {id: 'framegen', label: 'Frame Gen', icon: 'bolt'},
+  {id: 'display', label: 'Display & Capture', icon: 'monitor'},
+  {id: 'cursor', label: 'Cursor & Crop', icon: 'crop'},
 ];
 
 const EDITOR_TAB_ORDER: Record<EditorTab, number> = {
@@ -222,11 +223,11 @@ export function ProfileEditor({
         <div className="fs-divider" />
 
         {/* Quick Setup Presets for New Users */}
-        <div style={{display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap'}}>
+        <div style={{display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 'var(--m3-row-gap, 10px)', flexWrap: 'wrap'}}>
           <span style={{fontSize: 12, color: 'var(--fs-text-secondary)', fontWeight: 500}}>
             Quick setup:
           </span>
-          <div style={{display: 'flex', gap: 6, flexWrap: 'wrap'}}>
+          <div style={{display: 'flex', gap: 'var(--m3-row-gap, 6px)', flexWrap: 'wrap'}}>
             <button
               type="button"
               aria-pressed={isFg2xActive}
@@ -242,6 +243,7 @@ export function ProfileEditor({
                 })
               }
             >
+              <M3ChipIcons icon="bolt" />
               Smooth 2x + FlowSharp
             </button>
             <button
@@ -257,6 +259,7 @@ export function ProfileEditor({
                 })
               }
             >
+              <M3ChipIcons icon="expand" />
               Crisp Upscale Only
             </button>
             <button
@@ -273,6 +276,7 @@ export function ProfileEditor({
                 })
               }
             >
+              <M3ChipIcons icon="gauge" />
               Adaptive ({defaultAdaptiveFps} FPS)
             </button>
             <button
@@ -292,6 +296,7 @@ export function ProfileEditor({
                 })
               }
             >
+              <M3ChipIcons icon="leaf" />
               Low-end laptop
             </button>
             <button
@@ -306,6 +311,7 @@ export function ProfileEditor({
                 })
               }
             >
+              <M3ChipIcons icon="power" />
               Disable All
             </button>
           </div>
@@ -333,7 +339,10 @@ export function ProfileEditor({
                 setActiveTab(tab.id);
               }}
             >
-              {tab.label}
+              <span className="fs-tab-inner">
+                <M3Icon name={tab.icon} />
+                {tab.label}
+              </span>
             </button>
           ))}
         </div>
@@ -343,7 +352,7 @@ export function ProfileEditor({
       <FlowCrossfade activeKey={activeTab} direction={tabDirection}>
         {activeTab === 'overview' && (
           <section className="fs-card">
-            <h3 className="fs-card-title">Core profile settings</h3>
+            <h3 className="fs-card-title"><M3Badge icon="tune" />Core profile settings</h3>
             <p className="fs-card-subtitle" style={{marginTop: 2}}>
               Set your game to Windowed or Borderless (never Exclusive Fullscreen), pick a preset or engine below, then press Scale in the top right.
             </p>
@@ -452,7 +461,7 @@ export function ProfileEditor({
 
         {activeTab === 'scaling' && (
           <section className="fs-card">
-            <h3 className="fs-card-title">Spatial scaling</h3>
+            <h3 className="fs-card-title"><M3Badge icon="expand" />Spatial scaling</h3>
             <p className="fs-card-subtitle">Configure upscaling shader, sizing behavior, and sharpness.</p>
             <div className="fs-divider" />
 
@@ -558,7 +567,7 @@ export function ProfileEditor({
 
         {activeTab === 'framegen' && (
           <section className="fs-card">
-            <h3 className="fs-card-title">Frame generation</h3>
+            <h3 className="fs-card-title"><M3Badge icon="bolt" />Frame generation</h3>
             <p className="fs-card-subtitle">Optical-flow motion estimation and intermediate frame synthesis.</p>
             <div className="fs-divider" />
 
@@ -672,7 +681,7 @@ export function ProfileEditor({
 
         {activeTab === 'display' && (
           <section className="fs-card">
-            <h3 className="fs-card-title">Display, presentation & capture</h3>
+            <h3 className="fs-card-title"><M3Badge icon="monitor" tone="secondary" />Display, presentation & capture</h3>
             <p className="fs-card-subtitle">Swapchain pacing, capture queue, HDR, and adapter routing.</p>
             <div className="fs-divider" />
 
@@ -704,7 +713,7 @@ export function ProfileEditor({
 
               <FlowNumber
                 label="Max frame latency"
-                description="Queued frames before display (3 = default, 1 = crispest mouse feel)"
+                description="Queued frames before display (1 = lowest input lag; raise to 2 if you see drops)"
                 value={profile.max_frame_latency}
                 min={1}
                 max={15}
@@ -766,7 +775,7 @@ export function ProfileEditor({
 
         {activeTab === 'cursor' && (
           <section className="fs-card">
-            <h3 className="fs-card-title">Cursor & input crop</h3>
+            <h3 className="fs-card-title"><M3Badge icon="crop" tone="secondary" />Cursor & input crop</h3>
             <p className="fs-card-subtitle">Confine or scale mouse pointers and trim black bars before scaling.</p>
             <div className="fs-divider" />
 

@@ -37,6 +37,8 @@ const RECOVERY_FRAMES: u8 = 3;
 /// Same-direction samples before pacing follows the fast EMA. WGC vblank-quantized timestamps
 /// (e.g. 20.8 ms then 6.9 ms at 71 FPS) alternate direction and must not stretch output intervals.
 const SHIFT_FRAMES: i8 = 3;
+/// An average this slow (below 10 FPS) was learned from pauses, not from the game's frame rate.
+const PAUSE_FRAMETIME_SEC: f64 = 0.1;
 
 impl FrametimeTracker {
     /// Creates a new tracker with the given rolling buffer size and spike reset multiplier.
@@ -93,7 +95,8 @@ impl FrametimeTracker {
     }
 
     /// Advances the phase-locked clock: 5% correction per frame absorbs capture jitter; a dropped
-    /// frame (n >= 2) or two consecutive >30% errors in one direction resync to the timestamp.
+    /// frame (n >= 2) or three consecutive >30% errors in one direction resync to the timestamp
+    /// (two is ordinary jitter in a frame-capped game, and every resync is a visible hitch).
     /// A resync pairs it with `previous` (the measured span), never the stale predicted phase:
     /// an FPS step would otherwise invent a compressed (0.9 ms) or stretched pair span.
     fn advance_lock(&mut self, timestamp_sec: f64, previous: Option<f64>) {
@@ -117,7 +120,7 @@ impl FrametimeTracker {
         let new_lock = if err.abs() > 0.3 * p {
             let sign: i8 = if err > 0.0 { 1 } else { -1 };
             self.pll_err_streak = if self.pll_err_streak.signum() == sign { self.pll_err_streak.saturating_add(sign) } else { sign };
-            if self.pll_err_streak.abs() >= 2 {
+            if self.pll_err_streak.abs() >= 3 {
                 return snap(self);
             }
             prev_lock + p + 0.05 * err
@@ -217,6 +220,13 @@ impl FrametimeTracker {
     pub fn record_delta(&mut self, dt_sec: f64) -> bool {
         if !dt_sec.is_finite() || dt_sec < 0.0005 {
             return false;
+        }
+        // The first normal frame replaces a pause estimate: averaging them holds that frame for 100+ ms.
+        let avg = self.average_frametime_sec();
+        if avg > PAUSE_FRAMETIME_SEC && dt_sec * self.reset_multiplier < avg {
+            self.samples_sec.clear();
+            self.sum_sec = 0.0;
+            self.fast_ema_sec = 0.0;
         }
         if self.samples_sec.len() >= 3 {
             let avg = self.average_frametime_sec();
@@ -672,7 +682,7 @@ impl OutputTimeline {
 
     /// Learns the latency that lets a step 0 anchored at `locked_source_sec` finish its GPU work
     /// (`ready_sec`) 0.5 ms before its slot, so VRR never flips on GPU completion. Rises at once,
-    /// decays by 0.2% of `interval` per call; capped at 1.65 intervals to stay below source expiry.
+    /// decays by 0.05% of `interval` per call (faster runs dry between jitter peaks: a hitch each time); capped at 1.65 intervals to stay below source expiry.
     pub fn observe_ready(&mut self, locked_source_sec: f64, ready_sec: f64, interval: f64) -> f64 {
         self.observe_ready_capped(locked_source_sec, ready_sec, interval, interval * 1.65)
     }
@@ -681,7 +691,7 @@ impl OutputTimeline {
         let needed = (ready_sec - locked_source_sec + 0.0005).max(0.001).min(cap);
         let lat = match self.latency {
             // `min(cap)`: a shrinking interval must not keep a latency learned at the slower rate.
-            Some(lat) if lat.is_finite() && needed <= lat => (lat - 0.002 * interval).max(needed).min(cap),
+            Some(lat) if lat.is_finite() && needed <= lat => (lat - 0.0005 * interval).max(needed).min(cap),
             _ => needed,
         };
         self.latency = Some(lat);
@@ -2116,6 +2126,43 @@ mod tests {
                 }
                 tl.record_submission(ticket.deadline);
             }
+        }
+    }
+
+    #[test]
+    fn latency_buffer_survives_between_jitter_peaks() {
+        let (mut tl, dt) = (OutputTimeline::default(), 1.0 / 72.0);
+        let peak = tl.observe_ready(1.0, 1.012, dt);
+        for k in 1..=144 {
+            let t = 1.0 + k as f64 * dt;
+            tl.observe_ready(t, t + 0.008, dt);
+        }
+        let kept = tl.latency_sec().unwrap();
+        assert!(peak - kept < 0.0015, "buffer lost {:.2} ms in 2 s", (peak - kept) * 1e3);
+    }
+
+    #[test]
+    fn short_run_of_late_frames_does_not_resync_the_source_clock() {
+        let (mut t, p) = (FrametimeTracker::new(15, 6.0), 1.0 / 72.0);
+        for k in 0..60 {
+            let late = if (40..42).contains(&k) { 0.45 * p } else { 0.0 };
+            t.record_capture_timestamp(1.0 + k as f64 * p + late);
+            let err = t.locked_timestamp_sec().unwrap() - (1.0 + k as f64 * p);
+            assert!(err.abs() < 0.2 * p, "frame {k}: source clock jumped {:.2} ms", err * 1e3);
+        }
+    }
+
+    #[test]
+    fn first_frame_after_two_pauses_replaces_the_pause_estimate() {
+        // Gaps (ms) from live CS2 traces: two pauses, then normal frames.
+        for (a, b, next) in [(138.0, 391.0, 14.6), (160.0, 458.0, 41.7), (192.0, 330.0, 15.0), (114.0, 393.0, 6.7), (418.0, 841.0, 65.3)] {
+            let (mut t, mut now) = (FrametimeTracker::new(15, 6.0), 1.0);
+            for gap in [15.6; 30].into_iter().chain([a, b, next]) {
+                now += gap / 1e3;
+                t.record_capture_timestamp(now);
+            }
+            let got = t.pacing_frametime_sec() * 1e3;
+            assert!((got - next).abs() < 0.1, "after {a} and {b} ms pauses a {next} ms frame reads as {got:.0} ms");
         }
     }
 

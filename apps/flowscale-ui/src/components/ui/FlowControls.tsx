@@ -1,6 +1,7 @@
 import {type CSSProperties, type ReactNode, useEffect, useId, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 import {CheckIcon, ChevronDownIcon, XMarkIcon} from '@heroicons/react/24/outline';
+import {M3SwitchGlyph} from './M3Icons';
 
 export function FlowButton({
   label,
@@ -100,7 +101,9 @@ export function FlowSwitch({
         data-checked={checked ? 'true' : 'false'}
         data-stretching={stretching ? 'true' : 'false'}
       >
-        <div className="fs-switch-thumb" />
+        <div className="fs-switch-thumb">
+          <M3SwitchGlyph />
+        </div>
       </div>
     </div>
   );
@@ -183,10 +186,11 @@ export function FlowSelect({
   const closeMenu = () => {
     if (!open || closing) return;
     setClosing(true);
+    const duration = document.documentElement.dataset.uiTheme === 'material3' ? 160 : 140;
     window.setTimeout(() => {
       setOpen(false);
       setClosing(false);
-    }, 140);
+    }, duration);
   };
 
   const toggleMenu = () => {
@@ -273,6 +277,7 @@ export function FlowSelect({
       >
         <span className="fs-select-value">{selectedOpt?.label ?? value}</span>
         <ChevronDownIcon
+          className="fs-select-chevron"
           width={15}
           height={15}
           style={{
@@ -354,12 +359,17 @@ export function FlowSlider({
   const pct = max > min ? Math.min(100, Math.max(0, ((value - min) / (max - min)) * 100)) : 0;
   const descriptionId = useId();
   const displayValue = formatValue?.(value);
+  const [dragging, setDragging] = useState(false);
 
   return (
     <div className="fs-field" title={disabled ? disabledMessage : undefined}>
       <div className="fs-field-label">{label}</div>
       <div className="fs-slider-row">
-        <div className="fs-slider-track-wrap">
+        <div
+          className="fs-slider-track-wrap"
+          data-dragging={dragging || undefined}
+          style={{['--slider-position' as string]: pct / 100}}
+        >
           <input
             type="range"
             className="fs-slider-range"
@@ -375,7 +385,16 @@ export function FlowSlider({
               background: `linear-gradient(to right, var(--fs-accent) ${pct}%, var(--fs-border-strong) ${pct}%)`,
             }}
             onChange={(e) => onChange(Number(e.target.value))}
+            onPointerDown={(e) => {
+              if (document.documentElement.dataset.uiTheme !== 'material3' || !e.isPrimary || e.button !== 0) return;
+              e.currentTarget.setPointerCapture(e.pointerId);
+              setDragging(true);
+            }}
+            onLostPointerCapture={() => setDragging(false)}
           />
+          <span className="m3-only m3-slider-tooltip" aria-hidden="true">
+            {displayValue ?? value}
+          </span>
         </div>
         <span className="fs-slider-value">{displayValue ?? value}</span>
       </div>
@@ -413,6 +432,12 @@ export function FlowNumber({
     if (max !== undefined) next = Math.min(max, next);
     return Number(next.toFixed(3));
   };
+  // Alternating a/b restarts the M3 value pop keyframe on every step click; unset until the first click.
+  const [bump, setBump] = useState(0);
+  const stepBy =(delta: number) => {
+    setBump((b) => b + 1);
+    onChange(clamp(value + delta));
+  };
 
   return (
     <div className="fs-field" title={disabled ? disabledMessage : undefined}>
@@ -421,6 +446,7 @@ export function FlowNumber({
         <input
           type="number"
           className="fs-number-input"
+          data-bump={bump === 0 ? undefined : bump % 2 ? 'a' : 'b'}
           value={value}
           min={min}
           max={max}
@@ -438,7 +464,7 @@ export function FlowNumber({
           className="fs-number-step"
           disabled={disabled || (min !== undefined && value <= min)}
           aria-label={`Decrease ${label}`}
-          onClick={() => onChange(clamp(value - step))}
+          onClick={() => stepBy(-step)}
         >
           −
         </button>
@@ -447,7 +473,7 @@ export function FlowNumber({
           className="fs-number-step"
           disabled={disabled || (max !== undefined && value >= max)}
           aria-label={`Increase ${label}`}
-          onClick={() => onChange(clamp(value + step))}
+          onClick={() => stepBy(step)}
         >
           +
         </button>

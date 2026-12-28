@@ -1,5 +1,5 @@
 import {useEffect} from 'react';
-import {CpuChipIcon, DocumentTextIcon, PlayIcon, SparklesIcon, StopIcon, XMarkIcon} from '@heroicons/react/24/outline';
+import {DocumentTextIcon, PlayIcon, StopIcon, XMarkIcon} from '@heroicons/react/24/outline';
 import {useAnnounce} from '@astryxdesign/core/hooks';
 import {
   formatHotkeyDisplay,
@@ -10,6 +10,8 @@ import {
 } from '../types';
 import {FlowButton} from './ui/FlowControls';
 import {useSlidingPill} from './ui/useSlidingPill';
+import {M3Icon, M3LogoScallop, type M3IconName} from './ui/M3Icons';
+import type {UiTheme} from '../uiTheme';
 
 export interface AppHeaderProps {
   activeNav: NavSection;
@@ -22,16 +24,16 @@ export interface AppHeaderProps {
   onCancelCountdown: () => void;
   onStopScaling: () => void;
   onOpenLog: () => void;
-  onOpenStats: () => void;
   christmasTheme: boolean;
-  onToggleChristmas: () => void;
+  uiTheme: UiTheme;
+  onToggleUiTheme: (origin: HTMLElement) => void;
 }
 
-const NAV_TABS: Array<{id: NavSection; label: string}> = [
-  {id: 'profiles', label: 'Profiles'},
-  {id: 'settings', label: 'Settings'},
-  {id: 'manual', label: 'Information'},
-  {id: 'configs', label: 'Config'},
+const NAV_TABS: Array<{id: NavSection; label: string; icon: M3IconName}> = [
+  {id: 'profiles', label: 'Profiles', icon: 'layers'},
+  {id: 'settings', label: 'Settings', icon: 'tune'},
+  {id: 'manual', label: 'Information', icon: 'info'},
+  {id: 'configs', label: 'Config', icon: 'terminal'},
 ];
 
 function getTelemetryDot(
@@ -64,13 +66,14 @@ export function AppHeader({
   onCancelCountdown,
   onStopScaling,
   onOpenLog,
-  onOpenStats,
   christmasTheme,
-  onToggleChristmas,
+  uiTheme,
+  onToggleUiTheme,
 }: AppHeaderProps) {
   const announce = useAnnounce();
   const navRef = useSlidingPill<HTMLElement>(activeNav);
   const isCountingDown = countdownSeconds !== null || telemetry.status === 'countdown';
+  const isScaling = telemetry.status === 'active' || telemetry.status === 'paused';
   const remainingSeconds = countdownSeconds ?? telemetry.countdown_seconds ?? 5;
   const dot = getTelemetryDot(telemetry, countdownSeconds);
   const kbdKeys = formatHotkeyDisplay(hotkey).split(' + ');
@@ -95,7 +98,15 @@ export function AppHeader({
     <header style={{width: '100%', flexShrink: 0}}>
       <div className="fs-header">
         <div className="fs-brand">
-          <div className="fs-brand-duck-wrap">
+          <button
+            type="button"
+            className="fs-brand-duck-wrap fs-brand-logo"
+            aria-label="Material 3 theme"
+            aria-pressed={uiTheme === 'material3'}
+            title={uiTheme === 'material3' ? 'Switch to Classic' : 'Switch to Material 3'}
+            onClick={(e) => onToggleUiTheme(e.currentTarget)}
+          >
+            <M3LogoScallop />
             <img
               src="./flowscale-duck.png"
               alt="FlowScale"
@@ -110,7 +121,7 @@ export function AppHeader({
                 <circle cx="19" cy="4" r="3" fill="#fff" stroke="#d8dee8" strokeWidth=".6" />
               </svg>
             )}
-          </div>
+          </button>
           <div style={{minWidth: 0}}>
             <div className="fs-brand-title">Flow Scale</div>
             <div className="fs-brand-profile" title={activeProfile.title}>
@@ -131,7 +142,10 @@ export function AppHeader({
               className="fs-nav-pill"
               onClick={() => onNavChange(tab.id)}
             >
-              <span className="fs-nav-pill-label">{tab.label}</span>
+              <span className="fs-nav-pill-label">
+                <M3Icon name={tab.icon} />
+                {tab.label}
+              </span>
             </button>
           ))}
         </nav>
@@ -167,25 +181,6 @@ export function AppHeader({
             onClick={onOpenLog}
           />
 
-          <FlowButton
-            label="Stats"
-            variant="secondary"
-            size="sm"
-            title="Live CPU, RAM, VRAM, 1% low and dropped frame stats"
-            icon={<CpuChipIcon width={15} height={15} />}
-            onClick={onOpenStats}
-          />
-
-          <FlowButton
-            label="Snow"
-            variant="secondary"
-            size="sm"
-            title={christmasTheme ? 'Turn the Christmas theme off' : 'Turn the Christmas theme on'}
-            ariaLabel="Toggle Christmas theme"
-            icon={<SparklesIcon width={15} height={15} />}
-            onClick={onToggleChristmas}
-          />
-
           <div className="fs-kbd-group" aria-label={`Hotkey ${hotkey.display}`}>
             {kbdKeys.map((k) => (
               <kbd key={k} className="fs-kbd">
@@ -194,7 +189,22 @@ export function AppHeader({
             ))}
           </div>
 
-          {isCountingDown ? (
+          {uiTheme === 'material3' ? (
+            <FlowButton
+              className="fs-scale-action"
+              label={isCountingDown ? 'Cancel' : isScaling ? 'Stop scaling' : 'Scale'}
+              variant={isCountingDown ? 'secondary' : isScaling ? 'danger' : 'primary'}
+              size="sm"
+              icon={
+                <span className="m3-only m3-swap m3-action-swap" data-action={isCountingDown ? 'cancel' : isScaling ? 'stop' : 'play'}>
+                  <M3Icon name="play" className="m3-action-play" />
+                  <M3Icon name="stop" className="m3-action-stop" />
+                  <M3Icon name="cancel" className="m3-action-cancel" />
+                </span>
+              }
+              onClick={isCountingDown ? onCancelCountdown : isScaling ? onStopScaling : onStartCountdown}
+            />
+          ) : isCountingDown ? (
             <FlowButton
               label="Cancel"
               variant="secondary"
@@ -202,7 +212,7 @@ export function AppHeader({
               icon={<XMarkIcon width={15} height={15} />}
               onClick={onCancelCountdown}
             />
-          ) : telemetry.status === 'active' || telemetry.status === 'paused' ? (
+          ) : isScaling ? (
             <FlowButton
               label="Stop scaling"
               variant="danger"

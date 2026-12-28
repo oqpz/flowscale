@@ -543,6 +543,7 @@ pub struct DxgiDuplicationCapture {
     queue: Arc<FrameRingQueue>,
     cursor_embedded: bool,
     last_mouse_update_time: i64,
+    unreported_pointer_moves: u32,
     started: bool,
     discontinuity_pending: bool,
     last_timestamp_qpc: AtomicI64,
@@ -588,6 +589,7 @@ impl DxgiDuplicationCapture {
             queue,
             cursor_embedded: false,
             last_mouse_update_time: 0,
+            unreported_pointer_moves: 0,
             started: false,
             discontinuity_pending: false,
             last_timestamp_qpc: AtomicI64::new(0),
@@ -774,6 +776,7 @@ impl DxgiDuplicationCapture {
                 .map(|d| (d.DesktopCoordinates.left, d.DesktopCoordinates.top));
         }
         let mut cursor = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+        let before = self.pointer;
         self.pointer = (unsafe { GetCursorInfo(&mut cursor) }.is_ok() && cursor.flags.0 & CURSOR_SHOWING.0 != 0)
             .then_some(())
             .zip(self.output_origin)
@@ -784,6 +787,9 @@ impl DxgiDuplicationCapture {
             info.LastMouseUpdateTime,
             info.PointerPosition.Visible.as_bool(),
         );
+        self.unreported_pointer_moves =
+            count_unreported_moves(self.unreported_pointer_moves, info.LastMouseUpdateTime != 0, before, self.pointer, self.region);
+        self.cursor_embedded |= self.unreported_pointer_moves >= UNREPORTED_POINTER_MOVES;
     }
 }
 
@@ -791,6 +797,26 @@ const DXGI_RECOVERY_BACKOFF_MS: [u64; 7] = [0, 10, 25, 50, 100, 200, 400];
 
 fn recovery_delay_ms(attempt: usize) -> Option<u64> {
     DXGI_RECOVERY_BACKOFF_MS.get(attempt).copied()
+}
+
+/// Windows can draw the pointer into the desktop picture without ever sending a pointer update.
+/// A separate pointer's move is reported by the next frame at the latest, so it never gets this far.
+const UNREPORTED_POINTER_MOVES: u32 = 3;
+
+/// Counts moves of the visible pointer over the captured area since DXGI last reported the pointer.
+fn count_unreported_moves(
+    moves: u32,
+    reported: bool,
+    before: Option<(i32, i32)>,
+    now: Option<(i32, i32)>,
+    region: CaptureRegion,
+) -> u32 {
+    let (Some(before), Some((x, y)), false) = (before, now, reported) else { return 0 };
+    let over_region = i64::from(x) >= i64::from(region.left)
+        && i64::from(y) >= i64::from(region.top)
+        && i64::from(x) < i64::from(region.left) + i64::from(region.width)
+        && i64::from(y) < i64::from(region.top) + i64::from(region.height);
+    moves.saturating_add(u32::from(before != (x, y) && over_region))
 }
 
 fn dxgi_cursor_state(
@@ -976,6 +1002,7 @@ impl CaptureBackend for DxgiDuplicationCapture {
         self.started = true;
         self.cursor_embedded = false;
         self.last_mouse_update_time = 0;
+        self.unreported_pointer_moves = 0;
         self.discontinuity_pending = false;
         self.last_timestamp_qpc.store(0, Ordering::Relaxed);
         self.accumulated_frames.store(0, Ordering::Relaxed);
@@ -1010,6 +1037,7 @@ impl CaptureBackend for DxgiDuplicationCapture {
                         self.duplication = Some(duplication);
                         self.cursor_embedded = false;
                         self.last_mouse_update_time = 0;
+                        self.unreported_pointer_moves = 0;
                         self.discontinuity_pending = true;
                     }
                     Err(error) if desktop_unavailable(error.code()) => {
@@ -2596,6 +2624,25 @@ mod tests {
         assert_eq!(dxgi_cursor_state(0, true, 100, true), (100, false));
         assert_eq!(dxgi_cursor_state(100, false, 100, false), (100, false));
         assert_eq!(dxgi_cursor_state(100, false, 200, false), (200, true));
+    }
+
+    #[test]
+    fn pointer_that_moves_without_reports_counts_as_part_of_the_picture() {
+        let region = CaptureRegion { left: 100, top: 100, width: 200, height: 200 };
+        // One frame per entry: (pointer position while showing, reported by DXGI).
+        let moves = |frames: &[(Option<(i32, i32)>, bool)]| {
+            frames.windows(2).fold(0, |n, w| count_unreported_moves(n, w[1].1, w[0].0, w[1].0, region))
+        };
+        let at = |x| Some((x, 150));
+        let unreported = [(at(110), false), (at(120), false), (at(130), false), (at(140), false)];
+        assert!(moves(&unreported) >= UNREPORTED_POINTER_MOVES);
+        // A separate pointer whose reports arrive one frame late.
+        let late = [(at(110), false), (at(120), false), (at(130), true), (at(140), false), (at(150), true), (at(160), false)];
+        assert!(moves(&late) < UNREPORTED_POINTER_MOVES);
+        // At rest, hidden in between, or moving outside the captured area.
+        assert_eq!(moves(&[(at(110), false); 6]), 0);
+        assert_eq!(moves(&[(at(110), false), (at(120), false), (at(130), false), (None, false), (at(140), false)]), 0);
+        assert_eq!(moves(&[(at(10), false), (at(20), false), (at(400), false), (at(410), false)]), 0);
     }
 
     #[test]

@@ -33,12 +33,12 @@ It is a clean-room project. The engine is a Rust workspace, the shaders are HLSL
 ## Why use it
 
 - Optical-flow frame generation can turn 72 FPS into 144 without touching the game.
-- Render at a lower resolution and upscale with one of ten spatial scalers.
+- Render at a lower resolution and upscale with one of eleven spatial scalers.
 - A hybrid pacer keeps frame times flat, so 1% lows stay close to the average.
-- The current build uses about 60% less GPU time for frame generation than the previous one.
-- The Stats window shows CPU, RAM, VRAM, 1% lows and GPU frame time while you play.
+- C49 cut the GPU time spent on frame generation by about 60% compared with the build before it.
+- An optional in-game HUD shows FPS, 1% lows, GPU time, VRAM, RAM, CPU and dropped frames while you play.
 
-On an RTX 4060 in CS2 at 144 Hz, FlowScale takes roughly a quarter to a third of the GPU and holds 1% lows at 142 FPS. Your numbers will depend on your card, game and settings.
+On an RTX 4060 in CS2 at 144 Hz, C49 took roughly a quarter to a third of the GPU and held 1% lows at 142 FPS. Later builds have not been measured the same way. Your numbers will depend on your card, game and settings.
 
 ## Features
 
@@ -51,7 +51,7 @@ Eleven spatial scalers run as compute shaders: Nearest, Integer, Sharp Bilinear,
 - Block-matching optical flow at a flow grid from 25% to 100%, so you can trade accuracy for speed.
 - FlowGen 3 for adaptive output, FlowGen 2 for fixed 2x, 3x or 4x.
 - Fast camera turns get their own rescue path, so quick flicks no longer fall back to half rate.
-- A CPU backend ships in the download for machines without a usable GPU.
+- An optional 3 ms GPU budget lowers the flow scale, then pauses generation, when frame generation costs too much.
 
 ### Capture
 
@@ -61,32 +61,31 @@ DXGI Desktop Duplication, Windows.Graphics.Capture and GDI, feeding a bounded fr
 
 - Waitable timer plus QPC spin-wait pacing, with queue draining and frame-time smoothing.
 - `FLIP_DISCARD` overlay swapchain in SDR or HDR10 (scRGB), with tearing or VSync.
-- Software cursor capture and scaling, cursor clip and speed control, and a DirectWrite FPS overlay.
+- Software cursor capture and scaling, cursor clip and speed control, and a DirectWrite FPS counter and stats HUD.
 
 ### The app
 
 - Per-game profiles that switch automatically by process path or window title.
-- Presets: Smooth 2x + FlowSharp, Crisp Upscale Only, Adaptive (144 FPS), Low-end laptop and Disable All.
+- Presets: Smooth 2x + FlowSharp, Crisp Upscale Only, Adaptive (matched to your display), Low-end laptop and Disable All.
 - Tray icon, global hotkey, session log, and import from Lossless Scaling `Settings.xml`.
-- A Christmas theme with snow, Santa hats and a snowman. The **Snow** button turns it off.
+- VRAM/RAM and CPU allowance sliders in Settings.
+- Two looks, Classic and Material 3. Click the goose logo to switch.
+- A Christmas theme with snow, a Santa hat and a snowman. Turn it off with the **Snow** switch in Settings.
 
 ## Screenshots
 
-<table>
-  <tr>
-    <td width="50%"><img src="assets/screenshot-stats.png" alt="Stats window" /></td>
-    <td width="50%"><img src="assets/screenshot-framegen.png" alt="Frame generation settings" /></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>Stats window. The numbers here are sample data from the UI preview.</sub></td>
-    <td align="center"><sub>Frame generation settings</sub></td>
-  </tr>
-</table>
+<div align="center">
+
+<img src="assets/screenshot-framegen.png" width="860" alt="Frame generation settings in the Material 3 look" />
+
+<sub>Frame generation settings in the Material 3 look</sub>
+
+</div>
 
 ## Install
 
-1. Download `FlowScale-C49-win64.zip` from the [latest release](https://github.com/oqpz/flowscale/releases/latest).
-2. Unzip it anywhere and run `FlowScale\flowscale.exe`. Keep the `runtime` folder next to the exe, since CPU mode needs it.
+1. Download the `win64.zip` file from the [latest release](https://github.com/oqpz/flowscale/releases/latest).
+2. Unzip it anywhere and run `flowscale.exe`.
 3. Set your game to **Windowed** or **Borderless**. Exclusive fullscreen cannot be captured.
 4. Pick a preset, press **Scale** or `Ctrl+Alt+S`, and click into the game.
 
@@ -136,7 +135,7 @@ The binary lands in `target\release\flowscale.exe`. To see what FlowScale detect
 | `crates/flowscale-config` | Settings, profiles, Lossless Scaling import, the pacer |
 | `crates/flowscale-abi` | Shared C ABI types |
 | `crates/flowscale-cli` | Command-line diagnostics and benchmarks |
-| `crates/flowscale-vulkan` | Experimental Vulkan and CPU path |
+| `crates/flowscale-vulkan` | Experimental Vulkan and CPU path, not available in the app |
 
 ## Documentation
 

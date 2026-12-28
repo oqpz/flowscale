@@ -3,7 +3,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::io::{BufWriter, Write};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1062,6 +1062,12 @@ fn native_pointer_may_duplicate(cursor_embedded: bool) -> bool {
     cursor_embedded && cursor_showing()
 }
 
+/// Blending a frame without the pointer into one with it ghosts the pointer, but refusing leaves
+/// 14-27 ms without output. While the capture is being switched, the short ghost is the lesser harm.
+fn pointer_allows_blend(previous_embedded: bool, embedded: bool, switching: bool) -> bool {
+    previous_embedded == embedded || switching
+}
+
 /// Whether the system cursor is visible; errors count as visible (the conservative answer).
 fn cursor_showing() -> bool {
     let mut cursor = CURSORINFO {
@@ -1169,6 +1175,15 @@ fn fresh_capture(frame: Option<&CapturedFrame>) -> Option<(&CapturedFrame, &ID3D
 
 fn capture_is_current(captured_at: f64, resume_at: Option<f64>) -> bool {
     resume_at.is_none_or(|resume_at| captured_at >= resume_at)
+}
+
+/// How long the overlay stays hidden after a pause while it waits for a fresh capture.
+const RESUME_REDRAW_WAIT_SEC: f64 = 0.1;
+
+/// The frame kept from before a pause is outdated, so it is only redrawn once a still picture has
+/// yielded no fresh capture for `RESUME_REDRAW_WAIT_SEC`.
+fn redraws_held_frame(back_buffer_needs_frame: bool, resume_at: Option<f64>, now: f64) -> bool {
+    back_buffer_needs_frame && resume_at.is_none_or(|resume_at| now - resume_at >= RESUME_REDRAW_WAIT_SEC)
 }
 
 fn cpu_pacer_target(
@@ -1447,6 +1462,11 @@ fn timeout_drop_reason(wait_end: f64, source_expiry: Option<f64>) -> &'static st
 fn source_expiry_for(alpha: f32, fresh_source_waiting: bool, source_time: f64, source_interval: f64) -> Option<f64> {
     (alpha < 0.999 && fresh_source_waiting).then_some(source_time + 2.0 * source_interval)
 }
+
+/// Room each queued capture (`queue_target`) adds, in source intervals: to the visual clock's
+/// latency cap, and (relative to its two-interval base) to interpolant expiry.
+const QUEUE_LATENCY_ROOM: f64 = 0.35;
+const QUEUE_EXPIRY_ROOM: f64 = 0.5;
 
 /// Slot for a real frame shown without generation. With FG on, one skipped pair must cost one
 /// output slot, not a whole source interval of timeline stall.
@@ -1853,6 +1873,8 @@ fn record_active_present(
 struct CaptureMailboxState {
     duplicate_source: DuplicateSource,
     latest: Option<CapturedSlot>,
+    /// Unread captures older than `latest`, oldest first; at most `queue_target`.
+    queued: std::collections::VecDeque<CapturedSlot>,
     recycle_bin: Vec<ID3D11Texture2D>,
     discontinuity: bool,
     queue_depth: usize,
@@ -1865,6 +1887,7 @@ struct CaptureMailboxState {
 struct CaptureMailbox {
     state: Mutex<CaptureMailboxState>,
     has_latest: AtomicBool,
+    queue_target: AtomicUsize,
     frame_cv: Condvar,
     control_cv: Condvar,
 }
@@ -1875,6 +1898,7 @@ impl CaptureMailbox {
             state: Mutex::new(CaptureMailboxState {
                 duplicate_source: DuplicateSource::default(),
                 latest: None,
+                queued: Default::default(),
                 recycle_bin: Vec::new(),
                 discontinuity: false,
                 queue_depth: 0,
@@ -1884,9 +1908,30 @@ impl CaptureMailbox {
                 accumulated_frames: 0,
             }),
             has_latest: AtomicBool::new(false),
+            queue_target: AtomicUsize::new(0),
             frame_cv: Condvar::new(),
             control_cv: Condvar::new(),
         })
+    }
+
+    /// Stores a capture and returns the unread one it pushes out, if any.
+    fn store(&self, guard: &mut CaptureMailboxState, slot: CapturedSlot) -> Option<CapturedSlot> {
+        guard.queued.extend(guard.latest.replace(slot));
+        self.has_latest.store(true, Ordering::Release);
+        let mut evicted: Option<CapturedSlot> = None;
+        // More than one only when the target was just lowered.
+        while guard.queued.len() > self.queue_target.load(Ordering::Relaxed) {
+            let older = std::mem::replace(&mut evicted, guard.queued.pop_front());
+            guard.recycle_bin.extend(older.and_then(|s| s.frame.texture));
+            guard.superseded_count = guard.superseded_count.saturating_add(1);
+        }
+        evicted
+    }
+
+    /// Captures queued before an interruption must not be interpolated with those after it.
+    fn drop_queued(guard: &mut CaptureMailboxState) {
+        let stale = std::mem::take(&mut guard.queued);
+        guard.recycle_bin.extend(stale.into_iter().filter_map(|s| s.frame.texture));
     }
 
     fn take_poll(&self, guard: &mut CaptureMailboxState) -> (CapturePoll, bool, usize, bool, u32) {
@@ -1897,8 +1942,8 @@ impl CaptureMailbox {
         if let Some(err) = guard.last_error.take() {
             return (CapturePoll::Error(err), disc, qlen, cursor_emb, superseded);
         }
-        if let Some(slot) = guard.latest.take() {
-            self.has_latest.store(false, Ordering::Release);
+        if let Some(slot) = guard.queued.pop_front().or_else(|| guard.latest.take()) {
+            self.has_latest.store(guard.latest.is_some(), Ordering::Release);
             return (CapturePoll::Frame(slot), disc, qlen, cursor_emb, superseded);
         }
         (CapturePoll::Empty, disc, qlen, cursor_emb, superseded)
@@ -1977,6 +2022,7 @@ impl CaptureProducer {
                                 guard.superseded_count =
                                     guard.superseded_count.saturating_add(backend_superseded);
                                 if disc || paused_bg.load(Ordering::Acquire) {
+                                    CaptureMailbox::drop_queued(&mut guard);
                                     guard.duplicate_source = DuplicateSource::default();
                                 } else if api == CaptureApi::Dxgi
                                     && (!frame.is_duplicate || frame.probe_confirmed_duplicate)
@@ -1989,16 +2035,11 @@ impl CaptureProducer {
                                 if !frame.is_duplicate && frame.texture.is_some() {
                                     let mut arrived_qpc = 0i64;
                                     let _ = unsafe { QueryPerformanceCounter(&mut arrived_qpc) };
-                                    let superseded = guard.latest.replace(CapturedSlot {
+                                    let superseded = mailbox_bg.store(&mut guard, CapturedSlot {
                                         frame,
                                         cursor_embedded: cursor_emb,
                                         arrived_at: arrived_qpc as f64 * qpc_tick_sec,
                                     });
-                                    if superseded.is_some() {
-                                        guard.superseded_count =
-                                            guard.superseded_count.saturating_add(1);
-                                    }
-                                    mailbox_bg.has_latest.store(true, Ordering::Release);
                                     mailbox_bg.frame_cv.notify_one();
                                     superseded.and_then(|s| s.frame.texture)
                                 } else {
@@ -2031,6 +2072,7 @@ impl CaptureProducer {
                             guard.superseded_count =
                                 guard.superseded_count.saturating_add(backend_superseded);
                             if disc {
+                                CaptureMailbox::drop_queued(&mut guard);
                                 guard.duplicate_source = DuplicateSource::default();
                             }
                             if api == CaptureApi::Gdi {
@@ -2231,6 +2273,58 @@ impl CaptureProducer {
 impl Drop for CaptureProducer {
     fn drop(&mut self) {
         self.shutdown_inner();
+    }
+}
+
+/// Longest wait for a replacement's first frame (a still picture sends none).
+const PENDING_CAPTURE_WAIT: Duration = Duration::from_millis(500);
+
+/// A replacement capture starting on its own thread (creating WGC takes 24-69 ms) while the current
+/// one keeps delivering. Dropping it cancels and waits for its cleanup: Windows allows one DXGI
+/// duplication per output, so a leftover one would block the next.
+struct PendingCapture {
+    cancel: Arc<AtomicBool>,
+    handle: Option<JoinHandle<Option<CaptureProducer>>>,
+}
+
+impl PendingCapture {
+    fn spawn(qpc_tick_sec: f64, create: impl FnOnce() -> Option<Box<dyn CaptureBackend>> + Send + 'static) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::clone(&cancel);
+        let handle = thread::Builder::new()
+            .name("flowscale-capture-switch".into())
+            .spawn(move || {
+                let _dpi = PhysicalWindowCoordinates::enter();
+                let next = CaptureProducer::spawn(create()?, qpc_tick_sec);
+                next.set_paused(false);
+                let deadline = Instant::now() + PENDING_CAPTURE_WAIT;
+                while !next.has_fresh_frame()
+                    && next.mailbox.state.lock().unwrap().last_error.is_none()
+                    && !cancelled.load(Ordering::Acquire)
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Some(next)
+            })
+            .expect("spawn flowscale-capture-switch");
+        Self { cancel, handle: Some(handle) }
+    }
+
+    /// Takes the replacement once it can take over; `Some(None)` means it could not start.
+    fn take_ready(slot: &mut Option<Self>) -> Option<Option<CaptureProducer>> {
+        let ready = slot.as_ref()?.handle.as_ref().is_some_and(JoinHandle::is_finished);
+        let handle = if ready { slot.take()?.handle.take()? } else { return None };
+        Some(handle.join().ok().flatten())
+    }
+}
+
+impl Drop for PendingCapture {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            drop(handle.join());
+        }
     }
 }
 
@@ -2463,7 +2557,7 @@ fn render_loop(
     }
     output_rect = resolve_output_rect(hwnd, &profile).unwrap_or(output_rect);
     let ctx = match D3d11Context::new(profile.gpu_id) {
-        Ok(c) => c,
+        Ok(c) => Arc::new(c),
         Err(e) => {
             notify_init(Err(e.to_string()));
             return Err(e.to_string());
@@ -2535,7 +2629,7 @@ fn render_loop(
             }
         };
     let mut producer = CaptureProducer::spawn(initial_capture, pacer.qpc_seconds(1));
-
+    let mut pending_capture: Option<PendingCapture> = None;
 
     let mut refresh_hz = get_refresh_rate_for_rect(
         output_rect.left,
@@ -2703,18 +2797,10 @@ fn render_loop(
         }
 
         geometry_dirty |= state.location_dirty;
-        let retry_dxgi = dxgi_retry_due(
-            profile.capture_api,
-            producer.api(),
-            allow_dxgi,
-            dxgi_retry_at,
-            Instant::now(),
-            dxgi_pointer_paused && cursor_showing(),
-        );
-        geometry_dirty |= retry_dxgi;
         if !state.focused || state.minimized {
             recovered_frame = None;
             if !was_paused {
+                pending_capture = None;
                 producer.set_paused(true);
                 overlay.set_visible(false);
                 clip_guard.release();
@@ -2762,6 +2848,7 @@ fn render_loop(
             );
             let Ok(new_region) = new_region else {
                 crop_was_invalid = true;
+                pending_capture = None;
                 recovered_frame = None;
                 producer.set_paused(true);
                 overlay.set_visible(false);
@@ -2777,18 +2864,16 @@ fn render_loop(
 
             let output_changed = new_output != output_rect;
             let restart_capture = crop_was_invalid
-                || retry_dxgi
                 || new_region != region
                 || (producer.api() == CaptureApi::Dxgi
                     && (display_changed || new_client != client || output_changed));
+            if restart_capture || display_changed || output_changed || new_client != client {
+                pending_capture = None; // it was started for the old bounds
+            }
             if restart_capture {
                 recovered_frame = None;
                 // A geometry restart while DXGI is suspended keeps the fallback and the pending retry.
-                let dxgi_ok = allow_dxgi && (retry_dxgi || dxgi_retry_at.is_none());
-                if retry_dxgi {
-                    dxgi_retry_at = None;
-                    dxgi_pointer_paused = false;
-                }
+                let dxgi_ok = allow_dxgi && dxgi_retry_at.is_none();
                 producer.stop();
                 let next_cap = create_capture_backend(
                     &ctx, hwnd, new_client, new_region, &profile, &config, dxgi_ok,
@@ -2860,6 +2945,37 @@ fn render_loop(
             );
         }
 
+        if let Some(next) = PendingCapture::take_ready(&mut pending_capture) {
+            let from_dxgi = producer.api() == CaptureApi::Dxgi;
+            if let Some(next) = next {
+                let old = std::mem::replace(&mut producer, next);
+                // Stopping waits for the old capture's current frame.
+                thread::spawn(move || old.stop());
+                dxgi_pointer_paused = from_dxgi;
+                previous = None;
+                tracker.break_capture_sequence();
+                profiler.break_sequence();
+                timeline.reset();
+            } else if from_dxgi {
+                return Err("DXGI may embed the visible pointer and cursor-free capture could not start".into());
+            }
+            dxgi_retry_at = (producer.api() != CaptureApi::Dxgi).then(|| Instant::now() + DXGI_RETRY_DELAY);
+        } else if pending_capture.is_none()
+            && dxgi_retry_due(
+                profile.capture_api,
+                producer.api(),
+                allow_dxgi,
+                dxgi_retry_at,
+                Instant::now(),
+                dxgi_pointer_paused && cursor_showing(),
+            )
+        {
+            let (ctx, dedup, queue) = (Arc::clone(&ctx), config.capture.dedup, profile.queue_target.clamp(0, 2) as usize + 1);
+            pending_capture = Some(PendingCapture::spawn(pacer.qpc_seconds(1), move || {
+                try_start_dxgi(&ctx, HWND(hwnd_raw as *mut _), client, region, dedup, queue)
+            }));
+        }
+
         if profile.scale_cursor && !profile.hide_cursor {
             let mut cursor = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
             if unsafe { GetCursorInfo(&mut cursor) }.is_ok() {
@@ -2875,6 +2991,12 @@ fn render_loop(
             12
         };
         producer.set_timeout_ms(timeout_ms);
+        // Only Adaptive's visual clock can turn queued captures into smoother output.
+        let queued_captures = match interp_mode {
+            InterpolationMode::Adaptive { .. } => profile.queue_target.clamp(0, 2) as usize,
+            InterpolationMode::Fixed { .. } => 0,
+        };
+        producer.mailbox.queue_target.store(queued_captures, Ordering::Relaxed);
         producer.set_paused(false);
 
         let (poll, disc, queue_depth, mut cursor_embedded, superseded_count) =
@@ -2892,7 +3014,10 @@ fn render_loop(
                     superseded,
                 )
             } else {
-                producer.poll_or_wait_latest(!back_buffer_needs_frame, Duration::from_millis(4))
+                producer.poll_or_wait_latest(
+                    !redraws_held_frame(back_buffer_needs_frame, resume_at, pacer.now_sec()),
+                    Duration::from_millis(4),
+                )
             };
 
         let mut frame_arrived_at = 0.0;
@@ -2946,6 +3071,7 @@ fn render_loop(
                     continue;
                 }
                 dxgi_retry_at = Some(Instant::now() + DXGI_RETRY_DELAY);
+                pending_capture = None;
                 producer.stop();
                 let next_cap = create_capture_backend(
                     &ctx, hwnd, client, region, &profile, &config, false,
@@ -2968,6 +3094,7 @@ fn render_loop(
                 // fall back through remaining backends if target window is still alive.
                 reporter.telemetry.lock().unwrap().capture_fallback_reason = error.to_string();
                 let failed_api = producer.api();
+                pending_capture = None;
                 producer.stop();
                 if failed_api == CaptureApi::Dxgi {
                     dxgi_retry_at = Some(Instant::now() + DXGI_RETRY_DELAY);
@@ -3032,25 +3159,11 @@ fn render_loop(
             fresh_capture(frame.as_ref()).map(|_| cursor_embedded),
             previous.as_ref().map(|(_, _, embedded)| *embedded),
         );
-        if producer.api() == CaptureApi::Dxgi && native_pointer_may_duplicate(source_embedded) {
-            if let Some(tex) = frame.and_then(|f| f.texture) {
-                producer.recycle_texture(tex);
-            }
-            dxgi_pointer_paused = true;
-            dxgi_retry_at = Some(Instant::now() + DXGI_RETRY_DELAY);
-            producer.stop();
-            let next_cap =
-                create_capture_backend(&ctx, hwnd, client, region, &profile, &config, false)
-                    .ok_or(
-                    "DXGI may embed the visible pointer and cursor-free capture could not start",
-                )?;
-            producer = CaptureProducer::spawn(next_cap, pacer.qpc_seconds(1));
-
-            previous = None;
-            tracker.break_capture_sequence();
-            profiler.break_sequence();
-            timeline.reset();
-            continue;
+        if pending_capture.is_none() && producer.api() == CaptureApi::Dxgi && native_pointer_may_duplicate(source_embedded) {
+            let (ctx, profile, config) = (Arc::clone(&ctx), profile.clone(), config.clone());
+            pending_capture = Some(PendingCapture::spawn(pacer.qpc_seconds(1), move || {
+                create_capture_backend(&ctx, HWND(hwnd_raw as *mut _), client, region, &profile, &config, false)
+            }));
         }
         let fg_requested = profile.frame_generation_type != FrameGenerationType::Off;
         let mut generate = false;
@@ -3110,7 +3223,7 @@ fn render_loop(
                 && fg_requested
                 && previous
                     .as_ref()
-                    .is_some_and(|(_, _, embedded)| *embedded == cursor_embedded);
+                    .is_some_and(|(_, _, embedded)| pointer_allows_blend(*embedded, cursor_embedded, pending_capture.is_some()));
             if let Some(trace) = output_trace.as_mut() {
                 trace.event("capture", pacer.now_sec(), format_args!(
                     "source={source_id} captured={captured_at:.9} previous={} superseded={superseded_count} depth={queue_depth} discontinuity={disc} gap={multi_frame_gap} eligible={generate}",
@@ -3150,7 +3263,7 @@ fn render_loop(
             profile.scaling_fit_mode,
             profile.scale_factor,
         );
-        if holding && !back_buffer_needs_frame {
+        if holding && !redraws_held_frame(back_buffer_needs_frame, resume_at, pacer.now_sec()) {
             continue;
         }
         let cursor_scale = (dst[2] as f32 / in_w.max(1) as f32).min(dst[3] as f32 / in_h.max(1) as f32);
@@ -3223,7 +3336,7 @@ fn render_loop(
             let step0_ready = arrival + fg_work.seconds_for(true, true);
             let (steps, step0_anchor) = match (interp_mode, tracker.previous_locked_timestamp_sec()) {
                 (InterpolationMode::Adaptive { target_fps }, Some(t_prev)) if locked_curr > t_prev && !passthrough => {
-                    let cap_age = (arrival - locked_curr).max(0.0);
+                    let cap_age = (arrival - locked_curr).max(0.0) + QUEUE_LATENCY_ROOM * queued_captures as f64 * dt;
                     let (next_d, lat) = timeline.anchor_pair(t_prev, pacer.now_sec(), step0_ready, 1.0 / target_fps, dt, cap_age);
                     let (steps, d0) = sched.plan_anchored(t_prev, locked_curr, next_d, lat);
                     (steps, Some(Step0Anchor::Planned(d0)))
@@ -3301,7 +3414,8 @@ fn render_loop(
                 let hint = fg_work.seconds_for(step.is_interpolated, needs_motion);
                 let ticket = match prepare_output(
                     &sc, &pacer, &mut timeline, reporter, source_id, source_time, arrival, step.alpha,
-                    step.output_dt_sec, hint, step0_anchor.filter(|_| step_idx == 0), &producer, dt,
+                    step.output_dt_sec, hint, step0_anchor.filter(|_| step_idx == 0), &producer,
+                    dt * (1.0 + QUEUE_EXPIRY_ROOM * queued_captures as f64),
                     &mut latency_ready, output_trace.as_mut(),
                 ).map_err(|e| e.to_string())? {
                     Ok(ticket) => ticket,
@@ -3999,6 +4113,42 @@ mod tests {
     }
 
     #[test]
+    fn capture_mailbox_honours_queue_target() {
+        let slot = |qpc| CapturedSlot { frame: CapturedFrame::metadata_only(16, 16, qpc, false), cursor_embedded: false, arrived_at: 0.0 };
+        let take = |m: &CaptureMailbox| match m.take_poll(&mut m.state.lock().unwrap()) {
+            (CapturePoll::Frame(s), _, _, _, superseded) => Some((s.frame.timestamp_qpc, superseded)),
+            _ => None,
+        };
+        for (target, expected) in [(0, vec![(4, 3)]), (1, vec![(3, 2), (4, 0)]), (2, vec![(2, 1), (3, 0), (4, 0)])] {
+            let mailbox = CaptureMailbox::new(false);
+            mailbox.queue_target.store(target, Ordering::Relaxed);
+            for qpc in 1..=4 {
+                mailbox.store(&mut mailbox.state.lock().unwrap(), slot(qpc));
+            }
+            for (i, want) in expected.iter().enumerate() {
+                assert!(mailbox.has_latest.load(Ordering::Acquire), "target {target}: frame {i} not announced");
+                assert_eq!(take(&mailbox), Some(*want), "target {target}: frame {i} (qpc, superseded)");
+            }
+            assert!(!mailbox.has_latest.load(Ordering::Acquire) && take(&mailbox).is_none());
+        }
+        // Lowering the target live shrinks the queue at the next capture; an interruption empties it.
+        let mailbox = CaptureMailbox::new(false);
+        mailbox.queue_target.store(2, Ordering::Relaxed);
+        for qpc in 1..=3 {
+            mailbox.store(&mut mailbox.state.lock().unwrap(), slot(qpc));
+        }
+        mailbox.queue_target.store(0, Ordering::Relaxed);
+        mailbox.store(&mut mailbox.state.lock().unwrap(), slot(4));
+        assert_eq!(take(&mailbox), Some((4, 3)));
+        mailbox.queue_target.store(2, Ordering::Relaxed);
+        for qpc in 5..=6 {
+            mailbox.store(&mut mailbox.state.lock().unwrap(), slot(qpc));
+        }
+        CaptureMailbox::drop_queued(&mut mailbox.state.lock().unwrap());
+        assert_eq!(take(&mailbox).map(|t| t.0), Some(6));
+    }
+
+    #[test]
     fn real_frames_never_expire_and_interpolants_get_two_source_intervals() {
         let (captured, src_dt) = (10.0, 1.0 / 60.0);
         for alpha in [0.999, 1.0] {
@@ -4295,6 +4445,15 @@ mod tests {
     }
 
     #[test]
+    fn frame_kept_from_before_a_pause_waits_for_a_fresh_capture() {
+        assert!(redraws_held_frame(true, None, 2.0), "no pause: redraw at once");
+        assert!(!redraws_held_frame(true, Some(2.0), 2.0), "just resumed: the kept frame is outdated");
+        assert!(!redraws_held_frame(true, Some(2.0), 2.09));
+        assert!(redraws_held_frame(true, Some(2.0), 2.11), "still picture: show it after the wait");
+        assert!(!redraws_held_frame(false, Some(2.0), 3.0), "nothing to redraw");
+    }
+
+    #[test]
     fn cursor_fallback_uses_the_frame_being_presented() {
         assert!(source_has_embedded_cursor(None, Some(true)));
         assert!(!source_has_embedded_cursor(Some(false), Some(true)));
@@ -4384,6 +4543,73 @@ mod tests {
         assert!(frame.texture.is_some());
         eprintln!("DXGI profile produced a frame via {:?}", capture.api());
         capture.stop();
+    }
+
+    #[test]
+    fn pointer_change_blends_only_while_the_capture_is_switched() {
+        assert!(pointer_allows_blend(false, true, true), "the pointer's first frame must not stall the output");
+        assert!(!pointer_allows_blend(false, true, false) && !pointer_allows_blend(true, false, false));
+        assert!(pointer_allows_blend(true, true, false) && pointer_allows_blend(false, false, false));
+    }
+
+    #[test]
+    fn replacement_capture_starts_in_the_background_and_cleans_up() {
+        let Ok(ctx) = D3d11Context::new(0) else { return };
+        struct Backend(Option<ID3D11Texture2D>, Arc<AtomicBool>);
+        impl CaptureBackend for Backend {
+            fn api(&self) -> CaptureApi { CaptureApi::Wgc }
+            fn start(&mut self) -> Result<(), CaptureError> { Ok(()) }
+            fn acquire_frame(&mut self, _: u32) -> Result<Option<CapturedFrame>, CaptureError> {
+                thread::sleep(Duration::from_millis(5));
+                Ok(self.0.take().map(|tex| {
+                    let mut frame = CapturedFrame::metadata_only(16, 16, 100, false);
+                    frame.texture = Some(tex);
+                    frame
+                }))
+            }
+            fn ready_len(&self) -> usize { 0 }
+            fn stop(&mut self) { self.1.store(true, Ordering::Release); }
+        }
+        let start = |tex, stopped: &Arc<AtomicBool>, gate: std::sync::mpsc::Receiver<()>| {
+            let stopped = Arc::clone(stopped);
+            Some(PendingCapture::spawn(0.0, move || {
+                gate.recv().ok()?;
+                Some(Box::new(Backend(tex, stopped)))
+            }))
+        };
+        let take = |pending: &mut Option<PendingCapture>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(next) = PendingCapture::take_ready(pending) { return next; }
+                assert!(Instant::now() < deadline, "replacement never became ready");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        // Still being created: the caller is not blocked and keeps its current capture.
+        let (tex, _, _) = ctx.create_rw_texture(16, 16, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        let (stopped, (go, gate)) = (Arc::new(AtomicBool::new(false)), std::sync::mpsc::channel());
+        let mut pending = start(Some(tex), &stopped, gate);
+        assert!(PendingCapture::take_ready(&mut pending).is_none() && pending.is_some());
+        go.send(()).unwrap();
+        let next = take(&mut pending).expect("replacement started");
+        assert!(next.has_fresh_frame() && pending.is_none(), "taken over before its first frame");
+        assert!(!stopped.load(Ordering::Acquire));
+        next.stop();
+
+        // Cancelled while waiting for a first frame: stopped completely when the drop returns.
+        let (stopped, (go, gate)) = (Arc::new(AtomicBool::new(false)), std::sync::mpsc::channel());
+        let pending = start(None, &stopped, gate);
+        go.send(()).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        drop(pending);
+        assert!(stopped.load(Ordering::Acquire), "a leftover capture blocks the next DXGI start");
+
+        // Could not start.
+        let (go, gate) = std::sync::mpsc::channel();
+        let mut pending = start(None, &stopped, gate);
+        drop(go);
+        assert!(take(&mut pending).is_none());
     }
 
     #[test]

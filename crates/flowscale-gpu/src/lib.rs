@@ -1,6 +1,7 @@
 //! Clean-room D3D11 compute context, FLIP_DISCARD overlay swapchain, D2D1/DirectWrite
 //! FPS counter, and original `cs_5_0` spatial-upscaling & optical-flow frame-generation shaders.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt;
 use std::mem::size_of;
@@ -214,6 +215,7 @@ pub struct D3d11Context {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
     pub caps: D3d11Capabilities,
+    shaders: Mutex<HashMap<&'static [u8], ID3D11ComputeShader>>,
 }
 
 impl D3d11Context {
@@ -302,18 +304,26 @@ impl D3d11Context {
                 vendor_id: desc.VendorId,
                 dedicated_vram_mb: desc.DedicatedVideoMemory as u64 / (1024 * 1024),
             },
+            shaders: Mutex::default(),
         })
     }
 
-    /// Creates a compute shader from compiled DXBC bytecode.
-    pub fn create_compute_shader(&self, dxbc: &[u8]) -> Result<ID3D11ComputeShader, GpuError> {
+    /// Returns the compute shader for compiled DXBC bytecode, one shared object per bytecode: the
+    /// driver compiles every new object on its first dispatch, which stalls the whole device.
+    pub fn create_compute_shader(&self, dxbc: &'static [u8]) -> Result<ID3D11ComputeShader, GpuError> {
+        let mut shaders = self.shaders.lock().unwrap();
+        if let Some(shader) = shaders.get(dxbc) {
+            return Ok(shader.clone());
+        }
         let mut shader = None;
         unsafe {
             self.device
                 .CreateComputeShader(dxbc, None, Some(&mut shader))
                 .map_err(|e| GpuError::D3d11(e.to_string()))?;
         }
-        shader.ok_or_else(|| GpuError::D3d11("CreateComputeShader returned None".into()))
+        let shader = shader.ok_or_else(|| GpuError::D3d11("CreateComputeShader returned None".into()))?;
+        shaders.insert(dxbc, shader.clone());
+        Ok(shader)
     }
 
     /// Creates a Texture2D with both SRV and UAV bindings.
@@ -1795,7 +1805,7 @@ impl CnnState {
     }
 }
 
-fn load_shaders(ctx: &D3d11Context, list: &mut Vec<ID3D11ComputeShader>, dxbc: &[&[u8]]) -> Result<(), GpuError> {
+fn load_shaders(ctx: &D3d11Context, list: &mut Vec<ID3D11ComputeShader>, dxbc: &[&'static [u8]]) -> Result<(), GpuError> {
     if list.is_empty() {
         *list = dxbc.iter().map(|b| ctx.create_compute_shader(b)).collect::<Result<_, _>>()?;
     }
@@ -3288,6 +3298,18 @@ fn pick_hardware_adapter(factory: &IDXGIFactory1, gpu_id: i32) -> Result<IDXGIAd
 
 #[cfg(test)]
 mod tests {
+    /// The driver compiles a shader object on its first dispatch (~100 ms for the FG set), so a
+    /// quality change must not bring new objects.
+    #[test]
+    fn quality_levels_share_compiled_shaders() {
+        let Ok(ctx) = D3d11Context::new(0) else { return };
+        let full = ComputePipeline::new_with_flow_scale(&ctx, 320, 180, 80).unwrap();
+        let reduced = ComputePipeline::new_with_flow_scale(&ctx, 320, 180, 50).unwrap();
+        assert_eq!(full.cs_motion_est, reduced.cs_motion_est);
+        assert_eq!(full.cs_frame_interp, reduced.cs_frame_interp);
+        assert_ne!(full.cs_motion_est, full.cs_frame_interp);
+    }
+
     #[test]
     fn stats_hud_rows_quantize_and_color() {
         let mut s = StatsHudSnapshot { captured_fps: 60, presented_fps: 144, low_1pct_fps: 59, gpu_ms: 6.84, ..Default::default() };

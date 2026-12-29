@@ -18,6 +18,7 @@ import {
   type ThemeMode,
   type WindowsGpuPreference,
 } from '../types';
+import {normalizeRecordedKey} from '../recordedKey.js';
 import {M3Badge} from './ui/M3Icons';
 import {
   FlowButton,
@@ -61,24 +62,6 @@ const GPU_PREFERENCE_OPTIONS: Array<{value: string; label: string; description: 
   {value: '2', label: 'High performance', description: 'Prefer discrete GPU for scaling and frame generation'},
   {value: '1', label: 'Power saving', description: 'Prefer integrated GPU to reduce power draw'},
 ];
-
-const IGNORED_MODIFIER_KEYS = new Set(['Control', 'Alt', 'Shift', 'Meta', 'OS']);
-
-const KEY_ALIAS_MAP: Record<string, string> = {
-  ' ': 'Space',
-  ArrowUp: 'UP',
-  ArrowDown: 'DOWN',
-  ArrowLeft: 'LEFT',
-  ArrowRight: 'RIGHT',
-};
-
-function normalizeRecordedKey(rawKey: string, rawCode?: string): string | null {
-  if (IGNORED_MODIFIER_KEYS.has(rawKey)) return null;
-  if (rawCode && /^Numpad\d$/.test(rawCode)) return rawCode;
-  if (KEY_ALIAS_MAP[rawKey]) return KEY_ALIAS_MAP[rawKey];
-  if (rawKey.length === 1) return rawKey.toUpperCase();
-  return rawKey;
-}
 
 export function GlobalSettingsView({
   settings,
@@ -432,7 +415,11 @@ export function GlobalSettingsView({
           />
         </button>
 
-        <div className="fs-accordion-panel" data-open={advancedOpen ? 'true' : 'false'}>
+        <div
+          className="fs-accordion-panel"
+          data-open={advancedOpen ? 'true' : 'false'}
+          inert={!advancedOpen}
+        >
           <div className="fs-accordion-inner">
             <div className="fs-divider" />
             <div style={{display: 'flex', flexDirection: 'column', gap: 16}}>
@@ -507,9 +494,9 @@ export function GlobalSettingsView({
                 />
                 <FlowNumber
                   label="[lsfg] ui_detection_rate"
-                  description="Captured frame interval between static HUD/UI checks (1 = every frame)"
+                  description="Static HUD/UI protection during frame generation (0 = off, non-zero = on; default 1)"
                   value={iniDraft.lsfg.ui_detection_rate}
-                  min={1}
+                  min={0}
                   max={60}
                   step={1}
                   onChange={(value) =>
@@ -517,7 +504,7 @@ export function GlobalSettingsView({
                       ...prev,
                       lsfg: {
                         ...prev.lsfg,
-                        ui_detection_rate: clampNumber(Math.round(value), 1, 60),
+                        ui_detection_rate: clampNumber(Math.round(value), 0, 60),
                       },
                     }))
                   }
@@ -538,11 +525,11 @@ export function GlobalSettingsView({
                 />
                 <FlowNumber
                   label="[lsfg] real_timestamp_tolerance"
-                  description="Phase tolerance for snapping near-real frames directly (0 to 0.5, default 0.05)"
+                  description="Phase tolerance for snapping near-real frames directly (0 to 0.5, default 0.005; Adaptive never uses more than 0.005)"
                   value={iniDraft.lsfg.real_timestamp_tolerance}
                   min={0}
                   max={0.5}
-                  step={0.01}
+                  step={0.001}
                   onChange={(value) =>
                     setIniDraft((prev) => ({
                       ...prev,

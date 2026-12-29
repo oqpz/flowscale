@@ -563,7 +563,12 @@ function FlowScaleShell({onThemeModeSync}: {onThemeModeSync: (mode: ThemeMode) =
 
   return (
     <div className="fs-shell">
-      {christmasTheme && <ChristmasSnow animated={uiTheme === 'classic'} />}
+      {christmasTheme && (
+        <ChristmasSnow
+          animated={uiTheme === 'classic'}
+          scaling={telemetry.status === 'active' || telemetry.status === 'paused'}
+        />
+      )}
       <div className="fs-foreground">
         <AppHeader
           activeNav={activeNav}

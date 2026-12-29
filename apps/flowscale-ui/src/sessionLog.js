@@ -69,6 +69,8 @@ export function targetOutputFps(profile, capturedFps) {
     case 'LSFG3':
       if (profile.lsfg3_mode === 'Adaptive') return profile.lsfg_target_fps;
       return capturedFps * profile.lsfg_multiplier;
+    case 'LSFG1':
+      return capturedFps * 2;
     default:
       return capturedFps * profile.lsfg_multiplier;
   }
@@ -225,7 +227,7 @@ function frameGenLabel(p) {
     return p.lsfg3_mode === 'Adaptive' ? `FlowGen 3 Adaptive → ${p.lsfg_target_fps} FPS` : `FlowGen 3 Fixed ×${p.lsfg_multiplier}`;
   }
   if (p.frame_gen_engine === 'LSFG2') return `FlowGen 2 ${p.lsfg2_mode}`;
-  return `FlowGen 1 ×${p.lsfg_multiplier}`;
+  return 'FlowGen 1 ×2';
 }
 
 /** Report sections shared by the Log panel and the copied text. */

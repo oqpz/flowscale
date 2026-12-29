@@ -175,6 +175,10 @@ html.m3-theme-switching *::after {
   color: var(--m3-on-secondary-container);
 }
 
+:root[data-ui-theme="material3"] .fs-profile-item[aria-selected="true"] .fs-profile-item-sub {
+  color: var(--fs-text-secondary);
+}
+
 @media (max-width: 780px) {
   :root[data-ui-theme="material3"] .fs-sidebar {
     margin-bottom: 8px;
@@ -763,6 +767,22 @@ html.m3-theme-switching *::after {
 @keyframes m3-view-slide {
   from { opacity: 0; transform: translate3d(var(--m3-view-x), 0, 0); }
   to { opacity: 1; transform: none; }
+}
+
+@media (max-width: 1460px) {
+  :root[data-ui-theme="material3"] .fs-honk-corner,
+  :root[data-ui-theme="material3"] .fs-snowman-corner {
+    display: none;
+  }
+}
+
+@media (max-width: 740px) {
+  :root[data-ui-theme="material3"] .fs-header {
+    padding: 10px 12px;
+  }
+  :root[data-ui-theme="material3"] .fs-nav-pill {
+    padding: 8px 12px 8px 10px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

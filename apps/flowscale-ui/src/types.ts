@@ -428,7 +428,7 @@ export function createDefaultEngineConfig(): EngineConfig {
     lsfg: {
       ui_detection_rate: 1,
       ui_detection_threshold: 0.5,
-      real_timestamp_tolerance: 0.05,
+      real_timestamp_tolerance: 0.005,
       base_framerate_threshold: 10,
     },
     fps_counter: {

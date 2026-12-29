@@ -138,7 +138,8 @@ export function ProfileEditor({
   };
 
   const applyQuickPreset = (name: string, fields: Partial<ScalingProfile>) => {
-    patch(fields);
+    const next = {...profile, ...fields};
+    onChange(applyScalingTypeRules(next, next.scaling_type));
     setPresetPulse(name);
     window.setTimeout(() => setPresetPulse(null), 320);
   };
@@ -543,20 +544,26 @@ export function ProfileEditor({
             <div className="fs-grid-2">
               <FlowSwitch
                 label="Resize before scaling"
-                description="Shrink window proportionally before applying upscaler"
+                description={
+                  profile.scaling_mode === 'Auto'
+                    ? 'Only works in Custom scaling mode — switch Scaling mode to Custom factor to resize the window by your scale factor'
+                    : 'Resize the target window to monitor size divided by the custom scale factor before scaling'
+                }
                 checked={profile.resize_before_scaling}
+                disabled={profile.scaling_mode === 'Auto'}
+                disabledMessage="Switch Scaling mode to Custom factor to use Resize before scaling"
                 onChange={(checked) => patch({resize_before_scaling: checked})}
               />
               <FlowSwitch
                 label="Windowed mode"
-                description="Scale within windowed bounds without forcing fullscreen ownership"
+                description="Omit the solid black backdrop window behind the scaled picture"
                 checked={profile.windowed_mode}
                 onChange={(checked) => patch({windowed_mode: checked})}
               />
               {profile.scaling_type === 'Anime4K' && (
                 <FlowSwitch
                   label="Variable rate shading (VRS)"
-                  description="Optimize Anime4K pass shading rate on supported GPUs"
+                  description="Skip the Anime4K restore pass to lower GPU cost (M, VL, and UL only; no effect on S or L)"
                   checked={profile.vrs}
                   onChange={(checked) => patch({vrs: checked})}
                 />
@@ -713,12 +720,12 @@ export function ProfileEditor({
 
               <FlowNumber
                 label="Max frame latency"
-                description="Queued frames before display (1 = lowest input lag; raise to 2 if you see drops)"
-                value={profile.max_frame_latency}
+                description="Queued frames before display (1–3; 1 = lowest input lag, raise to 2 if you see drops)"
+                value={clampNumber(Math.round(profile.max_frame_latency), 1, 3)}
                 min={1}
-                max={15}
+                max={3}
                 step={1}
-                onChange={(val) => patch({max_frame_latency: clampNumber(Math.round(val), 1, 15)})}
+                onChange={(val) => patch({max_frame_latency: clampNumber(Math.round(val), 1, 3)})}
               />
 
               <FlowSelect

@@ -3337,6 +3337,7 @@ fn render_loop(
             let (steps, step0_anchor) = match (interp_mode, tracker.previous_locked_timestamp_sec()) {
                 (InterpolationMode::Adaptive { target_fps }, Some(t_prev)) if locked_curr > t_prev && !passthrough => {
                     let cap_age = (arrival - locked_curr).max(0.0) + QUEUE_LATENCY_ROOM * queued_captures as f64 * dt;
+                    timeline.follow_clock_jump(tracker.lock_jump_sec());
                     let (next_d, lat) = timeline.anchor_pair(t_prev, pacer.now_sec(), step0_ready, 1.0 / target_fps, dt, cap_age);
                     let (steps, d0) = sched.plan_anchored(t_prev, locked_curr, next_d, lat);
                     (steps, Some(Step0Anchor::Planned(d0)))
@@ -4042,6 +4043,7 @@ mod tests {
             let (steps, anchor) = match tracker.previous_locked_timestamp_sec() {
                 Some(t_prev) if generate && t_curr > t_prev => {
                     let cap_age = (source_arrived_at - t_curr).max(0.0);
+                    timeline.follow_clock_jump(tracker.lock_jump_sec());
                     let (next_d, lat) = timeline.anchor_pair(t_prev, now, source_arrived_at + fg_est, OUT_DT, dt, cap_age);
                     let (steps, d0) = sched.plan_anchored(t_prev, t_curr, next_d, lat);
                     (steps, Some(Step0Anchor::Planned(d0)))

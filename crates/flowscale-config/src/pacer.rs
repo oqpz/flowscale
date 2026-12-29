@@ -26,6 +26,8 @@ pub struct FrametimeTracker {
     /// Phase-locked source clock: capture timestamps with jitter filtered out.
     lock_sec: Option<f64>,
     prev_lock_sec: Option<f64>,
+    /// How far the latest capture's resync moved the source clock (0 without a resync).
+    lock_jump_sec: f64,
     /// Signed run of consecutive large (>30% of a frame) same-direction phase errors.
     pll_err_streak: i8,
 }
@@ -62,6 +64,7 @@ impl FrametimeTracker {
             shift_streak: 0,
             lock_sec: None,
             prev_lock_sec: None,
+            lock_jump_sec: 0.0,
             pll_err_streak: 0,
         }
     }
@@ -101,7 +104,9 @@ impl FrametimeTracker {
     /// an FPS step would otherwise invent a compressed (0.9 ms) or stretched pair span.
     fn advance_lock(&mut self, timestamp_sec: f64, previous: Option<f64>) {
         let p = self.pacing_frametime_sec();
+        self.lock_jump_sec = 0.0;
         let snap = |this: &mut Self| {
+            this.lock_jump_sec = previous.zip(this.lock_sec).map_or(0.0, |(previous, lock)| previous - lock);
             this.prev_lock_sec = previous;
             this.lock_sec = Some(timestamp_sec);
             this.pll_err_streak = 0;
@@ -140,6 +145,11 @@ impl FrametimeTracker {
     /// Phase-locked time of the capture before it (`None` right after a sequence (re)start).
     pub fn previous_locked_timestamp_sec(&self) -> Option<f64> {
         self.prev_lock_sec
+    }
+
+    /// How far the latest capture's resync moved the source clock; see `OutputTimeline::follow_clock_jump`.
+    pub fn lock_jump_sec(&self) -> f64 {
+        self.lock_jump_sec
     }
 
     fn record_capture_cadence(&mut self, timestamp_sec: f64) -> bool {
@@ -636,6 +646,8 @@ pub struct OutputTimeline {
     pub expired_slots: u64,
     /// Output deadline minus the locked source time it is anchored to (`None`: unlocked).
     latency: Option<f64>,
+    /// Latency removed by forward clock jumps and not given back yet.
+    jump_taken: f64,
 }
 
 /// How a source's first output is pinned to the output grid.
@@ -665,6 +677,7 @@ impl OutputTimeline {
         self.last_submission = None;
         self.last_source = None;
         self.latency = None;
+        self.jump_taken = 0.0;
     }
 
     pub fn record_submission(&mut self, submitted_at: f64) {
@@ -696,6 +709,19 @@ impl OutputTimeline {
         };
         self.latency = Some(lat);
         lat
+    }
+
+    /// Latency is measured against the source clock, so a resync of that clock shifts it the other way.
+    /// Otherwise the next pair seems to start later (or earlier) than the picture on screen and
+    /// `plan_anchored` skips slots although a picture is ready. A backward jump only gives back what
+    /// forward jumps took: after a stall the clock runs ahead, and following it back would keep that delay.
+    /// Call before `anchor_pair`.
+    pub fn follow_clock_jump(&mut self, jump: f64) {
+        if let Some(latency) = self.latency {
+            let shifted = (latency - jump.max(-self.jump_taken)).max(0.001);
+            self.jump_taken += latency - shifted;
+            self.latency = Some(shifted);
+        }
     }
 
     /// Adaptive pair setup on the visual clock (`visual time = deadline - latency`). Returns step 0's
@@ -1856,6 +1882,8 @@ mod tests {
         alphas: Vec<f32>,
         /// (capture index, latency) per anchored pair.
         latency: Vec<(usize, f64)>,
+        /// Longest wait of a finished picture whose display skipped a slot.
+        held: f64,
     }
 
     /// Deterministic uniform noise in [-1, 1].
@@ -1892,7 +1920,9 @@ mod tests {
         let mut tl = OutputTimeline::default();
         let (mut cpu_free, mut gpu_free, mut drops) = (0.0f64, 0.0f64, 0u64);
         let (mut outputs, mut alphas, mut latency) = (Vec::new(), Vec::new(), Vec::new());
-        let mut prev_content = None;
+        let (mut prev_content, mut held) = (None, 0.0f64);
+        // Skip the first second: latency and grid warm-up.
+        let warm = frames[0].ts + 1.0;
         for (k, f) in frames.iter().enumerate() {
             tracker.record_capture_timestamp(f.ts);
             let Some(content_prev) = prev_content.replace(f.content) else { continue };
@@ -1903,6 +1933,7 @@ mod tests {
             let t_curr = tracker.locked_timestamp_sec().unwrap();
             let (steps, anchor) = match (mode, tracker.previous_locked_timestamp_sec()) {
                 (InterpolationMode::Adaptive { target_fps }, Some(t_prev)) if t_curr > t_prev => {
+                    tl.follow_clock_jump(tracker.lock_jump_sec());
                     let (next_d, lat) = tl.anchor_pair(t_prev, now, ready, 1.0 / target_fps, dt, 0.0);
                     latency.push((k, lat));
                     let (steps, d0) = sched.plan_anchored(t_prev, t_curr, next_d, lat);
@@ -1936,6 +1967,9 @@ mod tests {
                 };
                 let done = cpu.max(gpu_free) + cost;
                 gpu_free = done;
+                if tl.expired_slots > expired && ticket.deadline >= warm {
+                    held = held.max(ticket.deadline - done);
+                }
                 cpu = ticket.deadline.max(cpu);
                 tl.record_submission(cpu);
                 let vis = content_prev + f64::from(step.alpha) * (f.content - content_prev);
@@ -1944,12 +1978,10 @@ mod tests {
             }
             cpu_free = cpu;
         }
-        // Skip the first second: latency and grid warm-up.
-        let warm = frames[0].ts + 1.0;
         let kept: Vec<(f64, f64)> = outputs.into_iter().filter(|(flip, _)| *flip >= warm).collect();
         let flips: Vec<f64> = kept.iter().map(|o| o.0).collect();
         let vis: Vec<f64> = kept.iter().map(|o| o.1).collect();
-        WobbleRun { vis_saw_p90: saw_p90(&vis), disp_saw_p90: saw_p90(&flips), drops, alphas, latency }
+        WobbleRun { vis_saw_p90: saw_p90(&vis), disp_saw_p90: saw_p90(&flips), drops, alphas, latency, held }
     }
 
     fn report(name: &str, run: &WobbleRun) {
@@ -1975,6 +2007,28 @@ mod tests {
         let run = simulate(TO_144, &frames);
         report("wgc 60->144 vblank", &run);
         assert!(run.vis_saw_p90 < 0.04 && run.disp_saw_p90 < 0.02 && run.drops == 0);
+    }
+
+    #[test]
+    fn source_clock_resync_does_not_hold_a_ready_frame() {
+        // 64 FPS with the frame spacing of a live CS2 trace: the second 20.8 ms frame resyncs the clock.
+        let mut contents = vec![0.0];
+        for slots in [2.0, 2.0, 2.0, 2.0, 3.0, 3.0, 2.0, 2.0].repeat(80) {
+            contents.push(contents.last().unwrap() + slots / 144.0);
+        }
+        let run = simulate(TO_144, &jittered(&contents, 0.0));
+        report("64->144 resyncing", &run);
+        assert!(run.held < 0.001, "a slot was skipped although the picture was ready {:.1} ms early", run.held * 1e3);
+    }
+
+    #[test]
+    fn backward_clock_jump_only_gives_back_what_forward_jumps_took() {
+        let mut tl = OutputTimeline::default();
+        let start = tl.observe_ready(1.0, 1.015, 1.0 / 64.0);
+        let after = |tl: &mut OutputTimeline, jump| { tl.follow_clock_jump(jump); tl.latency_sec().unwrap() - start };
+        assert!(after(&mut tl, -0.010).abs() < 1e-9, "a clock that ran ahead must not add delay");
+        assert!((after(&mut tl, 0.005) + 0.005).abs() < 1e-9);
+        assert!(after(&mut tl, -0.008).abs() < 1e-9);
     }
 
     #[test]

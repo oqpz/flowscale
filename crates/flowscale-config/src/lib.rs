@@ -389,6 +389,15 @@ show_captured = 1
     }
 
     #[test]
+    fn xml_import_skips_profiles_without_a_name_or_path() {
+        let xml = "<Settings><GameProfiles><Profile/><Profile><AutoScale>true</AutoScale></Profile><Profile><Title>Default</Title></Profile></GameProfiles></Settings>";
+        let (_, profiles) = import_lossless_settings_xml(xml).unwrap();
+        assert_eq!(profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["default"]);
+        let (_, none) = import_lossless_settings_xml("<Settings><Profiles><Profile/></Profiles></Settings>").unwrap();
+        assert!(none.is_empty(), "an empty profile would replace the user's default one");
+    }
+
+    #[test]
     fn import_lossless_settings_xml_path_reads_file_from_disk() {
         let tmp = std::env::temp_dir().join(format!(
             "flowscale_import_xml_path_{}.xml",

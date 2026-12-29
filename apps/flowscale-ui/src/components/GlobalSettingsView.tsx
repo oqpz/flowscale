@@ -102,9 +102,10 @@ export function GlobalSettingsView({
   const [hotkeySavedPulse, setHotkeySavedPulse] = useState(false);
   const [iniSavedPulse, setIniSavedPulse] = useState(false);
 
+  // Every sync sends a new object: only a changed hotkey replaces a recorded, unsaved one.
   useEffect(() => {
     setHotkeyDraft(settings.hotkey);
-  }, [settings.hotkey]);
+  }, [settings.hotkey.display]);
 
   useEffect(() => {
     setGpuPrefDraft(settings.windows_gpu_preference);
@@ -128,19 +129,14 @@ export function GlobalSettingsView({
       const normalizedKey = normalizeRecordedKey(event.key, event.code);
       if (!normalizedKey) return;
 
-      const nextBinding: HotkeyBinding = {
+      const nextBinding = {
         ctrl: event.ctrlKey,
         alt: event.altKey,
         shift: event.shiftKey,
+        win: event.metaKey,
         key: normalizedKey,
-        display: formatHotkeyDisplay({
-          ctrl: event.ctrlKey,
-          alt: event.altKey,
-          shift: event.shiftKey,
-          key: normalizedKey,
-        }),
       };
-      setHotkeyDraft(nextBinding);
+      setHotkeyDraft({...nextBinding, display: formatHotkeyDisplay(nextBinding)});
       setIsRecordingHotkey(false);
     };
     window.addEventListener('keydown', onWindowKeyDown, true);

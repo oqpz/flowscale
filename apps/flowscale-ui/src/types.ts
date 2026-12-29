@@ -108,6 +108,7 @@ export interface HotkeyBinding {
   ctrl: boolean;
   alt: boolean;
   shift: boolean;
+  win?: boolean;
   key: string;
   display: string;
 }
@@ -350,20 +351,22 @@ export const DEFAULT_HOTKEY: HotkeyBinding = {
   display: 'Ctrl + Alt + S',
 };
 
-export function formatHotkeyDisplay(binding: Pick<HotkeyBinding, 'ctrl' | 'alt' | 'shift' | 'key'>): string {
+export function formatHotkeyDisplay(binding: Omit<HotkeyBinding, 'display'>): string {
   const parts: string[] = [];
   if (binding.ctrl) parts.push('Ctrl');
   if (binding.alt) parts.push('Alt');
   if (binding.shift) parts.push('Shift');
+  if (binding.win) parts.push('Win');
   parts.push(binding.key.toUpperCase());
   return parts.join(' + ');
 }
 
-export function formatHotkeyKbd(binding: Pick<HotkeyBinding, 'ctrl' | 'alt' | 'shift' | 'key'>): string {
+export function formatHotkeyKbd(binding: Omit<HotkeyBinding, 'display'>): string {
   const parts: string[] = [];
   if (binding.ctrl) parts.push('ctrl');
   if (binding.alt) parts.push('alt');
   if (binding.shift) parts.push('shift');
+  if (binding.win) parts.push('win');
   parts.push(binding.key.toLowerCase());
   return parts.join('+');
 }

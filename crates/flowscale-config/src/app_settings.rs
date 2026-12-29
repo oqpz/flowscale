@@ -566,6 +566,8 @@ pub fn import_lossless_settings_xml(
         for (idx, pnode) in gp_node
             .children()
             .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("Profile"))
+            // A nameless one would pass for the default profile and overwrite the user's.
+            .filter(|n| child_text(*n, &["Title", "Name", "Path", "ExecutablePath"]).is_some())
             .enumerate()
         {
             let profile = parse_xml_profile(pnode, idx, &mut seen_ids);

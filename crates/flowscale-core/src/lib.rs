@@ -1204,6 +1204,15 @@ fn redraws_held_frame(back_buffer_needs_frame: bool, resume_at: Option<f64>, now
     back_buffer_needs_frame && resume_at.is_none_or(|resume_at| now - resume_at >= RESUME_REDRAW_WAIT_SEC)
 }
 
+/// Longer than the usual hitch between two captures, so moving pictures are never redrawn.
+const SETTLE_WAIT_SEC: f64 = 0.1;
+
+/// Once per capture: whether to draw it as it is, because a generated picture (or an older one) is still on screen
+/// and nothing newer came. A still menu would keep showing the blend otherwise.
+fn settles(unsettled_since: &mut Option<f64>, now: f64) -> bool {
+    unsettled_since.take_if(|since| now - *since >= SETTLE_WAIT_SEC).is_some()
+}
+
 fn cpu_pacer_target(
     last_present: Option<f64>,
     now: f64,
@@ -1295,6 +1304,13 @@ fn bridges_pause(mode: InterpolationMode, superseded_count: u32, prev_captured_a
     matches!(mode, InterpolationMode::Adaptive { .. })
         && superseded_count == 0
         && prev_captured_at.is_some_and(|prev| (0.0005..=MAX_BRIDGED_PAUSE).contains(&(captured_at - prev)))
+}
+
+/// Whether a pair is interpolated; `steady`: in step with the source rate. Of a pause only the end is shown. Finding
+/// it takes a learned latency: without one the pair would play from its start, all of the pause late.
+fn interpolates_pair(steady: bool, sched: &InterpolationScheduler, latency: Option<f64>, mode: InterpolationMode, superseded_count: u32, prev_captured_at: Option<f64>, captured_at: f64) -> bool {
+    steady && !prev_captured_at.is_some_and(|prev| sched.is_pause(captured_at - prev))
+        || latency.is_some() && bridges_pause(mode, superseded_count, prev_captured_at, captured_at)
 }
 
 fn should_skip_fg_for_gap(
@@ -2736,6 +2752,7 @@ fn render_loop(
     let mut crop_was_invalid = false;
     let mut back_buffer_needs_frame = true;
     let mut resume_at = None;
+    let mut unsettled_since = None;
     // Inspect the latest snapshot even if settings changed while resources were starting.
     let mut seen_settings_gen = None;
     let mut last_fg_hwnd = 0isize;
@@ -3021,6 +3038,7 @@ fn render_loop(
                 cursor_signature = Some(next);
             }
         }
+        back_buffer_needs_frame |= settles(&mut unsettled_since, pacer.now_sec());
         let capture_wait = tracker.average_frametime_sec() * 1_000.0;
         let timeout_ms = if capture_wait > 0.0 {
             capture_wait.ceil().clamp(4.0, 16.0) as u32
@@ -3246,7 +3264,7 @@ fn render_loop(
                 captured_at,
                 tracked_dt,
             );
-            generate = (cadence_ok && !multi_frame_gap || bridges_pause(interp_mode, superseded_count, prev_captured_at, captured_at))
+            generate = interpolates_pair(cadence_ok && !multi_frame_gap, &sched, timeline.latency_sec(), interp_mode, superseded_count, prev_captured_at, captured_at)
                 && fg_requested
                 && previous
                     .as_ref()
@@ -3341,6 +3359,7 @@ fn render_loop(
             };
 
         let mut submitted = false;
+        let mut shows_capture = false;
         if generate {
             let ring = interpolation.as_ref().unwrap();
             let (prev, _, _) = previous.as_ref().unwrap();
@@ -3487,6 +3506,7 @@ fn render_loop(
                     output_trace.as_mut(),
                 )? else { continue; };
                 submitted = true;
+                shows_capture = !step.is_interpolated;
                 timeline.record_submission(presented_at - f64::from(present_ms) / 1000.0);
                 let gpu_ms = pipeline
                     .last_gpu_timings()
@@ -3530,6 +3550,7 @@ fn render_loop(
             ).map_err(|e| e.to_string())?.ok();
             if let Some((presented_at, present_ms)) = ticket.map(|ticket|present(src,presented_fps,ticket,output_trace.as_mut())).transpose()?.flatten() {
             submitted = true;
+            shows_capture = true;
             if fg_requested {
                 timeline.record_submission(presented_at - f64::from(present_ms) / 1000.0);
             }
@@ -3567,6 +3588,9 @@ fn render_loop(
             previous.is_none(),
             submitted,
         );
+        if !holding {
+            unsettled_since = (!shows_capture).then(|| pacer.now_sec());
+        }
         if let Some((srv, tex)) = current {
             previous_source_id = source_id;
             if let Some(old_tex) =
@@ -4087,8 +4111,8 @@ mod tests {
             let p = tracker.pacing_frametime_sec();
             let dt = if p > 0.0 { p } else { 1.0 / 60.0 };
             let t_curr = tracker.locked_timestamp_sec().unwrap();
-            let generate = cadence_ok && !should_skip_fg_for_gap(superseded, prev_captured_at, source_time, tracked_dt)
-                || bridges_pause(mode, superseded, prev_captured_at, source_time);
+            let steady = cadence_ok && !should_skip_fg_for_gap(superseded, prev_captured_at, source_time, tracked_dt);
+            let generate = interpolates_pair(steady, &sched, timeline.latency_sec(), mode, superseded, prev_captured_at, source_time);
             let (steps, anchor) = match tracker.previous_locked_timestamp_sec() {
                 Some(t_prev) if generate && t_curr > t_prev => {
                     let cap_age = (source_arrived_at - t_curr).max(0.0);
@@ -4161,6 +4185,21 @@ mod tests {
             println!("{:.0} ms pause: {:.1?} ms, drops={drops}", pause * 1e3, gaps.iter().map(|g| g * 1e3).collect::<Vec<_>>());
             assert_eq!(gaps.len(), 1, "{pause} s pause: the picture stood still more than once: {gaps:?}");
             assert!(gaps[0] < pause, "{pause} s pause froze the picture for {:.3} s", gaps[0]);
+        }
+    }
+
+    #[test]
+    fn a_pause_never_plays_from_its_start() {
+        // A cold start 200 ms apart, and 300 ms pictures: too long to bridge.
+        for start in [vec![0.0, 0.2], vec![0.0, 0.3, 0.6], vec![0.0, 0.3, 0.6, 0.9]] {
+            let resumed = *start.last().unwrap();
+            let mut contents = start.clone();
+            contents.extend((1..100).map(|k| resumed + f64::from(k) / 64.0));
+            let (_, outputs) = simulate_live_outputs(&contents, 0.0015);
+            for w in start.windows(2) {
+                let inside: Vec<f64> = outputs.iter().map(|o| o.1).filter(|c| *c > w[0] + 1e-6 && *c < w[1] - 0.03).collect();
+                assert!(inside.is_empty(), "{start:?}: old motion replayed between {:?}: {inside:.3?}", w);
+            }
         }
     }
 
@@ -4550,6 +4589,15 @@ mod tests {
         assert!(!redraws_held_frame(true, Some(2.0), 2.09));
         assert!(redraws_held_frame(true, Some(2.0), 2.11), "still picture: show it after the wait");
         assert!(!redraws_held_frame(false, Some(2.0), 3.0), "nothing to redraw");
+    }
+
+    #[test]
+    fn a_still_picture_is_drawn_once_as_captured() {
+        let mut unsettled = Some(2.0);
+        assert!(!settles(&mut unsettled, 2.09), "the next capture may still come");
+        assert!(settles(&mut unsettled, 2.11), "a generated picture must not stay on screen");
+        assert!(!settles(&mut unsettled, 3.0), "once is enough");
+        assert!(!settles(&mut None, 3.0), "the capture itself was shown");
     }
 
     #[test]

@@ -522,7 +522,7 @@ impl InterpolationScheduler {
             InterpolationMode::Adaptive { target_fps } => target_fps,
             InterpolationMode::Fixed { .. } => return (self.plan_interval(dt), next_deadline),
         };
-        let slow = 1.0 / dt < self.base_framerate_threshold;
+        let slow = self.is_pause(dt);
         let was_slow = std::mem::replace(&mut self.slow_pair, slow);
         if self.passthrough
             || !(dt.is_finite() && dt > 0.0 && next_deadline.is_finite() && latency.is_finite())
@@ -561,6 +561,11 @@ impl InterpolationScheduler {
             steps.push(ScheduledStep { alpha: 1.0, is_interpolated: false, output_dt_sec: out_dt });
         }
         (steps, first)
+    }
+
+    /// Whether a pair this long is below Adaptive's base frame rate: a game pause or a very slow source.
+    pub fn is_pause(&self, dt_sec: f64) -> bool {
+        matches!(self.mode, InterpolationMode::Adaptive { .. }) && 1.0 / dt_sec < self.base_framerate_threshold
     }
 
     /// Discards fractional output phase when the source sequence is interrupted.

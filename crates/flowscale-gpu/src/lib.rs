@@ -1969,7 +1969,8 @@ const _: () = assert!(std::mem::offset_of!(InterpParams, smooth_fast_turns) == 2
 /// Cells of the hud_panel.hlsl grid: `Rows` in the shader, and as many columns as keep them square.
 const HUD_PANEL_ROWS: u32 = 135;
 fn hud_panel_cells(width: u32, height: u32) -> u32 {
-    (width * HUD_PANEL_ROWS).div_ceil(height.max(1))
+    // shortcut: a strip wider than 121:1 gets a grid too narrow for it; no game window is.
+    (width * HUD_PANEL_ROWS).div_ceil(height.max(1)).min(16384)
 }
 
 fn outline_input_matches(srv: &ID3D11ShaderResourceView, size: [u32; 2]) -> bool {

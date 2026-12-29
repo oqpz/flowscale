@@ -15,4 +15,5 @@ test('committed numbers respect bounds and fractional steps', () => {
   assert.equal(numberFromDraft('1001', 10, 1000), 1000);
   assert.equal(numberFromDraft(0.004 + 0.001, 0, 0.5), 0.005);
   assert.equal(numberFromDraft('-5'), -5);
+  assert.equal(numberFromDraft('0.0004', 0), 0.0004, 'typed digits are kept');
 });

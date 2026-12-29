@@ -868,8 +868,9 @@ void main(uint3 tid : SV_DispatchThreadID)
             bool pStill = PairError(uvPrev, uvPrev, invFrame) < 0.04f;
             bool qStill = PairError(uvCurr, uvCurr, invFrame) < 0.04f;
             // The copied tap must itself be on screen (a clamped tap is not the list).
-            bool qOn = all(uvCurr >= 0.0f) && all(uvCurr <= 1.0f);
-            bool pOn = all(uvPrev >= 0.0f) && all(uvPrev <= 1.0f);
+            float2 from = uv - mv * Alpha, to = uv + mv * (1.0f - Alpha); // uvPrev and uvCurr may be clamped already
+            bool qOn = all(to >= 0.0f) && all(to <= 1.0f);
+            bool pOn = all(from >= 0.0f) && all(from <= 1.0f);
             if (pStill && !qStill && qOn) { prevSample = currSample; diff = 0.0f; }
             else if (qStill && !pStill && pOn) { currSample = prevSample; diff = 0.0f; }
         }

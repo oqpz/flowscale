@@ -736,6 +736,16 @@ impl AppController {
         }
     }
 
+    /// Keeps the old hotkey, which still works, when the new one cannot be installed.
+    fn change_hotkey(&mut self, hotkey: flowscale_config::HotkeyConfig) -> bool {
+        let old = std::mem::replace(&mut self.settings.hotkey, hotkey);
+        let installed = self.apply_hotkey_binding();
+        if !installed {
+            self.settings.hotkey = old;
+        }
+        installed
+    }
+
     fn find_selected_profile(settings: &AppSettings) -> Option<&GameProfile> {
         settings
             .profiles
@@ -949,7 +959,7 @@ impl AppController {
         self.stop_async();
     }
 
-    fn save_settings_or_toast(&self) {
+    fn save_settings_or_toast(&mut self) {
         if let Some(error) = &self.settings_load_error {
             self.toast(
                 "error",
@@ -957,6 +967,9 @@ impl AppController {
             );
         } else if let Err(e) = self.persistence.save_settings(self.settings.clone()) {
             self.toast("error", format!("Failed to queue settings save: {e}"));
+        } else {
+            // It holds every profile as it is now: an older profile save that failed must not roll one back.
+            self.profile_saves.clear_all();
         }
     }
 
@@ -1255,12 +1268,11 @@ impl AppController {
             }
             UiCommand::SetHotkey(ui_hk) => match ui_to_hotkey(&ui_hk) {
                 Ok(hk) => {
-                    self.settings.hotkey = hk;
-                    let hook_ok = self.apply_hotkey_binding();
-                    self.save_settings_or_toast();
-                    if hook_ok {
+                    if self.change_hotkey(hk) {
+                        self.save_settings_or_toast();
                         self.toast("success", format!("Hotkey updated to {}", ui_hk.display));
                     }
+                    self.emit_state_sync();
                 }
                 Err(e) => {
                     self.toast("error", e);
@@ -1357,8 +1369,7 @@ impl AppController {
         imported_profiles: Vec<GameProfile>,
     ) {
         if let Some(hk) = imported_hk {
-            self.settings.hotkey = hk;
-            self.apply_hotkey_binding();
+            self.change_hotkey(hk);
         }
 
         let mut added_count = 0usize;
@@ -1723,7 +1734,13 @@ fn handle_webview_process_failed(
 
     // Destroy the failed WebView2 outside its own callback and recreate on the host loop.
     drop(old_webview);
-    match AppController::create_webview(hwnd, theme, ipc_queue) {
+    let created = AppController::create_webview(hwnd, theme, ipc_queue);
+    // Its message loop swallows WM_QUIT: the user may have closed FlowScale while it ran.
+    if state.try_borrow().is_ok_and(|ctrl| ctrl.is_none()) {
+        unsafe { PostQuitMessage(0) };
+        return;
+    }
+    match created {
         Ok(wv) => {
             let visible = webview_should_be_visible(
                 unsafe { IsWindowVisible(hwnd).as_bool() },

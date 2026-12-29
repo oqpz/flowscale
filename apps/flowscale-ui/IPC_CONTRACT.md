@@ -32,7 +32,7 @@ Every command envelope has the form:
 | `activate_scaling` | `{ "hwnd"?: number }` | Starts capture, scaling, and optional frame generation on `hwnd` or the current foreground target window. |
 | `stop_scaling` | `{}` | Stops the active scaling session and returns telemetry to `idle`. |
 | `cancel_countdown` | `{}` | Cancels the foreground auto-scale countdown on the host (suppressing that window until focus changes) and refreshes telemetry. |
-| `set_hotkey` | `HotkeyBinding` | Registers the global Windows hotkey `{ ctrl, alt, shift, key, display }`. |
+| `set_hotkey` | `HotkeyBinding` | Registers the global Windows hotkey `{ ctrl, alt, shift, win?, key, display }`. |
 | `pick_executable` | `{}` | Opens a native Windows file picker (`*.exe`) and responds with `picked_executable`. |
 | `import_lossless_xml` | `{}` | Imports profiles and global configuration from Lossless Scaling `Settings.xml` and emits updated `state_sync`. |
 | `save_engine_config` | `EngineConfig` | Writes `[rendering]`, `[capture]`, `[lsfg]`, and `[fps_counter]` settings to `config.ini`. |
@@ -129,7 +129,7 @@ Every event envelope pushed by the host has the form:
 
 ```ts
 {
-  hotkey: { ctrl: boolean; alt: boolean; shift: boolean; key: string; display: string };
+  hotkey: { ctrl: boolean; alt: boolean; shift: boolean; win?: boolean; key: string; display: string };
   theme: "system" | "light" | "dark";
   minimize_to_tray: boolean;
   close_to_tray: boolean;

@@ -271,6 +271,7 @@ void main(uint3 tid : SV_DispatchThreadID)
             }
         }
     }
+#ifndef __spirv__ // flowscale-vulkan compiles this too and has no camera model to bind
     float4 turn = GlobalModel.Load(int3(0, 0, 0));
     [branch] if (turn.w == 3.0f)
     {
@@ -283,6 +284,7 @@ void main(uint3 tid : SV_DispatchThreadID)
             coherence = 1.0f;
         }
     }
+#endif
     OutMotion[tid.xy] = chosenMv;
     OutOcclusion[tid.xy] = saturate(RawOcclusion.Load(int3(tid.xy, 0))) * lerp(0.88f, 1.0f, coherence);
 }

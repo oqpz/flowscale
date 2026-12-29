@@ -457,7 +457,7 @@ export function FlowNumber({
 
   const stepBy = (delta: number) => {
     const base = draft !== null ? (numberFromDraft(draft, min, max) ?? value) : value;
-    const next = numberFromDraft(base + delta, min, max);
+    const next = numberFromDraft((base + delta).toFixed(6), min, max); // 0.1 + 0.2
     if (next === null) return;
     setDraft(null);
     setBump((b) => b + 1);
@@ -487,7 +487,7 @@ export function FlowNumber({
             if (draft !== null) commitDraft(e.currentTarget.value);
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') {
+            if (e.key === 'Enter' && draft !== null) {
               commitDraft(e.currentTarget.value);
             }
           }}

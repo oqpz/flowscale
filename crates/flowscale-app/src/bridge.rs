@@ -33,6 +33,8 @@ pub struct UiHotkeyBinding {
     pub ctrl: bool,
     pub alt: bool,
     pub shift: bool,
+    #[serde(default)]
+    pub win: bool,
     pub key: String,
     pub display: String,
 }
@@ -387,6 +389,7 @@ pub fn hotkey_to_ui(h: &HotkeyConfig) -> UiHotkeyBinding {
         ctrl: h.ctrl,
         alt: h.alt,
         shift: h.shift,
+        win: h.win,
         key,
         display,
     }
@@ -406,7 +409,7 @@ pub fn ui_to_hotkey(ui: &UiHotkeyBinding) -> Result<HotkeyConfig, String> {
         ctrl: ui.ctrl,
         alt: ui.alt,
         shift: ui.shift,
-        win: false,
+        win: ui.win,
     })
 }
 
@@ -1845,6 +1848,7 @@ mod tests {
             win: true,
         };
         assert_eq!(hotkey_to_ui(&win_only).display, "Win + F10");
+        assert_eq!(ui_to_hotkey(&hotkey_to_ui(&win_only)).unwrap(), win_only, "saving the shown hotkey changes nothing");
     }
 
     #[test]

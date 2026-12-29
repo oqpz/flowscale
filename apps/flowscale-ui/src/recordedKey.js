@@ -10,7 +10,8 @@ const KEY_ALIAS_MAP = {
 
 export function normalizeRecordedKey(rawKey, rawCode) {
   if (IGNORED_MODIFIER_KEYS.has(rawKey)) return null;
-  if (rawCode && /^Numpad(?:\d|Multiply|Add|Subtract|Divide|Decimal)$/.test(rawCode)) return rawCode;
+  // Without Num Lock the keypad sends Delete, Home, arrows: other keys to Windows.
+  if (rawKey.length === 1 && rawCode && /^Numpad(?:\d|Multiply|Add|Subtract|Divide|Decimal)$/.test(rawCode)) return rawCode;
   if (KEY_ALIAS_MAP[rawKey]) return KEY_ALIAS_MAP[rawKey];
   if (rawKey.length === 1) return rawKey.toUpperCase();
   return rawKey;

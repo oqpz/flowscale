@@ -9,6 +9,8 @@ test('recorded numpad digits and operators keep their physical codes', () => {
   ]) {
     assert.equal(normalizeRecordedKey(key, code), code);
   }
+  assert.equal(normalizeRecordedKey('Delete', 'NumpadDecimal'), 'Delete');
+  assert.equal(normalizeRecordedKey('ArrowUp', 'Numpad8'), 'UP');
   assert.equal(normalizeRecordedKey('/', 'Slash'), '/');
   assert.equal(normalizeRecordedKey('ArrowUp', 'ArrowUp'), 'UP');
   assert.equal(normalizeRecordedKey('Shift', 'ShiftLeft'), null);

@@ -410,16 +410,51 @@ impl AppSettings {
         self.save_to_path(Self::default_settings_path())
     }
 
-    /// Returns the first non-default profile whose `path` matches `(exe_path, window_title)`.
+    /// Returns the most specific non-default profile whose `path` matches `(exe_path, window_title)`.
+    /// Ties go to `selected_profile_id`, then list order.
     pub fn find_matching_profile(
         &self,
         exe_path: &str,
         window_title: &str,
     ) -> Option<&GameProfile> {
-        self.profiles
+        self.find_matching_profile_ranked(exe_path, window_title, false)
+    }
+
+    /// Like [`Self::find_matching_profile`], preferring `auto_scale` among equally specific matches.
+    pub fn find_matching_auto_scale_profile(
+        &self,
+        exe_path: &str,
+        window_title: &str,
+    ) -> Option<&GameProfile> {
+        self.find_matching_profile_ranked(exe_path, window_title, true)
+            .filter(|p| p.auto_scale)
+    }
+
+    fn find_matching_profile_ranked(
+        &self,
+        exe_path: &str,
+        window_title: &str,
+        prefer_auto_scale: bool,
+    ) -> Option<&GameProfile> {
+        let mut best: Option<((u8, bool, bool), &GameProfile)> = None;
+        for profile in self
+            .profiles
             .iter()
             .filter(|p| p.id != "default" && !p.path.trim().is_empty())
-            .find(|p| matches_profile_path(&p.path, exe_path, window_title))
+        {
+            let Some(rank) = match_specificity(&profile.path, exe_path, window_title) else {
+                continue;
+            };
+            let key = (
+                rank,
+                prefer_auto_scale && profile.auto_scale,
+                profile.id == self.selected_profile_id,
+            );
+            if best.is_none_or(|(best_key, _)| key > best_key) {
+                best = Some((key, profile));
+            }
+        }
+        best.map(|(_, profile)| profile)
     }
 }
 
@@ -446,6 +481,10 @@ pub fn normalize_scale_factor(scaling_type: ScalingType, raw: f32) -> f32 {
 /// Matches semicolon-delimited glob patterns (`*` and `?`, case-insensitive) against an
 /// executable path, its basename, or the window title.
 pub fn matches_profile_path(patterns: &str, exe_path: &str, window_title: &str) -> bool {
+    match_specificity(patterns, exe_path, window_title).is_some()
+}
+
+fn match_specificity(patterns: &str, exe_path: &str, window_title: &str) -> Option<u8> {
     let norm_exe = exe_path.replace('/', "\\");
     let exe_name = norm_exe
         .rsplit('\\')
@@ -453,24 +492,33 @@ pub fn matches_profile_path(patterns: &str, exe_path: &str, window_title: &str) 
         .filter(|s| !s.is_empty())
         .unwrap_or("");
 
+    let mut best: Option<u8> = None;
     for raw_pat in patterns.split(';') {
         let pat = raw_pat.trim();
         if pat.is_empty() {
             continue;
         }
-        if pat.contains('\\') || pat.contains('/') {
+        let is_path = pat.contains('\\') || pat.contains('/');
+        let matched = if is_path {
             let norm_pat = pat.replace('/', "\\");
-            if !norm_exe.is_empty() && glob_match_ci(&norm_pat, &norm_exe) {
-                return true;
-            }
-        } else if (!exe_name.is_empty() && glob_match_ci(pat, exe_name))
-            || (!norm_exe.is_empty() && glob_match_ci(pat, &norm_exe))
-            || (!window_title.is_empty() && glob_match_ci(pat, window_title))
-        {
-            return true;
+            !norm_exe.is_empty() && glob_match_ci(&norm_pat, &norm_exe)
+        } else {
+            (!exe_name.is_empty() && glob_match_ci(pat, exe_name))
+                || (!norm_exe.is_empty() && glob_match_ci(pat, &norm_exe))
+                || (!window_title.is_empty() && glob_match_ci(pat, window_title))
+        };
+        if matched {
+            let has_wildcard = pat.contains('*') || pat.contains('?');
+            let rank = match (is_path, has_wildcard) {
+                (true, false) => 4,
+                (true, true) => 3,
+                (false, false) => 2,
+                (false, true) => 1,
+            };
+            best = Some(best.map_or(rank, |b| b.max(rank)));
         }
     }
-    false
+    best
 }
 
 fn glob_match_ci(pattern: &str, text: &str) -> bool {
@@ -528,6 +576,16 @@ pub fn import_lossless_settings_xml(
     Ok((hotkey, profiles))
 }
 
+/// Imports hotkey configuration and game profiles from a Lossless Scaling `Settings.xml` file.
+pub fn import_lossless_settings_xml_path(
+    path: impl AsRef<Path>,
+) -> Result<(Option<HotkeyConfig>, Vec<GameProfile>), String> {
+    let path = path.as_ref();
+    let xml = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    import_lossless_settings_xml(&xml)
+}
+
 /// Imports settings from `%LocalAppData%\Lossless Scaling\Settings.xml`.
 pub fn import_lossless_default_xml() -> Result<(Option<HotkeyConfig>, Vec<GameProfile>), String> {
     let local_app_data = std::env::var_os("LOCALAPPDATA")
@@ -535,9 +593,7 @@ pub fn import_lossless_default_xml() -> Result<(Option<HotkeyConfig>, Vec<GamePr
     let xml_path = PathBuf::from(local_app_data)
         .join("Lossless Scaling")
         .join("Settings.xml");
-    let xml = fs::read_to_string(&xml_path)
-        .map_err(|e| format!("failed to read {}: {e}", xml_path.display()))?;
-    import_lossless_settings_xml(&xml)
+    import_lossless_settings_xml_path(&xml_path)
 }
 
 fn find_child_ci<'a, 'input>(

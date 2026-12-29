@@ -4,22 +4,26 @@ use std::path::PathBuf;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use flowscale_config::ThemeMode;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Controller2, COREWEBVIEW2_COLOR, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    ICoreWebView2Controller2, COREWEBVIEW2_COLOR, COREWEBVIEW2_PROCESS_FAILED_KIND,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
 };
 use webview2_com::{
     CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, WebMessageReceivedEventHandler,
+    NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler,
     WebResourceRequestedEventHandler,
 };
-use windows::core::{w, Interface, PCWSTR, PWSTR};
+use windows::core::{w, Interface, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, E_POINTER, HANDLE, HWND, LPARAM, POINT, RECT,
-    WPARAM,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, E_POINTER, HANDLE,
+    HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -97,6 +101,61 @@ pub fn should_hide_to_tray(setting_enabled: bool, tray_active: bool) -> bool {
     setting_enabled && tray_active
 }
 
+pub fn webview_should_be_visible(window_visible: bool, minimized: bool) -> bool {
+    window_visible && !minimized
+}
+
+const WEBVIEW_MAX_RECOVERIES: usize = 3;
+const WEBVIEW_RECOVERY_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessFailedAction {
+    Ignore,
+    Reload,
+    Recreate,
+    GiveUp,
+}
+
+/// Decides how to recover from a WebView2 `ProcessFailed` event, at most three times a minute: a page that
+/// loads and then crashes again must not reload forever.
+pub fn decide_process_failed_action(
+    kind: COREWEBVIEW2_PROCESS_FAILED_KIND,
+    recoveries: &mut Vec<Instant>,
+    now: Instant,
+) -> ProcessFailedAction {
+    let action = if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+        ProcessFailedAction::Recreate
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+        || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED
+    {
+        ProcessFailedAction::Reload
+    } else {
+        // WebView2 restarts its graphics and helper processes itself.
+        return ProcessFailedAction::Ignore;
+    };
+    recoveries.retain(|at| now.duration_since(*at) < WEBVIEW_RECOVERY_WINDOW);
+    if recoveries.len() >= WEBVIEW_MAX_RECOVERIES {
+        return ProcessFailedAction::GiveUp;
+    }
+    recoveries.push(now);
+    action
+}
+
+fn is_mutex_access_denied(err: &windows::core::Error) -> bool {
+    err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0)
+}
+
+fn notify_existing_instance() {
+    if let Ok(existing) = unsafe { FindWindowW(WINDOW_CLASS_NAME, None) } {
+        let msg = restore_window_message_id();
+        if msg != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(existing), msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 /// Holds the single-instance mutex for the lifetime of the primary window.
 pub struct SingleInstanceGuard {
     handle: HANDLE,
@@ -106,21 +165,23 @@ impl SingleInstanceGuard {
     /// Returns `Some(guard)` if this process owns the primary lock, or `None` after signaling
     /// the running instance to restore its window.
     pub fn acquire_or_activate_existing() -> Result<Option<Self>, String> {
-        let handle = unsafe { CreateMutexW(None, false, w!("Local\\FlowScale_SingleInstance_v1")) }
-            .map_err(|e| format!("CreateMutexW failed: {e}"))?;
+        let handle = match unsafe {
+            CreateMutexW(None, false, w!("Local\\FlowScale_SingleInstance_v1"))
+        } {
+            Ok(handle) => handle,
+            // An elevated primary instance owns the mutex with a higher-integrity DACL.
+            Err(e) if is_mutex_access_denied(&e) => {
+                notify_existing_instance();
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("CreateMutexW failed: {e}")),
+        };
 
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             unsafe {
                 let _ = CloseHandle(handle);
             }
-            if let Ok(existing) = unsafe { FindWindowW(WINDOW_CLASS_NAME, None) } {
-                let msg = restore_window_message_id();
-                if msg != 0 {
-                    unsafe {
-                        let _ = PostMessageW(Some(existing), msg, WPARAM(0), LPARAM(0));
-                    }
-                }
-            }
+            notify_existing_instance();
             return Ok(None);
         }
 
@@ -452,6 +513,7 @@ impl HostWebView {
         hwnd: HWND,
         initial_theme: ThemeMode,
         on_message: Rc<dyn Fn(&str)>,
+        on_process_failed: Rc<dyn Fn(COREWEBVIEW2_PROCESS_FAILED_KIND)>,
     ) -> Result<Self, String> {
         let user_data_dir = webview2_user_data_dir();
         let _ = std::fs::create_dir_all(&user_data_dir);
@@ -636,6 +698,23 @@ impl HostWebView {
                 .map_err(|e| format!("add_WebMessageReceived failed: {e}"))?;
         }
 
+        // Notify the host message loop on WebView2 process crashes so recovery never runs re-entrantly.
+        unsafe {
+            let mut token = 0i64;
+            let _ = webview.add_ProcessFailed(
+                &ProcessFailedEventHandler::create(Box::new(move |_sender, args| {
+                    if let Some(args) = args {
+                        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
+                        if args.ProcessFailedKind(&mut kind).is_ok() {
+                            on_process_failed(kind);
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
+
         let host = Self {
             controller,
             webview,
@@ -695,6 +774,16 @@ impl HostWebView {
             let _ = self.webview.PostWebMessageAsJson(PCWSTR(wide.as_ptr()));
         }
     }
+
+    pub fn reload(&self) -> Result<(), String> {
+        unsafe { self.webview.Reload() }.map_err(|e| format!("WebView2 Reload failed: {e}"))
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            let _ = self.controller.SetIsVisible(visible);
+        }
+    }
 }
 
 impl Drop for HostWebView {
@@ -741,5 +830,54 @@ mod tests {
         assert!(!should_hide_to_tray(true, false));
         assert!(!should_hide_to_tray(false, true));
         assert!(!should_hide_to_tray(false, false));
+    }
+
+    #[test]
+    fn process_failed_decision_reloads_recreates_and_caps_retries() {
+        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED as GPU_EXITED;
+        let render = COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED;
+        let start = Instant::now();
+        let mut recoveries = Vec::new();
+        let mut decide = |kind, secs| {
+            decide_process_failed_action(kind, &mut recoveries, start + Duration::from_secs(secs))
+        };
+
+        assert_eq!(decide(render, 0), ProcessFailedAction::Reload);
+        // WebView2 restarts these itself: no reload, and no retry used up.
+        assert_eq!(decide(GPU_EXITED, 1), ProcessFailedAction::Ignore);
+        assert_eq!(
+            decide(COREWEBVIEW2_PROCESS_FAILED_KIND(4), 1),
+            ProcessFailedAction::Ignore
+        );
+        assert_eq!(
+            decide(COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, 2),
+            ProcessFailedAction::Recreate
+        );
+        assert_eq!(
+            decide(COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED, 3),
+            ProcessFailedAction::Reload
+        );
+        // Every reload worked and the page crashed again: stop.
+        assert_eq!(decide(render, 4), ProcessFailedAction::GiveUp);
+        // A crash long after the others starts over.
+        assert_eq!(decide(render, 120), ProcessFailedAction::Reload);
+    }
+
+    #[test]
+    fn mutex_access_denied_counts_as_already_running() {
+        assert!(is_mutex_access_denied(&windows::core::Error::from(
+            HRESULT::from_win32(ERROR_ACCESS_DENIED.0)
+        )));
+        assert!(!is_mutex_access_denied(&windows::core::Error::from(
+            E_POINTER
+        )));
+    }
+
+    #[test]
+    fn webview_visibility_turns_off_when_hidden_or_minimized() {
+        assert!(webview_should_be_visible(true, false));
+        assert!(!webview_should_be_visible(true, true));
+        assert!(!webview_should_be_visible(false, false));
+        assert!(!webview_should_be_visible(false, true));
     }
 }

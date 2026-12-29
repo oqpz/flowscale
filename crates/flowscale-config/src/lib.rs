@@ -6,9 +6,9 @@ pub mod pacer;
 pub mod persistence;
 
 pub use app_settings::{
-    get_windows_startup, import_lossless_default_xml, is_integrated_gpu, import_lossless_settings_xml,
-    matches_profile_path, normalize_scale_factor, set_windows_startup, AppSettings, GameProfile,
-    HotkeyConfig, ThemeMode,
+    get_windows_startup, import_lossless_default_xml, import_lossless_settings_xml,
+    import_lossless_settings_xml_path, is_integrated_gpu, matches_profile_path,
+    normalize_scale_factor, set_windows_startup, AppSettings, GameProfile, HotkeyConfig, ThemeMode,
 };
 pub use ini::{CaptureConfig, EngineConfig, FpsCounterConfig, LsfgConfig, RenderingConfig};
 pub use pacer::{
@@ -386,5 +386,98 @@ show_captured = 1
         assert_eq!(profiles[1].scaling_type, flowscale_abi::ScalingType::Xbr);
         assert!((profiles[1].scale_factor - 1.4).abs() < 1e-6);
         assert!(profiles[1].adjust_cursor_speed);
+    }
+
+    #[test]
+    fn import_lossless_settings_xml_path_reads_file_from_disk() {
+        let tmp = std::env::temp_dir().join(format!(
+            "flowscale_import_xml_path_{}.xml",
+            std::process::id()
+        ));
+        let xml = r#"<Settings><Hotkey>F8</Hotkey><HotkeyModifiers>Alt</HotkeyModifiers><GameProfiles><Profile><Title>Picked</Title><Path>picked.exe</Path></Profile></GameProfiles></Settings>"#;
+        std::fs::write(&tmp, xml).unwrap();
+        let (hk, profiles) = import_lossless_settings_xml_path(&tmp).expect("path import failed");
+        let _ = std::fs::remove_file(&tmp);
+        let hk = hk.expect("expected hotkey");
+        assert_eq!((hk.key.as_str(), hk.alt, hk.ctrl), ("F8", true, false));
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].path, "picked.exe");
+
+        let missing = tmp.with_file_name("flowscale_missing_settings.xml");
+        assert!(import_lossless_settings_xml_path(&missing)
+            .unwrap_err()
+            .contains("failed to read"));
+    }
+
+    #[test]
+    fn find_matching_profile_prefers_specificity_then_selected_then_order() {
+        let mk = |id: &str, path: &str, auto_scale: bool| GameProfile {
+            id: id.to_owned(),
+            path: path.to_owned(),
+            auto_scale,
+            ..Default::default()
+        };
+        let mut settings = AppSettings::default();
+        settings.profiles.extend([
+            mk("wild-name", "game*.exe", false),
+            mk("exact-name", "game.exe", true),
+            mk("exact-name-copy", "game.exe", false),
+            mk("wild-path", r"C:\Games\*\game.exe", false),
+            mk("exact-path", r"C:\Games\Test\game.exe", false),
+        ]);
+        settings.selected_profile_id = "exact-name-copy".to_owned();
+
+        // Full path without wildcard beats all less specific rules even when another is selected.
+        assert_eq!(
+            settings
+                .find_matching_profile(r"C:\Games\Test\game.exe", "Game")
+                .map(|p| p.id.as_str()),
+            Some("exact-path")
+        );
+        // Full path with wildcard beats filename without wildcard.
+        assert_eq!(
+            settings
+                .find_matching_profile(r"C:\Games\Other\game.exe", "Game")
+                .map(|p| p.id.as_str()),
+            Some("wild-path")
+        );
+        // Among equally specific matches, selected_profile_id wins (e.g. duplicated profile).
+        assert_eq!(
+            settings
+                .find_matching_profile(r"D:\Else\game.exe", "Game")
+                .map(|p| p.id.as_str()),
+            Some("exact-name-copy")
+        );
+        // Without a selected match in the tied tier, list order wins.
+        settings.selected_profile_id = "default".to_owned();
+        assert_eq!(
+            settings
+                .find_matching_profile(r"D:\Else\game.exe", "Game")
+                .map(|p| p.id.as_str()),
+            Some("exact-name")
+        );
+        // Filename without wildcard beats wildcard filename.
+        assert_eq!(
+            settings
+                .find_matching_profile(r"D:\Else\game2.exe", "Game")
+                .map(|p| p.id.as_str()),
+            Some("wild-name")
+        );
+
+        // Auto-scale finds the equally specific profile with auto_scale even if a non-auto one is selected or first.
+        settings.selected_profile_id = "exact-name-copy".to_owned();
+        assert_eq!(
+            settings
+                .find_matching_auto_scale_profile(r"D:\Else\game.exe", "Game")
+                .map(|p| p.id.as_str()),
+            Some("exact-name")
+        );
+        // A strictly more specific profile with auto_scale off still suppresses broader auto-scale rules.
+        assert_eq!(
+            settings
+                .find_matching_auto_scale_profile(r"C:\Games\Test\game.exe", "Game")
+                .map(|p| p.id.as_str()),
+            None
+        );
     }
 }

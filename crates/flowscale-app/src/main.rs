@@ -10,7 +10,7 @@ use resources::ProcessResourceSampler;
 mod win_host;
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -28,7 +28,7 @@ use bridge::{
     UiHardwareInfo, UiScalingProfile, UiTelemetryState,
 };
 use flowscale_config::{
-    get_windows_startup, import_lossless_default_xml, import_lossless_settings_xml,
+    get_windows_startup, import_lossless_default_xml, import_lossless_settings_xml_path,
     set_windows_startup, AppSettings, EngineConfig, GameProfile, ThemeMode,
 };
 use flowscale_core::{set_windows_gpu_preference, EngineRuntime};
@@ -36,11 +36,13 @@ use flowscale_overlay::get_foreground_window;
 use flowscale_overlay::hotkey::{
     get_window_title_and_exe, ForegroundProcessWatcher, GlobalHotkeyHook, HotkeyBinding,
 };
+use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND;
 use win_host::{
-    enable_dpi_awareness, load_app_icon, open_external_url, pick_file_dialog,
-    relaunch_current_exe_as_admin, restore_window_message_id, set_dwm_window_theme,
-    should_hide_to_tray, show_error_box, show_tray_context_menu, taskbar_created_message_id,
-    to_wide_null, HostWebView, SingleInstanceGuard, TrayIcon, TRAY_CMD_EXIT, TRAY_CMD_SHOW,
+    decide_process_failed_action, enable_dpi_awareness, load_app_icon, open_external_url,
+    pick_file_dialog, relaunch_current_exe_as_admin, restore_window_message_id,
+    set_dwm_window_theme, should_hide_to_tray, show_error_box, show_tray_context_menu,
+    taskbar_created_message_id, to_wide_null, webview_should_be_visible, HostWebView,
+    ProcessFailedAction, SingleInstanceGuard, TrayIcon, TRAY_CMD_EXIT, TRAY_CMD_SHOW,
     TRAY_CMD_TOGGLE_SCALE, WINDOW_CLASS_NAME,
 };
 use windows::core::PCWSTR;
@@ -57,7 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICON_BIG, ICON_SMALL, IDC_ARROW, MSG, MSGFLT_ALLOW, SIZE_MAXIMIZED, SIZE_MINIMIZED, SW_HIDE,
     SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 const APP_STARTUP_NAME: &str = "FlowScale";
@@ -69,6 +71,7 @@ const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_HOTKEY: u32 = WM_APP + 2;
 const WM_APP_IPC: u32 = WM_APP + 3;
 const WM_APP_ENGINE_COMPLETE: u32 = WM_APP + 4;
+const WM_APP_WEBVIEW_FAILED: u32 = WM_APP + 5;
 
 enum PersistenceJob {
     #[cfg(test)]
@@ -79,6 +82,7 @@ enum PersistenceJob {
         Option<(String, String, Box<UiScalingProfile>)>,
     ),
     EngineConfig(PathBuf, EngineConfig),
+    CommitEngineConfig(PathBuf, EngineConfig, mpsc::Sender<Result<(), String>>),
     CommitSettings(PathBuf, Box<AppSettings>, mpsc::Sender<Result<(), String>>),
     Flush(mpsc::Sender<()>),
     Stop,
@@ -129,6 +133,14 @@ impl PersistenceWorker {
                         PersistenceJob::EngineConfig(path, config) => config
                             .save_to_file(path)
                             .map_err(|e| format!("failed to write config.ini: {e}")),
+                        PersistenceJob::CommitEngineConfig(path, config, done) => {
+                            let _ = done.send(
+                                config
+                                    .save_to_file(path)
+                                    .map_err(|e| format!("failed to write config.ini: {e}")),
+                            );
+                            continue;
+                        }
                         PersistenceJob::CommitSettings(path, settings, done) => {
                             let _ = done.send(settings.save_to_path(path));
                             continue;
@@ -190,6 +202,20 @@ impl PersistenceWorker {
         self.sender
             .send(PersistenceJob::EngineConfig(config_ini_path(), config))
             .map_err(|e| format!("settings persistence worker stopped: {e}"))
+    }
+
+    fn commit_engine_config_at(&self, path: PathBuf, config: EngineConfig) -> Result<(), String> {
+        let (done, result) = mpsc::channel();
+        self.sender
+            .send(PersistenceJob::CommitEngineConfig(path, config, done))
+            .map_err(|_| "Settings persistence worker stopped.".to_owned())?;
+        result
+            .recv()
+            .map_err(|_| "Settings persistence worker stopped.".to_owned())?
+    }
+
+    fn commit_engine_config(&self, config: EngineConfig) -> Result<(), String> {
+        self.commit_engine_config_at(config_ini_path(), config)
     }
 
     fn flush(&self) -> Result<(), String> {
@@ -261,12 +287,131 @@ fn malformed_profile_revision(raw: &str) -> Option<(String, String)> {
         .then(|| (id.to_owned(), revision.to_owned()))
 }
 
+/// Installs a fresh hotkey hook before dropping the previous one; keeps the old hook on error.
+fn replace_hotkey_hook<H, E>(
+    slot: &mut Option<H>,
+    install: impl FnOnce() -> Result<H, E>,
+) -> Result<(), E> {
+    let fresh = install()?;
+    drop(slot.replace(fresh));
+    Ok(())
+}
+
+/// Checks single-instance ownership before elevating; releases before UAC and re-acquires on cancel.
+fn acquire_instance_and_maybe_elevate<G>(
+    should_elevate: bool,
+    mut acquire: impl FnMut() -> Result<Option<G>, String>,
+    release: impl FnOnce(G),
+    relaunch: impl FnOnce() -> Result<(), String>,
+) -> Option<G> {
+    let guard = acquire().ok().flatten()?;
+    if !should_elevate {
+        return Some(guard);
+    }
+    release(guard);
+    if relaunch().is_ok() {
+        return None;
+    }
+    acquire().ok().flatten()
+}
+
+struct PendingProfileState {
+    last_saved: Option<GameProfile>,
+    latest_revision: String,
+    in_flight: VecDeque<(String, GameProfile)>,
+}
+
+#[derive(Default)]
+struct ProfileSaveTracker {
+    pending: HashMap<String, PendingProfileState>,
+}
+
+impl ProfileSaveTracker {
+    fn begin(
+        &mut self,
+        id: &str,
+        revision: String,
+        previous: Option<GameProfile>,
+        next: GameProfile,
+    ) {
+        let entry = self
+            .pending
+            .entry(id.to_owned())
+            .or_insert_with(|| PendingProfileState {
+                last_saved: previous,
+                latest_revision: revision.clone(),
+                in_flight: VecDeque::new(),
+            });
+        entry.latest_revision = revision.clone();
+        entry.in_flight.push_back((revision, next));
+    }
+
+    fn finish(&mut self, id: &str, revision: &str, ok: bool, settings: &mut AppSettings) -> bool {
+        let Some(entry) = self.pending.get_mut(id) else {
+            return false;
+        };
+        let saved_profile = entry
+            .in_flight
+            .iter()
+            .position(|(rev, _)| rev == revision)
+            .and_then(|idx| entry.in_flight.remove(idx))
+            .map(|(_, profile)| profile);
+        if ok {
+            if let Some(profile) = saved_profile {
+                entry.last_saved = Some(profile);
+            }
+            if entry.latest_revision == revision && entry.in_flight.is_empty() {
+                self.pending.remove(id);
+            }
+            return false;
+        }
+        // Keep the newer optimistic state if another edit superseded this failed revision.
+        if entry.latest_revision != revision || !entry.in_flight.is_empty() {
+            return false;
+        }
+        let restore = self.pending.remove(id).and_then(|state| state.last_saved);
+        match restore {
+            Some(prev) => {
+                if let Some(slot) = settings.profiles.iter_mut().find(|p| p.id == id) {
+                    *slot = prev;
+                } else {
+                    settings.profiles.push(prev);
+                }
+            }
+            None => settings.profiles.retain(|p| p.id != id),
+        }
+        settings.ensure_default_profile();
+        true
+    }
+
+    fn clear_profile(&mut self, id: &str) {
+        self.pending.remove(id);
+    }
+
+    fn clear_all(&mut self) {
+        self.pending.clear();
+    }
+}
+
+fn apply_engine_config_reset(
+    engine_config: &mut EngineConfig,
+    load_error: &mut Option<String>,
+    write: impl FnOnce(EngineConfig) -> Result<(), String>,
+) -> Result<EngineConfig, String> {
+    let def = EngineConfig::default();
+    write(def.clone())?;
+    *engine_config = def.clone();
+    *load_error = None;
+    Ok(def)
+}
+
 struct AppController {
     hwnd: HWND,
     restore_msg: u32,
     taskbar_created_msg: u32,
     settings: AppSettings,
     settings_load_error: Option<String>,
+    profile_saves: ProfileSaveTracker,
     persistence: PersistenceWorker,
     engine_config: EngineConfig,
     engine_config_load_error: Option<String>,
@@ -287,6 +432,8 @@ struct AppController {
     hotkey_error: Option<String>,
     tray: Option<TrayIcon>,
     webview: Option<HostWebView>,
+    webview_recoveries: Vec<Instant>,
+    webview_recreating: bool,
     ipc_queue: Rc<RefCell<VecDeque<String>>>,
     last_telemetry: Option<UiTelemetryState>,
     resources: RefCell<ProcessResourceSampler>,
@@ -363,6 +510,7 @@ impl AppController {
             taskbar_created_msg,
             settings,
             settings_load_error,
+            profile_saves: ProfileSaveTracker::default(),
             persistence: PersistenceWorker::new(),
             engine_config,
             engine_config_load_error,
@@ -383,6 +531,8 @@ impl AppController {
             hotkey_error,
             tray,
             webview: None,
+            webview_recoveries: Vec::new(),
+            webview_recreating: false,
             ipc_queue: Rc::new(RefCell::new(VecDeque::new())),
             last_telemetry: None,
             resources: RefCell::new(ProcessResourceSampler::new()),
@@ -565,14 +715,12 @@ impl AppController {
             shift: self.settings.hotkey.shift,
             win: self.settings.hotkey.win,
         };
-        if let Some(hook) = &self.hotkey_hook {
-            hook.update_hotkey(binding);
-            self.hotkey_error = None;
-            return true;
-        }
-        match Self::install_hotkey_hook(self.hwnd, binding) {
-            Ok(hook) => {
-                self.hotkey_hook = Some(hook);
+        let hwnd = self.hwnd;
+        // Reinstall a fresh hook so saving recovers if Windows silently unhooked a slow hook.
+        match replace_hotkey_hook(&mut self.hotkey_hook, || {
+            Self::install_hotkey_hook(hwnd, binding)
+        }) {
+            Ok(()) => {
                 self.hotkey_error = None;
                 self.sync_telemetry(true);
                 true
@@ -596,22 +744,44 @@ impl AppController {
             .or_else(|| settings.profiles.first())
     }
 
-    fn attach_webview(&mut self) -> Result<(), String> {
-        let queue = Rc::clone(&self.ipc_queue);
-        let hwnd_raw = self.hwnd.0 as isize;
-        let wv = HostWebView::create(
-            self.hwnd,
-            self.settings.theme,
+    fn create_webview(
+        hwnd: HWND,
+        theme: ThemeMode,
+        ipc_queue: Rc<RefCell<VecDeque<String>>>,
+    ) -> Result<HostWebView, String> {
+        let hwnd_raw = hwnd.0 as isize;
+        HostWebView::create(
+            hwnd,
+            theme,
             Rc::new(move |json| {
-                queue.borrow_mut().push_back(json.to_owned());
+                ipc_queue.borrow_mut().push_back(json.to_owned());
                 unsafe {
                     let target = HWND(hwnd_raw as *mut c_void);
                     let _ = PostMessageW(Some(target), WM_APP_IPC, WPARAM(0), LPARAM(0));
                 }
             }),
-        )?;
+            Rc::new(move |kind| unsafe {
+                let target = HWND(hwnd_raw as *mut c_void);
+                let _ = PostMessageW(
+                    Some(target),
+                    WM_APP_WEBVIEW_FAILED,
+                    WPARAM(kind.0 as usize),
+                    LPARAM(0),
+                );
+            }),
+        )
+    }
+
+    fn attach_webview(&mut self) -> Result<(), String> {
+        let wv = Self::create_webview(self.hwnd, self.settings.theme, Rc::clone(&self.ipc_queue))?;
         self.webview = Some(wv);
         Ok(())
+    }
+
+    fn set_webview_visible(&self, visible: bool) {
+        if let Some(wv) = &self.webview {
+            wv.set_visible(visible);
+        }
     }
 
     fn send_event(&self, event: &HostEvent) {
@@ -806,9 +976,21 @@ impl AppController {
         })));
     }
 
-    fn save_profile_upsert(&self, profile: &GameProfile, revision: String) {
+    fn finish_profile_save(&mut self, id: &str, revision: &str, ok: bool) {
+        if self
+            .profile_saves
+            .finish(id, revision, ok, &mut self.settings)
+        {
+            if let Some(selected) = Self::find_selected_profile(&self.settings).cloned() {
+                self.apply_runtime_profile(&selected);
+            }
+        }
+    }
+
+    fn save_profile_upsert(&mut self, profile: &GameProfile, revision: String) {
         let ui_profile = profile_to_ui(profile);
-        if let Some(error) = &self.settings_load_error {
+        if let Some(error) = self.settings_load_error.clone() {
+            self.finish_profile_save(&profile.id, &revision, false);
             self.emit_profile_save_result(
                 profile.id.clone(),
                 revision,
@@ -819,6 +1001,7 @@ impl AppController {
             self.persistence
                 .save_profile(self.settings.clone(), ui_profile, revision.clone())
         {
+            self.finish_profile_save(&profile.id, &revision, false);
             self.emit_profile_save_result(profile.id.clone(), revision, None, Some(error));
         }
     }
@@ -833,6 +1016,7 @@ impl AppController {
             let _ = ShowWindow(self.hwnd, cmd);
             let _ = SetForegroundWindow(self.hwnd);
         }
+        self.set_webview_visible(true);
         self.sync_telemetry(true);
     }
 
@@ -863,6 +1047,7 @@ impl AppController {
                 self.persistence.commit_settings(next.clone())?;
                 self.emit_pending_profile_results();
                 self.settings = next;
+                self.profile_saves.clear_all();
                 if self.settings.selected_profile_id == profile_id {
                     self.apply_runtime_profile(&loaded);
                 }
@@ -878,6 +1063,7 @@ impl AppController {
     fn handle_command(&mut self, cmd: UiCommand) {
         match cmd {
             UiCommand::GetInitialState(_) => {
+                self.emit_pending_profile_results();
                 self.emit_state_sync();
                 if let Some(err) = self.settings_load_error.clone() {
                     self.toast(
@@ -984,6 +1170,17 @@ impl AppController {
                     .iter()
                     .find(|p| p.id == ui_profile.id);
                 let game = ui_to_game_profile(&ui_profile, existing);
+                let previous = self
+                    .settings
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == game.id)
+                    .cloned();
+                if ui_profile.client_revision.is_none() && self.settings_load_error.is_some() {
+                    self.save_settings_or_toast();
+                    self.emit_state_sync();
+                    return;
+                }
                 if let Some(slot) = self.settings.profiles.iter_mut().find(|p| p.id == game.id) {
                     *slot = game.clone();
                 } else {
@@ -994,6 +1191,8 @@ impl AppController {
                     self.apply_runtime_profile(&game);
                 }
                 if let Some(revision) = ui_profile.client_revision {
+                    self.profile_saves
+                        .begin(&game.id, revision.clone(), previous, game.clone());
                     self.save_profile_upsert(&game, revision);
                 } else {
                     self.save_settings_or_toast();
@@ -1003,6 +1202,7 @@ impl AppController {
                 if payload.id == "default" {
                     return;
                 }
+                self.profile_saves.clear_profile(&payload.id);
                 self.settings.profiles.retain(|p| p.id != payload.id);
                 self.settings.ensure_default_profile();
                 if let Some(p) = Self::find_selected_profile(&self.settings).cloned() {
@@ -1087,6 +1287,7 @@ impl AppController {
                         "error",
                         format!("config.ini was not saved because the existing file could not be loaded: {error}"),
                     );
+                    self.emit_state_sync();
                     return;
                 }
                 let next = ui_to_engine_config(&ui_cfg, &self.engine_config);
@@ -1096,14 +1297,18 @@ impl AppController {
                     Ok(()) => self.toast("success", "Engine config.ini save queued"),
                     Err(e) => self.toast("error", e),
                 }
+                self.emit_state_sync();
             }
             UiCommand::ResetEngineConfig(_) => {
-                let def = EngineConfig::default();
-                self.engine_config = def.clone();
-                self.apply_runtime_config(def.clone());
-                self.emit_state_sync();
-                match self.persistence.save_engine_config(def) {
-                    Ok(()) => {
+                let persistence = &self.persistence;
+                match apply_engine_config_reset(
+                    &mut self.engine_config,
+                    &mut self.engine_config_load_error,
+                    |def| persistence.commit_engine_config(def),
+                ) {
+                    Ok(def) => {
+                        self.apply_runtime_config(def);
+                        self.emit_state_sync();
                         self.toast(
                             "info",
                             format!(
@@ -1112,7 +1317,10 @@ impl AppController {
                             ),
                         );
                     }
-                    Err(e) => self.toast("error", e),
+                    Err(e) => {
+                        self.emit_state_sync();
+                        self.toast("error", e);
+                    }
                 }
             }
             UiCommand::SetWindowsGpuPreference(payload) => {
@@ -1183,6 +1391,7 @@ impl AppController {
             added_count += 1;
         }
         self.settings.ensure_default_profile();
+        self.profile_saves.clear_all();
         if let Some(profile) = Self::find_selected_profile(&self.settings).cloned() {
             self.apply_runtime_profile(&profile);
         }
@@ -1194,13 +1403,15 @@ impl AppController {
         );
     }
 
-    fn emit_pending_profile_results(&self) {
+    fn emit_pending_profile_results(&mut self) {
         for result in self.persistence.take_profile_results() {
             match result.profile {
                 Ok(profile) => {
+                    self.finish_profile_save(&result.id, &result.revision, true);
                     self.emit_profile_save_result(result.id, result.revision, Some(profile), None)
                 }
                 Err(error) => {
+                    self.finish_profile_save(&result.id, &result.revision, false);
                     self.emit_profile_save_result(result.id, result.revision, None, Some(error))
                 }
             }
@@ -1385,7 +1596,7 @@ fn process_ipc_queue(state: &Rc<RefCell<Option<AppController>>>) {
                             "Select Settings.xml to import",
                             &[("XML Files (*.xml)", "*.xml"), ("All Files (*.*)", "*.*")],
                         ) {
-                            match import_lossless_settings_xml(&xml_path) {
+                            match import_lossless_settings_xml_path(&xml_path) {
                                 Ok((hk, profiles)) => {
                                     if let Some(ctrl) = state.borrow_mut().as_mut() {
                                         ctrl.apply_imported_xml(hk, profiles);
@@ -1456,6 +1667,93 @@ fn process_ipc_queue(state: &Rc<RefCell<Option<AppController>>>) {
     }
 }
 
+fn handle_webview_process_failed(
+    state: &Rc<RefCell<Option<AppController>>>,
+    kind: COREWEBVIEW2_PROCESS_FAILED_KIND,
+) {
+    let recreate_ctx = {
+        let Ok(mut guard) = state.try_borrow_mut() else {
+            return;
+        };
+        let Some(ctrl) = guard.as_mut() else {
+            return;
+        };
+        if ctrl.webview_recreating {
+            return;
+        }
+        match decide_process_failed_action(kind, &mut ctrl.webview_recoveries, Instant::now()) {
+            ProcessFailedAction::Ignore => return,
+            ProcessFailedAction::GiveUp => None,
+            ProcessFailedAction::Reload => {
+                if ctrl
+                    .webview
+                    .as_ref()
+                    .is_some_and(|wv| wv.reload().is_ok())
+                {
+                    ctrl.emit_state_sync();
+                    return;
+                }
+                ctrl.webview_recreating = true;
+                Some((
+                    ctrl.webview.take(),
+                    ctrl.hwnd,
+                    ctrl.settings.theme,
+                    Rc::clone(&ctrl.ipc_queue),
+                ))
+            }
+            ProcessFailedAction::Recreate => {
+                ctrl.webview_recreating = true;
+                Some((
+                    ctrl.webview.take(),
+                    ctrl.hwnd,
+                    ctrl.settings.theme,
+                    Rc::clone(&ctrl.ipc_queue),
+                ))
+            }
+        }
+    };
+
+    let Some((old_webview, hwnd, theme, ipc_queue)) = recreate_ctx else {
+        show_error_box(
+            "FlowScale",
+            "The FlowScale window stopped unexpectedly and could not recover after 3 attempts.\n\nScaling continues to run in the background; restart FlowScale to reopen the window.",
+        );
+        return;
+    };
+
+    // Destroy the failed WebView2 outside its own callback and recreate on the host loop.
+    drop(old_webview);
+    match AppController::create_webview(hwnd, theme, ipc_queue) {
+        Ok(wv) => {
+            let visible = webview_should_be_visible(
+                unsafe { IsWindowVisible(hwnd).as_bool() },
+                unsafe { IsIconic(hwnd).as_bool() },
+            );
+            wv.set_visible(visible);
+            if let Ok(mut guard) = state.try_borrow_mut() {
+                if let Some(ctrl) = guard.as_mut() {
+                    ctrl.webview_recreating = false;
+                    ctrl.webview = Some(wv);
+                    ctrl.emit_state_sync();
+                }
+            }
+        }
+        Err(err) => {
+            if let Ok(mut guard) = state.try_borrow_mut() {
+                if let Some(ctrl) = guard.as_mut() {
+                    ctrl.webview_recreating = false;
+                }
+            }
+            show_error_box(
+                "FlowScale",
+                &format!(
+                    "Failed to recover Microsoft Edge WebView2.\n\nScaling continues to run in the background.\n\n{err}"
+                ),
+            );
+        }
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1503,6 +1801,7 @@ unsafe fn dispatch_window_message(
             if let Ok(mut guard) = state.try_borrow_mut() {
                 if let Some(ctrl) = guard.as_mut() {
                     if wparam.0 == SIZE_MINIMIZED as usize {
+                        ctrl.set_webview_visible(false);
                         if should_hide_to_tray(ctrl.settings.minimize_to_tray, ctrl.tray_active()) {
                             let _ = ShowWindow(hwnd, SW_HIDE);
                         }
@@ -1511,11 +1810,26 @@ unsafe fn dispatch_window_message(
                         if let Some(wv) = &ctrl.webview {
                             wv.resize_to_parent(hwnd);
                         }
+                        ctrl.set_webview_visible(webview_should_be_visible(
+                            IsWindowVisible(hwnd).as_bool(),
+                            false,
+                        ));
                         ctrl.sync_telemetry(true);
                     }
                 }
             }
             LRESULT(0)
+        }
+        WM_SHOWWINDOW => {
+            if let Ok(guard) = state.try_borrow() {
+                if let Some(ctrl) = guard.as_ref() {
+                    ctrl.set_webview_visible(webview_should_be_visible(
+                        wparam.0 != 0,
+                        IsIconic(hwnd).as_bool(),
+                    ));
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DISPLAYCHANGE => {
             if let Ok(mut guard) = state.try_borrow_mut() {
@@ -1554,6 +1868,13 @@ unsafe fn dispatch_window_message(
                     ctrl.finish_activation(wparam.0);
                 }
             }
+            LRESULT(0)
+        }
+        WM_APP_WEBVIEW_FAILED => {
+            handle_webview_process_failed(
+                state,
+                COREWEBVIEW2_PROCESS_FAILED_KIND(wparam.0 as i32),
+            );
             LRESULT(0)
         }
         WM_APP_TRAY => {
@@ -1641,8 +1962,12 @@ unsafe fn dispatch_window_message(
                 };
                 if let Some(ctrl) = guard.as_mut() {
                     ctrl.persist_window_geometry();
-                    should_hide_to_tray(ctrl.settings.close_to_tray, ctrl.tray_active())
-                        && !ctrl.force_exit
+                    let hide = should_hide_to_tray(ctrl.settings.close_to_tray, ctrl.tray_active())
+                        && !ctrl.force_exit;
+                    if hide {
+                        ctrl.set_webview_visible(false);
+                    }
+                    hide
                 } else {
                     false
                 }
@@ -1729,16 +2054,14 @@ fn main() {
 
     let no_elevate_retry = std::env::args().any(|a| a == "--no-elevate-retry");
     let boot_settings = AppSettings::load_or_default();
-    if boot_settings.start_as_admin
-        && !flowscale_core::is_admin()
-        && !no_elevate_retry
-        && relaunch_current_exe_as_admin(None, Some("--no-elevate-retry")).is_ok()
-    {
-        unsafe { CoUninitialize() };
-        return;
-    }
-
-    let Ok(Some(single_instance)) = SingleInstanceGuard::acquire_or_activate_existing() else {
+    let should_elevate =
+        boot_settings.start_as_admin && !flowscale_core::is_admin() && !no_elevate_retry;
+    let Some(single_instance) = acquire_instance_and_maybe_elevate(
+        should_elevate,
+        SingleInstanceGuard::acquire_or_activate_existing,
+        SingleInstanceGuard::release_early,
+        || relaunch_current_exe_as_admin(None, Some("--no-elevate-retry")),
+    ) else {
         unsafe { CoUninitialize() };
         return;
     };
@@ -1874,9 +2197,16 @@ fn main() {
                 c.tray_active(),
             )
         });
-    if !should_hide_to_tray(start_min, tray_active) {
+    if should_hide_to_tray(start_min, tray_active) {
+        if let Some(ctrl) = state.borrow().as_ref() {
+            ctrl.set_webview_visible(false);
+        }
+    } else {
         unsafe {
             let _ = ShowWindow(hwnd, if start_max { SW_SHOWMAXIMIZED } else { SW_SHOW });
+        }
+        if let Some(ctrl) = state.borrow().as_ref() {
+            ctrl.set_webview_visible(true);
         }
     }
 
@@ -2066,5 +2396,188 @@ mod runtime_worker_tests {
         assert_eq!(AppSettings::load_from_path(&path).unwrap().window_width,1444);
         drop(worker);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn replace_hotkey_hook_installs_new_before_dropping_old_and_keeps_old_on_failure() {
+        struct MockHook {
+            id: u32,
+            events: Rc<RefCell<Vec<String>>>,
+        }
+        impl Drop for MockHook {
+            fn drop(&mut self) {
+                self.events.borrow_mut().push(format!("drop-{}", self.id));
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut slot = Some(MockHook {
+            id: 1,
+            events: Rc::clone(&events),
+        });
+
+        let err_res = replace_hotkey_hook(&mut slot, || -> Result<MockHook, &'static str> {
+            events.borrow_mut().push("install-fail".to_owned());
+            Err("boom")
+        });
+        assert!(err_res.is_err());
+        assert_eq!(slot.as_ref().map(|h| h.id), Some(1));
+        assert_eq!(*events.borrow(), vec!["install-fail"]);
+
+        let ok_res = replace_hotkey_hook(&mut slot, || -> Result<MockHook, &'static str> {
+            events.borrow_mut().push("install-2".to_owned());
+            Ok(MockHook {
+                id: 2,
+                events: Rc::clone(&events),
+            })
+        });
+        assert!(ok_res.is_ok());
+        assert_eq!(slot.as_ref().map(|h| h.id), Some(2));
+        assert_eq!(
+            *events.borrow(),
+            vec!["install-fail", "install-2", "drop-1"]
+        );
+    }
+
+    #[test]
+    fn startup_checks_existing_instance_before_elevation_and_reacquires_on_cancel() {
+        // Already running: never prompts for elevation.
+        let events = RefCell::new(Vec::new());
+        let res = acquire_instance_and_maybe_elevate(
+            true,
+            || {
+                events.borrow_mut().push("acquire");
+                Ok(None::<u32>)
+            },
+            |_| events.borrow_mut().push("release"),
+            || {
+                events.borrow_mut().push("relaunch");
+                Ok(())
+            },
+        );
+        assert_eq!(res, None);
+        assert_eq!(*events.borrow(), vec!["acquire"]);
+
+        // Elevation accepted: acquires, releases mutex, relaunches, exits.
+        let events = RefCell::new(Vec::new());
+        let res = acquire_instance_and_maybe_elevate(
+            true,
+            || {
+                events.borrow_mut().push("acquire");
+                Ok(Some(1u32))
+            },
+            |_| events.borrow_mut().push("release"),
+            || {
+                events.borrow_mut().push("relaunch");
+                Ok(())
+            },
+        );
+        assert_eq!(res, None);
+        assert_eq!(*events.borrow(), vec!["acquire", "release", "relaunch"]);
+
+        // Elevation declined: releases before UAC, then takes mutex back and continues.
+        let events = RefCell::new(Vec::new());
+        let mut next = 1u32;
+        let res = acquire_instance_and_maybe_elevate(
+            true,
+            || {
+                events.borrow_mut().push("acquire");
+                let id = next;
+                next += 1;
+                Ok(Some(id))
+            },
+            |_| events.borrow_mut().push("release"),
+            || {
+                events.borrow_mut().push("relaunch");
+                Err("canceled".to_owned())
+            },
+        );
+        assert_eq!(res, Some(2));
+        assert_eq!(*events.borrow(), vec!["acquire", "release", "relaunch", "acquire"]);
+    }
+
+    #[test]
+    fn profile_save_tracker_rolls_back_failed_save_without_discarding_newer_edit() {
+        let mut settings = AppSettings::default();
+        let p0 = GameProfile {
+            id: "game".to_owned(),
+            title: "Saved".to_owned(),
+            ..Default::default()
+        };
+        settings.profiles.push(p0.clone());
+
+        let mut tracker = ProfileSaveTracker::default();
+        // Failed edit rolls back to last saved profile.
+        let p1 = GameProfile { title: "Unsaved1".to_owned(), ..p0.clone() };
+        settings.profiles[1] = p1.clone();
+        tracker.begin("game", "1".to_owned(), Some(p0.clone()), p1);
+        assert!(tracker.finish("game", "1", false, &mut settings));
+        assert_eq!(settings.profiles[1].title, "Saved");
+
+        // Newer edit supersedes failed earlier edit and is kept when it succeeds.
+        let p1 = GameProfile { title: "Unsaved1".to_owned(), ..p0.clone() };
+        let p2 = GameProfile { title: "Saved2".to_owned(), ..p0.clone() };
+        settings.profiles[1] = p1.clone();
+        tracker.begin("game", "2".to_owned(), Some(p0), p1.clone());
+        settings.profiles[1] = p2.clone();
+        tracker.begin("game", "3".to_owned(), Some(p1), p2.clone());
+        assert!(!tracker.finish("game", "2", false, &mut settings));
+        assert_eq!(settings.profiles[1].title, "Saved2");
+        assert!(!tracker.finish("game", "3", true, &mut settings));
+        assert_eq!(settings.profiles[1].title, "Saved2");
+
+        // If rev 4 succeeds and rev 5 fails, rollback lands on rev 4 (last saved), not p0.
+        let p3 = GameProfile { title: "Saved3".to_owned(), ..p2.clone() };
+        let p4 = GameProfile { title: "Unsaved4".to_owned(), ..p3.clone() };
+        settings.profiles[1] = p3.clone();
+        tracker.begin("game", "4".to_owned(), Some(p2), p3.clone());
+        settings.profiles[1] = p4.clone();
+        tracker.begin("game", "5".to_owned(), Some(p3), p4);
+        assert!(!tracker.finish("game", "4", true, &mut settings));
+        assert!(tracker.finish("game", "5", false, &mut settings));
+        assert_eq!(settings.profiles[1].title, "Saved3");
+
+        // Failed creation of a brand new profile removes it.
+        let fresh = GameProfile { id: "new".to_owned(), title: "New".to_owned(), ..Default::default() };
+        settings.profiles.push(fresh.clone());
+        tracker.begin("new", "6".to_owned(), None, fresh);
+        assert!(tracker.finish("new", "6", false, &mut settings));
+        assert!(settings.profiles.iter().all(|p| p.id != "new"));
+    }
+
+    #[test]
+    fn engine_config_reset_clears_load_error_only_when_written() {
+        let dir = std::env::temp_dir().join(format!("flowscale-reset-ini-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "file").unwrap();
+
+        let worker = PersistenceWorker::new();
+        let mut cfg = EngineConfig::default();
+        cfg.lsfg.ui_detection_rate = 5;
+        let mut load_err = Some("corrupt config.ini".to_owned());
+
+        // Failed write preserves load_error and leaves in-memory config unchanged.
+        let bad_path = blocker.join("config.ini");
+        let failed = apply_engine_config_reset(&mut cfg, &mut load_err, |def| {
+            worker.commit_engine_config_at(bad_path, def)
+        });
+        assert!(failed.is_err());
+        assert!(load_err.is_some());
+        assert_eq!(cfg.lsfg.ui_detection_rate, 5);
+
+        // Successful write writes defaults to disk and clears load_error.
+        let good_path = dir.join("config.ini");
+        let ok = apply_engine_config_reset(&mut cfg, &mut load_err, |def| {
+            worker.commit_engine_config_at(good_path.clone(), def)
+        });
+        assert!(ok.is_ok());
+        assert_eq!(load_err, None);
+        assert_eq!(cfg, EngineConfig::default());
+        assert!(bridge::load_engine_config_checked_at(&good_path).1.is_none());
+
+        drop(worker);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

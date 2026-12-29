@@ -2087,6 +2087,7 @@ struct GpuTimerRing {
     slots: [GpuTimerSlot; GPU_TIMER_RING_LEN],
     write_idx: usize,
     last_timings: Option<GpuTimingSample>,
+    last_generated: Option<GpuTimingSample>,
     generation: u64,
 }
 
@@ -2100,6 +2101,7 @@ impl GpuTimerRing {
             ],
             write_idx: 0,
             last_timings: None,
+            last_generated: None,
             generation: 0,
         })
     }
@@ -2179,8 +2181,12 @@ impl GpuTimerRing {
             let upscale_ms = read_pair(&s.upscale_start, &s.upscale_end, s.upscale_recorded);
             if (s.motion_recorded && motion_ms.is_none()) || (s.interp_recorded && interp_ms.is_none()) || (s.upscale_recorded && upscale_ms.is_none()) { continue; }
             s.pending = false;
+            let sample = GpuTimingSample { generation: s.generation, motion_ms, interpolation_ms: interp_ms, upscale_ms };
+            if interp_ms.is_some() && self.last_generated.is_none_or(|last| s.generation > last.generation) {
+                self.last_generated = Some(sample);
+            }
             if self.last_timings.is_none_or(|last| s.generation > last.generation) {
-                self.last_timings = Some(GpuTimingSample { generation: s.generation, motion_ms, interpolation_ms: interp_ms, upscale_ms });
+                self.last_timings = Some(sample);
             }
         }
     }
@@ -2565,6 +2571,11 @@ impl ComputePipeline {
     /// Returns the most recently resolved non-blocking GPU stage timings `(motion_ms, interp_ms, upscale_ms)`.
     pub fn last_gpu_timings(&self) -> Option<(f32, f32, f32)> {
         self.last_gpu_timing_sample().map(|sample| (sample.motion_ms.unwrap_or(0.0), sample.interpolation_ms.unwrap_or(0.0), sample.upscale_ms.unwrap_or(0.0)))
+    }
+
+    /// A later real output can resolve before the budget guard runs again.
+    pub fn last_generated_timing_sample(&self) -> Option<GpuTimingSample> {
+        self.timer_ring.lock().unwrap().last_generated
     }
 
     /// None stages were not dispatched in this generation, rather than unresolved zero timings.
@@ -4715,6 +4726,38 @@ mod tests {
         }
         let ms = timer.last_timings.and_then(|sample| sample.motion_ms).expect("no valid GPU timestamps");
         println!("FrameDiff 1920x1080 identical: {ms:.4} ms GPU ({})", ctx.caps.adapter_name);
+    }
+
+    #[test]
+    fn fixed_2x_keeps_generated_timing_after_real_output() {
+        let Ok(ctx) = D3d11Context::new(0) else { return };
+        let pipeline = ComputePipeline::new_with_flow_scale(&ctx, 128, 128, 50).unwrap();
+        let texture = || ctx.create_rw_texture(128, 128, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        let (_, prev, _) = texture();
+        let (_, curr, _) = texture();
+        let (_, generated, target) = texture();
+        let (_, _, out) = texture();
+        for pair in 1..=2 {
+            pipeline.dispatch_motion_est(&ctx, &prev, &curr, 128, 128, 8).unwrap();
+            pipeline.dispatch_frame_interp_ex(&ctx, &prev, &curr, &target, 128, 128, 0.5, 0.15).unwrap();
+            for src in [&generated, &curr] {
+                pipeline.dispatch_upscale(&ctx, ScalingType::Nearest, src, &out, 128, 128, 128, 128, 0).unwrap();
+            }
+            unsafe { ctx.context.Flush() };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut ring = pipeline.timer_ring.lock().unwrap();
+            while ring.slots.iter().any(|slot| slot.pending) {
+                assert!(std::time::Instant::now() < deadline, "timings not resolved");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                ring.finish_frame_and_poll(&ctx.context);
+            }
+            drop(ring);
+            let real = pipeline.last_gpu_timing_sample().unwrap();
+            assert_eq!((real.generation, real.interpolation_ms), (2 * pair, None));
+            let fg = pipeline.last_generated_timing_sample().unwrap();
+            assert_eq!(fg.generation, 2 * pair - 1);
+            assert!(fg.interpolation_ms.is_some());
+        }
     }
 
     #[test]

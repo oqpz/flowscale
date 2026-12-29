@@ -16,7 +16,7 @@ use flowscale_gpu::FrameDiff;
 use windows::core::{IInspectable, Interface, Result as WinResult};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -1075,6 +1075,7 @@ impl CaptureBackend for DxgiDuplicationCapture {
         let mut last_recovery_error = String::from("DXGI duplication access lost");
         loop {
             if self.duplication.is_none() {
+                self.reset_probe();
                 let Some(delay_ms) = recovery_delay_ms(recovery_attempts) else {
                     return Err(CaptureError::DxgiRecoveryFailed(last_recovery_error));
                 };
@@ -1087,7 +1088,6 @@ impl CaptureBackend for DxgiDuplicationCapture {
                 match self.create_duplication() {
                     Ok(duplication) => {
                         self.ensure_upright(&duplication)?;
-                        self.reset_probe();
                         self.duplication = Some(duplication);
                         self.cursor_embedded = false;
                         self.last_mouse_update_time = 0;
@@ -1390,6 +1390,14 @@ fn qpc_now() -> i64 {
     qpc
 }
 
+fn wgc_drain_frame(frame: WinResult<Direct3D11CaptureFrame>, error: &mut Option<CaptureError>) -> Option<Direct3D11CaptureFrame> {
+    frame.inspect_err(|e| {
+        if e.code().0 != 0 {
+            *error = Some(CaptureError::WgcUnsupported(e.to_string()));
+        }
+    }).ok()
+}
+
 fn wgc_pixel_format(hdr: bool) -> DirectXPixelFormat {
     if hdr {
         DirectXPixelFormat::R16G16B16A16Float
@@ -1640,7 +1648,7 @@ impl CaptureBackend for WgcCapture {
                             let mut latest = None;
                             let mut skipped_frames = 0u32;
                             let mut drain_err: Option<CaptureError> = None;
-                            while let Ok(frame) = pool_ref.TryGetNextFrame() {
+                            while let Some(frame) = wgc_drain_frame(pool_ref.TryGetNextFrame(), &mut drain_err) {
                                 match frame.ContentSize() {
                                     Ok(sz) if sz.Width > 0 && sz.Height > 0 => {
                                         if let Some((prev_frame, _)) = latest.replace((frame, sz)) {
@@ -2281,12 +2289,18 @@ impl GdiPixels {
             return Ok(None);
         }
 
+        Ok(Some(self.finish_capture()))
+    }
+
+    fn finish_capture(&mut self) -> &[u8] {
+        // Any still-pending PrintWindow predates the successful BitBlt.
+        self.print_worker = None;
         // GDI PrintWindow/BitBlt leaves alpha 0 on many windows; force opaque alpha.
         for px in self.pixel_buf.chunks_exact_mut(4) {
             px[3] = 0xFF;
         }
 
-        Ok(Some(&self.pixel_buf))
+        &self.pixel_buf
     }
 }
 
@@ -2909,6 +2923,21 @@ mod tests {
     }
 
     #[test]
+    fn late_printwindow_cannot_follow_newer_bitblt() {
+        let mut pixels = GdiPixels::new(HWND::default(), CaptureRegion { left: 0, top: 0, width: 1, height: 1 }).unwrap();
+        let (sender, result) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        pixels.print_worker = Some(PrintWindowWorker { result, thread: thread::spawn(move || {
+            let _ = wait.recv();
+            let _ = sender.send(Some(vec![17; 4]));
+        }) });
+        pixels.pixel_buf.fill(42);
+        assert_eq!(pixels.finish_capture(), &[42, 42, 42, 255]);
+        go.send(()).unwrap();
+        assert!(pixels.print_worker.is_none(), "pre-BitBlt result can still be polled");
+    }
+
+    #[test]
     fn dropping_pending_printwindow_worker_does_not_join_it() {
         let (sender, result) = mpsc::channel();
         let worker_thread = thread::spawn(move || {
@@ -2964,6 +2993,16 @@ mod tests {
     }
 
     #[test]
+    fn wgc_drain_distinguishes_empty_pool_from_failure() {
+        let mut error = None;
+        assert!(wgc_drain_frame(Err(windows::core::Error::empty()), &mut error).is_none());
+        assert_eq!(error, None);
+        let failure = windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL);
+        assert!(wgc_drain_frame(Err(failure), &mut error).is_none());
+        assert!(matches!(error, Some(CaptureError::WgcUnsupported(_))), "pool failure swallowed");
+    }
+
+    #[test]
     fn wgc_system_time_converts_to_qpc_ticks() {
         assert_eq!(qpc_from_100ns(5_000_000, 20_000_000), Some(10_000_000));
         assert_eq!(qpc_from_100ns(0, 20_000_000), None);
@@ -3014,6 +3053,24 @@ mod tests {
         }).unwrap_err();
         assert_eq!(error.code(), DXGI_ERROR_ACCESS_LOST);
         assert_eq!(calls, 1, "recovery errors must reach the duplication owner");
+    }
+
+    #[test]
+    fn dxgi_recreation_forgets_previous_probe() {
+        use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+        use windows::Win32::Graphics::Direct3D11::{D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION};
+        let (mut device, mut context) = (None, None);
+        if unsafe { D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)) }.is_err() { return; }
+        let device = device.unwrap();
+        let adapter = unsafe { device.cast::<IDXGIDevice>().unwrap().GetAdapter() }.unwrap();
+        let Ok(output) = (unsafe { adapter.EnumOutputs(0) }) else { return };
+        let region = CaptureRegion { left: 0, top: 0, width: 16, height: 16 };
+        let mut capture = DxgiDuplicationCapture::new(device, context.unwrap(), output.cast().unwrap(), region, 2).unwrap();
+        capture.started = true; // Lost duplication: the next acquire must recreate it.
+        capture.probe_prev = vec![37; 8];
+        let _ = capture.acquire_frame(0);
+        assert!(probe_rows_changed(&mut capture.probe_prev, [&[37; 8][..]].into_iter(), 8, |_| None), "recovered picture suppressed");
     }
 
     #[test]

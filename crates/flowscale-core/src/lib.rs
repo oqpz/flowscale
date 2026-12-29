@@ -1263,6 +1263,17 @@ fn dxgi_retry_due(
         && retry_at.is_some_and(|at| now >= at)
 }
 
+/// Longest game pause whose end is still interpolated.
+const MAX_BRIDGED_PAUSE: f64 = 0.25;
+
+/// Whether the pair across a game pause is interpolated after all. Adaptive shows only its last ~20 ms of game time;
+/// shown at once, the first picture after the pause would stand still until the next pair is ready (~26 ms more).
+fn bridges_pause(mode: InterpolationMode, superseded_count: u32, prev_captured_at: Option<f64>, captured_at: f64) -> bool {
+    matches!(mode, InterpolationMode::Adaptive { .. })
+        && superseded_count == 0
+        && prev_captured_at.is_some_and(|prev| (0.0005..=MAX_BRIDGED_PAUSE).contains(&(captured_at - prev)))
+}
+
 fn should_skip_fg_for_gap(
     superseded_count: u32,
     prev_captured_at: Option<f64>,
@@ -3218,8 +3229,7 @@ fn render_loop(
                 captured_at,
                 tracked_dt,
             );
-            generate = cadence_ok
-                && !multi_frame_gap
+            generate = (cadence_ok && !multi_frame_gap || bridges_pause(interp_mode, superseded_count, prev_captured_at, captured_at))
                 && fg_requested
                 && previous
                     .as_ref()
@@ -3999,6 +4009,26 @@ mod tests {
     /// Every 30th pair's step-0 GPU work spikes to 8 ms. Latency and expiry run from true arrival.
     /// Returns (admission drops, output fps, disp_saw p90, vis_saw p90).
     fn simulate_live_capture(fps: f64, cap_age: f64) -> (u64, f64, f64, f64) {
+        let contents: Vec<f64> = (0..(fps * 10.0) as usize).map(|k| k as f64 / fps).collect();
+        let (drops, outputs) = simulate_live_outputs(&contents, cap_age);
+        // Skip the first second (lock + latency warm-up).
+        let kept: Vec<(f64, f64)> = outputs.into_iter().filter(|o| o.0 >= 2.0).collect();
+        let saw_p90 = |xs: Vec<f64>| {
+            let dts: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
+            let mean = dts.iter().sum::<f64>() / dts.len() as f64;
+            let mut saw: Vec<f64> = dts.windows(2).map(|w| (w[1] - w[0]).abs() / mean).collect();
+            saw.sort_by(f64::total_cmp);
+            saw[saw.len() * 9 / 10]
+        };
+        let span = kept.last().unwrap().0 - kept[0].0;
+        let out_fps = (kept.len() - 1) as f64 / span;
+        let disp = saw_p90(kept.iter().map(|o| o.0).collect());
+        let vis = saw_p90(kept.iter().map(|o| o.1).collect());
+        (drops, out_fps, disp, vis)
+    }
+
+    /// `simulate_live_capture` for these content times: admission drops and (display time, content time) per output.
+    fn simulate_live_outputs(contents: &[f64], cap_age: f64) -> (u64, Vec<(f64, f64)>) {
         const OUT_DT: f64 = 1.0 / 144.0;
         const STEP_GPU: f64 = 0.0011;
         const SPIKE_GPU: f64 = 0.008;
@@ -4008,16 +4038,17 @@ mod tests {
             ((seed >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
         };
         // (content time, capture timestamp, arrived-in-mailbox time); +-1.5 ms timestamp jitter.
-        let frames: Vec<(f64, f64, f64)> = (0..(fps * 10.0) as usize)
-            .map(|k| {
-                let c = k as f64 / fps;
+        let frames: Vec<(f64, f64, f64)> = contents
+            .iter()
+            .map(|&c| {
                 let ts = 1.0 + c + 0.0015 * noise();
                 (c, ts, ts + cap_age)
             })
             .collect();
         let step0_gpu = |pair: usize| if pair.is_multiple_of(30) { SPIKE_GPU } else { 0.0029 };
         let mut tracker = FrametimeTracker::new(15, 6.0);
-        let mut sched = InterpolationScheduler::new(InterpolationMode::Adaptive { target_fps: 144.0 }, 10.0, 0.005);
+        let mode = InterpolationMode::Adaptive { target_fps: 144.0 };
+        let mut sched = InterpolationScheduler::new(mode, 10.0, 0.005);
         let mut timeline = OutputTimeline::default();
         let (mut cpu_free, mut gpu_free, mut fg_est, mut drops) = (0.0f64, 0.0f64, 0.0029f64, 0u64);
         let mut outputs = Vec::new();
@@ -4039,7 +4070,8 @@ mod tests {
             let p = tracker.pacing_frametime_sec();
             let dt = if p > 0.0 { p } else { 1.0 / 60.0 };
             let t_curr = tracker.locked_timestamp_sec().unwrap();
-            let generate = cadence_ok && !should_skip_fg_for_gap(superseded, prev_captured_at, source_time, tracked_dt);
+            let generate = cadence_ok && !should_skip_fg_for_gap(superseded, prev_captured_at, source_time, tracked_dt)
+                || bridges_pause(mode, superseded, prev_captured_at, source_time);
             let (steps, anchor) = match tracker.previous_locked_timestamp_sec() {
                 Some(t_prev) if generate && t_curr > t_prev => {
                     let cap_age = (source_arrived_at - t_curr).max(0.0);
@@ -4084,20 +4116,7 @@ mod tests {
             }
             cpu_free = cpu;
         }
-        // Skip the first second (lock + latency warm-up).
-        let kept: Vec<(f64, f64)> = outputs.into_iter().filter(|o| o.0 >= 2.0).collect();
-        let saw_p90 = |xs: Vec<f64>| {
-            let dts: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
-            let mean = dts.iter().sum::<f64>() / dts.len() as f64;
-            let mut saw: Vec<f64> = dts.windows(2).map(|w| (w[1] - w[0]).abs() / mean).collect();
-            saw.sort_by(f64::total_cmp);
-            saw[saw.len() * 9 / 10]
-        };
-        let span = kept.last().unwrap().0 - kept[0].0;
-        let out_fps = (kept.len() - 1) as f64 / span;
-        let disp = saw_p90(kept.iter().map(|o| o.0).collect());
-        let vis = saw_p90(kept.iter().map(|o| o.1).collect());
-        (drops, out_fps, disp, vis)
+        (drops, outputs)
     }
 
     #[test]
@@ -4111,6 +4130,37 @@ mod tests {
         for (fps, cap_age, vis_max, (drops, out_fps, disp, vis)) in runs {
             assert_eq!(drops, 0, "{fps} FPS, cap_age {cap_age}");
             assert!(out_fps >= 143.0 && disp < 0.01 && vis < vis_max, "{fps} FPS, cap_age {cap_age}: fps={out_fps} disp={disp} vis={vis}");
+        }
+    }
+
+    #[test]
+    fn a_game_pause_freezes_the_picture_only_once() {
+        for pause in [0.045, 0.06, 0.09, 0.14, 0.2] {
+            let mut contents: Vec<f64> = (0..200).map(|k| f64::from(k) / 64.0).collect();
+            let resumed = contents[199] + pause;
+            contents.extend((0..200).map(|k| resumed + f64::from(k) / 64.0));
+            let (drops, outputs) = simulate_live_outputs(&contents, 0.0015);
+            let gaps: Vec<f64> = outputs.windows(2).filter(|w| w[0].0 > 2.0).map(|w| w[1].0 - w[0].0).filter(|g| *g > 0.013).collect();
+            println!("{:.0} ms pause: {:.1?} ms, drops={drops}", pause * 1e3, gaps.iter().map(|g| g * 1e3).collect::<Vec<_>>());
+            assert_eq!(gaps.len(), 1, "{pause} s pause: the picture stood still more than once: {gaps:?}");
+            assert!(gaps[0] < pause, "{pause} s pause froze the picture for {:.3} s", gaps[0]);
+        }
+    }
+
+    #[test]
+    fn only_adaptive_bridges_a_pause_and_only_a_short_one() {
+        let adaptive = InterpolationMode::Adaptive { target_fps: 144.0 };
+        for (mode, superseded, prev, at, bridged) in [
+            (adaptive, 0, Some(1.0), 1.06, true),
+            (adaptive, 0, Some(1.0), 1.25, true),
+            (adaptive, 0, Some(1.0), 1.26, false),
+            (adaptive, 0, Some(1.0), 1.0001, false),
+            (adaptive, 0, None, 1.06, false),
+            // Frames in between were never seen.
+            (adaptive, 1, Some(1.0), 1.06, false),
+            (InterpolationMode::Fixed { multiplier: 2.0 }, 0, Some(1.0), 1.06, false),
+        ] {
+            assert_eq!(bridges_pause(mode, superseded, prev, at), bridged, "{mode:?} {superseded} {prev:?} {at}");
         }
     }
 

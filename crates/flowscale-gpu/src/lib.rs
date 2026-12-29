@@ -4769,36 +4769,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn frame_diff_1080p_gpu_time() {
-        let Ok(ctx) = D3d11Context::new(0) else { eprintln!("requires D3D11 hardware"); return };
-        let diff = FrameDiff::new(&ctx.device).unwrap();
-        let (a, _, _) = ctx.create_rw_texture(1920, 1080, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
-        let (b, _, _) = ctx.create_rw_texture(1920, 1080, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
-        let list = diff.record(&a, &b, (1920, 1080), None).unwrap();
-        let mut timer = GpuTimerRing::new(&ctx.device).unwrap();
-        unsafe {
-            ctx.context.CopyResource(&b, &a);
-            ctx.context.ExecuteCommandList(&list, true);
-            assert!(timer.ensure_active(&ctx.context));
-            let slot = &mut timer.slots[timer.write_idx];
-            slot.motion_recorded = true;
-            ctx.context.End(&slot.motion_start);
-            ctx.context.ExecuteCommandList(&list, true);
-            ctx.context.End(&slot.motion_end);
-            timer.finish_frame_and_poll(&ctx.context);
-            ctx.context.Flush();
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while timer.last_timings.is_none() && std::time::Instant::now() < deadline {
-            timer.finish_frame_and_poll(&ctx.context);
-            std::thread::yield_now();
-        }
-        let ms = timer.last_timings.and_then(|sample| sample.motion_ms).expect("no valid GPU timestamps");
-        println!("FrameDiff 1920x1080 identical: {ms:.4} ms GPU ({})", ctx.caps.adapter_name);
-    }
-
-    #[test]
     fn fixed_2x_keeps_generated_timing_after_real_output() {
         let Ok(ctx) = D3d11Context::new(0) else { return };
         let pipeline = ComputePipeline::new_with_flow_scale(&ctx, 128, 128, 50).unwrap();

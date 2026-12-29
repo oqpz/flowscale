@@ -1406,8 +1406,11 @@ void main(uint3 tid : SV_DispatchThreadID)
             insideOutline = StaticOutline(uv, invFrame, incoherentField, -mvPx * Alpha, mvPx * (1.0f - Alpha), axial);
     }
 
-    // The same for a panel too large for those walks. What scrolls inside a frame moves coherently and stays in it.
-    [branch] if (panel > insideOutline && (diff > 0.015f && (incoherentField || min(HudPanel.SampleLevel(LinearClamp, uv - mvPx * Alpha * invFrame, 0), HudPanel.SampleLevel(LinearClamp, uv + mvPx * (1.0f - Alpha) * invFrame, 0)) < 1.0f)))
+    // The same for a panel too large for those walks, where the two warped samples disagree. What scrolls inside a
+    // frame moves coherently and stays in it.
+    [branch] if (panel > insideOutline && diff > 0.015f && (incoherentField
+        || HudPanel.SampleLevel(LinearClamp, uv - mvPx * Alpha * invFrame, 0) < 1.0f
+        || HudPanel.SampleLevel(LinearClamp, uv + mvPx * (1.0f - Alpha) * invFrame, 0) < 1.0f))
     {
         insideOutline = panel;
         layerFront = false;

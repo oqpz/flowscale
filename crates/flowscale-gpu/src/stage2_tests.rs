@@ -1671,3 +1671,99 @@ fn fast_wide_yaw_rescues_static_overlay_turn_and_keeps_unaligned_repeat() {
     assert_eq!(fast[0][3], 3.0, "an unaligned turn must keep the sharp source: {fast:?}");
     assert!(mid == current, "w=3 must repeat the current frame exactly at alpha 0.5");
 }
+
+/// One generated frame of grey `value(x, y, current)` from a uniform motion field with full confidence.
+/// `scroll` is the frame-wide scroll fit (model texel 1).
+fn grey_interp(ctx: &D3d11Context, (w, h): (u32, u32), value: impl Fn(u32, u32, bool) -> u32, mv: [f32; 2],
+    scroll: Option<[f32; 4]>, alpha: f32) -> Vec<i32> {
+    let frame = |current| {
+        let pixels: Vec<u32> = (0..w * h).map(|i| 0xff00_0000 | (value(i % w, i / w, current) * 0x0001_0101)).collect();
+        upload(ctx, w, h, &pixels)
+    };
+    let (prev, curr) = (frame(false), frame(true));
+    let pipe = ComputePipeline::new_with_flow_scale(ctx, w, h, 100).unwrap();
+    let (out, _, uav) = ctx.create_rw_texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    if let Some(scroll) = scroll {
+        pipe.dispatch_motion_est(ctx, &prev, &curr, w, h, 5).unwrap();
+        let model_tex: ID3D11Texture2D = unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
+        let mut model = [[0.0f32; 4]; GLOBAL_MODEL_TEXELS];
+        model[1] = scroll;
+        unsafe { ctx.context.UpdateSubresource(&model_tex, 0, None, model.as_ptr().cast(), size_of_val(&model) as u32, 0) };
+    }
+    let flow = vec![mv; (pipe.flow_width * pipe.flow_height) as usize];
+    let confidence = vec![1.0f32; flow.len()];
+    unsafe {
+        ctx.context.UpdateSubresource(&pipe.motion_tex, 0, None, flow.as_ptr().cast(), pipe.flow_width * 8, 0);
+        ctx.context.UpdateSubresource(&pipe.occlusion_tex, 0, None, confidence.as_ptr().cast(), pipe.flow_width * 4, 0);
+    }
+    pipe.dispatch_frame_interp_ex(ctx, &prev, &curr, &uav, w, h, alpha, 0.5).unwrap();
+    read::<u32>(ctx, &out).iter().map(|&p| (p & 255) as i32).collect()
+}
+
+/// The world moves 16 px and a bright glyph hides one warp tap: the pixel takes the other tap, and the
+/// layer separation after that must not mix the glyph back in.
+#[test]
+fn a_rejected_hud_tap_stays_rejected() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (128u32, 64u32);
+    // Eight-pixel bands around x = 64: (left tap, the pixel itself, right tap) as (previous, current) greys.
+    for (name, bands) in [
+        ("glyph on the previous tap", [(252, 247), (179, 26), (38, 38)]),
+        ("glyph on the current tap", [(38, 38), (26, 179), (247, 252)]),
+    ] {
+        let value = |x: u32, _: u32, current: bool| {
+            let (prev, curr) = if (52..76).contains(&x) { bands[(x as usize - 52) / 8] } else { (38, 38) };
+            if current { curr } else { prev }
+        };
+        let out = grey_interp(&ctx, (w, h), value, [16.0, 0.0], None, 0.5);
+        for x in 62..66 {
+            let got = out[(32 * w + x) as usize];
+            assert!((got - 38).abs() <= 2, "{name}: column {x} is {got}, the clear tap shows 38");
+        }
+    }
+}
+
+/// A warp tap beyond the frame reads the border pixel. Whatever is there, the pixel follows the visible tap.
+#[test]
+fn an_off_screen_tap_does_not_change_the_pixel() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (128u32, 96u32);
+    for (mv, vertical) in [([16.0, 0.0], false), ([0.0, 16.0], true)] {
+        for alpha in [0.25f32, 0.5, 0.75] {
+            for border in [26u32, 153, 255] {
+                let last = if vertical { h - 1 } else { w - 1 };
+                // The picture enters at the near border (only Curr has it) and leaves at the far one (only Prev).
+                let value = |x: u32, y: u32, current: bool| {
+                    let at = if vertical { y } else { x };
+                    if at == if current { last } else { 0 } { border } else if current { 26 } else { 153 }
+                };
+                let out = grey_interp(&ctx, (w, h), value, mv, None, alpha);
+                let at = |a: u32| if vertical { out[(a * w + w / 2) as usize] } else { out[(h / 2 * w + a) as usize] };
+                for a in 1..(16.0 * alpha) as u32 {
+                    let got = at(a);
+                    assert!((got - 26).abs() <= 2, "alpha {alpha}, border {border}, {a} px from the near edge: {got}, the visible tap shows 26");
+                }
+                for a in 1..(16.0 * (1.0 - alpha)) as u32 {
+                    let got = at(last - a);
+                    assert!((got - 153).abs() <= 2, "alpha {alpha}, border {border}, {a} px from the far edge: {got}, the visible tap shows 153");
+                }
+            }
+        }
+    }
+}
+
+/// A list row comes out from under a fixed header: one tap lands on the header. The row shows whether the
+/// motion search found the exact scroll or the scroll fit corrected it.
+#[test]
+fn a_row_leaving_the_header_uses_the_list_side() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (128u32, 128u32);
+    let row = |x: u32, line: u32| 38 + ((line * 7 + x * 3) % 32) * 115 / 31;
+    let value = |x: u32, y: u32, current: bool| if y < 48 { 230 } else { row(x, if current { y - 24 } else { y }) };
+    for found in [23.5f32, 24.0] {
+        let out = grey_interp(&ctx, (w, h), value, [0.0, found], Some([1.4, 0.0, 24.0, 1.4]), 0.5);
+        let wrong = (16..112).filter(|&x| (out[(56 * w + x) as usize] - row(x, 56 - 12) as i32).abs() > 8).count();
+        eprintln!("scroll search found {found} px: {wrong} of 96 row pixels wrong");
+        assert!(wrong <= 2, "scroll search found {found} px: {wrong} of 96 row pixels under the header are wrong");
+    }
+}

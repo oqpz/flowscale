@@ -869,20 +869,20 @@ void main(uint3 tid : SV_DispatchThreadID)
             diff = length(prevSample.rgb - currSample.rgb);
             supportError = 0.0f;
             occConf = 1.0f;
-            // A list tap on still chrome (the row enters or leaves under a bar): use the list side only.
-            [branch] if (bodyLock)
-            {
-                bool pStill = PairError(uvPrev, uvPrev, invFrame) < 0.04f;
-                bool qStill = PairError(uvCurr, uvCurr, invFrame) < 0.04f;
-                // The copied tap must itself be on screen (a clamped tap is not the list).
-                bool qOn = all(uvCurr >= 0.0f) && all(uvCurr <= 1.0f);
-                bool pOn = all(uvPrev >= 0.0f) && all(uvPrev <= 1.0f);
-                if (pStill && !qStill && qOn) { prevSample = currSample; diff = 0.0f; }
-                else if (qStill && !pStill && pOn) { currSample = prevSample; diff = 0.0f; }
-            }
         }
         else if (min(movingErr, stillErr) >= 0.04f && oneSided && !bodyLock)
             layerTap = gone < came ? 1 : 0;
+        // A list tap on still chrome (the row enters or leaves under a bar): use the list side only.
+        [branch] if (bodyLock)
+        {
+            bool pStill = PairError(uvPrev, uvPrev, invFrame) < 0.04f;
+            bool qStill = PairError(uvCurr, uvCurr, invFrame) < 0.04f;
+            // The copied tap must itself be on screen (a clamped tap is not the list).
+            bool qOn = all(uvCurr >= 0.0f) && all(uvCurr <= 1.0f);
+            bool pOn = all(uvPrev >= 0.0f) && all(uvPrev <= 1.0f);
+            if (pStill && !qStill && qOn) { prevSample = currSample; diff = 0.0f; }
+            else if (qStill && !pStill && pOn) { currSample = prevSample; diff = 0.0f; }
+        }
     }
     if (layerTap >= 0)
     {
@@ -989,6 +989,13 @@ void main(uint3 tid : SV_DispatchThreadID)
     float badPhoto = smoothstep(0.06f, 0.22f, warpResidual);
     float badFlow = (1.0f - occConf) * smoothstep(0.045f, 0.16f, warpResidual);
     float bad = max(badPhoto, badFlow);
+    // An off-screen tap is no evidence against the visible one, as long as the motion there agrees.
+    [branch] if (prevValid + currValid == 1.0f)
+    {
+        float2 seen = prevValid > 0.0f ? uvPrev : uvCurr;
+        float2 change = MotionVectors.Load(int3(int2(seen * float2(flowSize)), 0)) - mvPx;
+        if (dot(change, change) <= 4.0f) bad = 0.0f;
+    }
     float4 unwarped = lerp(linearPrev, linearCurr, Alpha);
     // Translucent HUD pixels show moving scenery through the overlay: the crossfade keeps it on the
     // midpoint in time (Curr showed it a half frame late: 18.6 vs 22.3 dB on fg_quality hud_panel).
@@ -1170,7 +1177,7 @@ void main(uint3 tid : SV_DispatchThreadID)
     {
         // Estimate the common screen-space layer from paired samples at each warp tap.
         // Transport only the endpoint's deviation from that layer across a stationary edge.
-        [branch] if (mvLen2 > 0.25f && prevValid * currValid > 0.0f)
+        [branch] if (mvLen2 > 0.25f && prevValid * currValid > 0.0f && !hudTapBlocked)
         {
             float3 prevOther = CurrFrame.SampleLevel(LinearClamp, uvPrev, 0).rgb;
             float3 currOther = PrevFrame.SampleLevel(LinearClamp, uvCurr, 0).rgb;

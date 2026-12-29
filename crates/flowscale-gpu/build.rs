@@ -23,6 +23,7 @@ const SHADERS: &[&str] = &[
     "wide_yaw.hlsl",
     "outline_classify.hlsl",
     "outline_reach.hlsl",
+    "hud_panel.hlsl",
     "frame_interp.hlsl",
     "frame_diff.hlsl",
     "overlay_blend.hlsl",
@@ -110,6 +111,9 @@ fn main() {
         if stem == "frame_interp" {
             entries.push(("frame_interp_fallback", "main", &[("OUTLINE_AXIAL_FALLBACK", "1")]));
             entries.push(("frame_interp_project_flow", "project_flow", NONE));
+        }
+        if stem == "hud_panel" {
+            entries.push(("hud_panel_outline", "hud_outline", NONE));
         }
         if stem == "motion_est" {
             entries.push(("motion_est_full_low", "full_low", NONE));

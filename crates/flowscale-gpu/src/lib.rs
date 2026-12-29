@@ -50,7 +50,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_FORMAT,
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIAdapter3, IDXGIDevice3, IDXGIFactory1,
@@ -132,6 +132,8 @@ pub const MOTION_LUMA_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mo
 pub const MOTION_SMOOTH_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/motion_smooth.cso"));
 const OUTLINE_CLASSIFY_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/outline_classify.cso"));
 const OUTLINE_REACH_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/outline_reach.cso"));
+const HUD_PANEL_OUTLINE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hud_panel_outline.cso"));
+const HUD_PANEL_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hud_panel.cso"));
 pub const FRAME_INTERP_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/frame_interp.cso"));
 const FRAME_INTERP_FALLBACK_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/frame_interp_fallback.cso"));
 const FRAME_INTERP_PROJECT_FLOW_DXBC: &[u8] =
@@ -1964,6 +1966,12 @@ struct InterpParams {
 const _: () = assert!(size_of::<InterpParams>() == 32 && std::mem::offset_of!(InterpParams, use_outline_mask) == 20);
 const _: () = assert!(std::mem::offset_of!(InterpParams, smooth_fast_turns) == 24);
 
+/// Cells of the hud_panel.hlsl grid: `Rows` in the shader, and as many columns as keep them square.
+const HUD_PANEL_ROWS: u32 = 135;
+fn hud_panel_cells(width: u32, height: u32) -> u32 {
+    (width * HUD_PANEL_ROWS).div_ceil(height.max(1))
+}
+
 fn outline_input_matches(srv: &ID3D11ShaderResourceView, size: [u32; 2]) -> bool {
     let mut view = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
     unsafe { srv.GetDesc(&mut view) };
@@ -2242,6 +2250,14 @@ pub struct ComputePipeline {
     outline_flags_uav: ID3D11UnorderedAccessView,
     outline_mask_srv: ID3D11ShaderResourceView,
     outline_mask_uav: ID3D11UnorderedAccessView,
+    /// See-through HUD panels, learned over the last pairs (hud_panel.hlsl).
+    cs_hud_panel_outline: ID3D11ComputeShader,
+    cs_hud_panel: ID3D11ComputeShader,
+    hud_outlasted_uav: ID3D11UnorderedAccessView,
+    hud_outline_srv: ID3D11ShaderResourceView,
+    hud_outline_uav: ID3D11UnorderedAccessView,
+    hud_panel_srv: ID3D11ShaderResourceView,
+    hud_panel_uav: ID3D11UnorderedAccessView,
     /// Bumped per motion pass; with the input SRVs it keys the cached outline mask.
     motion_pair_generation: std::sync::atomic::AtomicU64,
     outline_cache: Mutex<Option<OutlineCacheKey>>,
@@ -2478,6 +2494,14 @@ impl ComputePipeline {
         let tiles_y = (height.min(4096) + 2).div_ceil(16);
         let (_, outline_flags_srv, outline_flags_uav) = ctx.create_rw_texture(tiles_x * 32, tiles_y, DXGI_FORMAT_R32G32_UINT)?;
         let (_, outline_mask_srv, outline_mask_uav) = ctx.create_rw_texture(tiles_x * 32, tiles_y, DXGI_FORMAT_R32G32B32A32_UINT)?;
+        let (_, _, hud_outlasted_uav) = ctx.create_rw_texture(width.div_ceil(2), height.div_ceil(2), DXGI_FORMAT_R32_UINT)?;
+        let panel_cells = hud_panel_cells(width, height);
+        let (_, hud_outline_srv, hud_outline_uav) = ctx.create_rw_texture(panel_cells, HUD_PANEL_ROWS, DXGI_FORMAT_R8_UNORM)?;
+        let (_, hud_panel_srv, hud_panel_uav) = ctx.create_rw_texture(panel_cells, HUD_PANEL_ROWS, DXGI_FORMAT_R8_UNORM)?;
+        unsafe {
+            ctx.context.ClearUnorderedAccessViewUint(&hud_outlasted_uav, &[0; 4]);
+            ctx.context.ClearUnorderedAccessViewFloat(&hud_panel_uav, &[0.0; 4]);
+        }
 
         Ok(Self {
             cs_nearest: ctx.create_compute_shader(NEAREST_DXBC)?,
@@ -2511,6 +2535,13 @@ impl ComputePipeline {
             outline_flags_uav,
             outline_mask_srv,
             outline_mask_uav,
+            cs_hud_panel_outline: ctx.create_compute_shader(HUD_PANEL_OUTLINE_DXBC)?,
+            cs_hud_panel: ctx.create_compute_shader(HUD_PANEL_DXBC)?,
+            hud_outlasted_uav,
+            hud_outline_srv,
+            hud_outline_uav,
+            hud_panel_srv,
+            hud_panel_uav,
             motion_pair_generation: std::sync::atomic::AtomicU64::new(0),
             outline_cache: Mutex::new(None),
             projected_flow,
@@ -3097,6 +3128,9 @@ impl ComputePipeline {
                 ctx.context.CSSetUnorderedAccessViews(0, 2, Some(null_uavs.as_ptr()), None);
             }
         }
+        if [w, h] == self.outline_frame_size {
+            self.find_hud_panels(ctx, prev_srv, curr_srv, &fine_params)?;
+        }
         *history = Some(MotionHistory {
             frame: curr_srv.clone(),
             size: [w, h],
@@ -3107,6 +3141,38 @@ impl ComputePipeline {
         {
             let ring = self.timer_ring.lock().unwrap();
             if ring.slots[ring.write_idx].active { unsafe { ctx.context.End(&ring.slots[ring.write_idx].motion_end) }; }
+        }
+        Ok(())
+    }
+
+    /// Learns from this pair where see-through HUD panels are (see hud_panel.hlsl). Once per pair: it counts.
+    fn find_hud_panels(
+        &self,
+        ctx: &D3d11Context,
+        prev_srv: &ID3D11ShaderResourceView,
+        curr_srv: &ID3D11ShaderResourceView,
+        params: &MotionParams,
+    ) -> Result<(), GpuError> {
+        let [w, h] = params.frame_size;
+        let params = MotionParams { flow_size: [self.flow_width, self.flow_height], ..*params };
+        ctx.update_constant_buffer(&self.motion_cb, &params)?;
+        unsafe {
+            ctx.context.ClearUnorderedAccessViewFloat(&self.hud_outline_uav, &[0.0; 4]);
+            ctx.context.CSSetShader(&self.cs_hud_panel_outline, None);
+            ctx.context.CSSetConstantBuffers(0, Some(&[Some(self.motion_cb.clone())]));
+            ctx.context.CSSetShaderResources(0, Some(&[Some(prev_srv.clone()), Some(curr_srv.clone()), Some(self.motion_srv.clone())]));
+            let uavs = [Some(self.hud_outlasted_uav.clone()), Some(self.hud_outline_uav.clone())];
+            ctx.context.CSSetUnorderedAccessViews(0, 2, Some(uavs.as_ptr()), None);
+            ctx.context.Dispatch(w.div_ceil(16), h.div_ceil(16), 1);
+
+            ctx.context.CSSetShader(&self.cs_hud_panel, None);
+            let uavs = [None, Some(self.hud_panel_uav.clone())];
+            ctx.context.CSSetUnorderedAccessViews(0, 2, Some(uavs.as_ptr()), None);
+            ctx.context.CSSetShaderResources(3, Some(&[Some(self.hud_outline_srv.clone())]));
+            self.dispatch_fg(ctx, hud_panel_cells(w, h).div_ceil(8), HUD_PANEL_ROWS.div_ceil(8));
+            ctx.context.CSSetShaderResources(0, Some(&[None, None, None, None]));
+            let null_uavs = [None, None];
+            ctx.context.CSSetUnorderedAccessViews(0, 2, Some(null_uavs.as_ptr()), None);
         }
         Ok(())
     }
@@ -3325,13 +3391,14 @@ impl ComputePipeline {
             ctx.context.CSSetShaderResources(5, Some(&[
                 Some(self.global_motion.model_srv.clone()),
                 use_outline_mask.then(|| self.outline_mask_srv.clone()),
+                ([w, h] == self.outline_frame_size).then(|| self.hud_panel_srv.clone()),
             ]));
             ctx.context
                 .CSSetUnorderedAccessViews(0, 1, Some(&Some(out_uav.clone())), None);
             self.dispatch_fg(ctx, w.div_ceil(8), h.div_ceil(8));
 
             ctx.context
-                .CSSetShaderResources(0, Some(&[None, None, None, None, None, None, None]));
+                .CSSetShaderResources(0, Some(&[None, None, None, None, None, None, None, None]));
             ctx.context
                 .CSSetUnorderedAccessViews(0, 1, Some(&None), None);
         }
@@ -3566,6 +3633,8 @@ mod tests {
             ("motion_coherence", MOTION_COHERENCE_DXBC),
             ("outline_classify", OUTLINE_CLASSIFY_DXBC),
             ("outline_reach", OUTLINE_REACH_DXBC),
+            ("hud_panel_outline", HUD_PANEL_OUTLINE_DXBC),
+            ("hud_panel", HUD_PANEL_DXBC),
             ("frame_interp", FRAME_INTERP_DXBC),
             ("frame_interp_fallback", FRAME_INTERP_FALLBACK_DXBC),
             ("frame_interp_project_flow", FRAME_INTERP_PROJECT_FLOW_DXBC),

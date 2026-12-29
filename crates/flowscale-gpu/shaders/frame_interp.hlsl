@@ -16,6 +16,7 @@ Texture2D<float> OcclusionMask : register(t3);
 Texture2D<uint> ProjectedFlow : register(t4);
 Texture2D<float4> GlobalModel : register(t5); // texel 0 stores camera, texel 1 scroll, texel 5.w the w=3 fit ratio
 Texture2D<uint4> OutlineMask : register(t6); // StaticOutline's axial walks, exact (outline_classify/reach)
+Texture2D<float> HudPanel : register(t7); // 1 inside a see-through HUD panel (hud_panel)
 RWTexture2D<uint> Projection : register(u1);
 RWTexture2D<float4> OutputFrame : register(u0);
 SamplerState LinearClamp : register(s0);
@@ -528,6 +529,7 @@ void main(uint3 tid : SV_DispatchThreadID)
     float2 uv = (float2(tid.xy) + 0.5f) / float2(FrameSize);
     uint2 projectedSize;
     ProjectedFlow.GetDimensions(projectedSize.x, projectedSize.y);
+    float panel = UiThreshold > 0.0f ? HudPanel.SampleLevel(LinearClamp, uv, 0) : 0.0f;
     [branch] if (camera.w == 3.0f && projectedSize.x > 0)
     {
         float4 world;
@@ -538,9 +540,11 @@ void main(uint3 tid : SV_DispatchThreadID)
                 float4 before = PrevFrame.Load(int3(tid.xy, 0)), after = CurrFrame.Load(int3(tid.xy, 0));
                 float still = length(before.rgb - after.rgb);
                 float gate = min(UiThreshold * 0.45f, 0.22f);
+                float hold = panel;
                 [branch] if (still < gate)
-                    world = lerp(world, lerp(before, after, Alpha), StationaryHudMask(uv, 1.0f / float2(FrameSize),
+                    hold = max(hold, StationaryHudMask(uv, 1.0f / float2(FrameSize),
                         before.rgb, after.rgb, still, length(world.rgb - before.rgb), gate, false, true));
+                world = lerp(world, lerp(before, after, Alpha), hold);
             }
             OutputFrame[tid.xy] = world;
             return;
@@ -1400,6 +1404,13 @@ void main(uint3 tid : SV_DispatchThreadID)
 #endif
         [branch] if (axial != 0.0f)
             insideOutline = StaticOutline(uv, invFrame, incoherentField, -mvPx * Alpha, mvPx * (1.0f - Alpha), axial);
+    }
+
+    // The same for a panel too large for those walks. What scrolls inside a frame moves coherently and stays in it.
+    [branch] if (panel > insideOutline && (diff > 0.015f && (incoherentField || min(HudPanel.SampleLevel(LinearClamp, uv - mvPx * Alpha * invFrame, 0), HudPanel.SampleLevel(LinearClamp, uv + mvPx * (1.0f - Alpha) * invFrame, 0)) < 1.0f)))
+    {
+        insideOutline = panel;
+        layerFront = false;
     }
 
     canResolveSilhouette = canResolveSilhouette && !foregroundRecovered && insideOutline == 0.0f;

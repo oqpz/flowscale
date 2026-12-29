@@ -428,6 +428,8 @@ pub struct InterpolationScheduler {
     real_timestamp_tolerance: f64,
     accumulator: f64,
     passthrough: bool,
+    /// The latest anchored pair was below the base rate threshold.
+    slow_pair: bool,
 }
 
 impl InterpolationScheduler {
@@ -443,6 +445,7 @@ impl InterpolationScheduler {
             real_timestamp_tolerance: real_timestamp_tolerance.max(0.0),
             accumulator: 0.0,
             passthrough: false,
+            slow_pair: false,
         }
     }
 
@@ -512,16 +515,19 @@ impl InterpolationScheduler {
     /// next_deadline`; leading slots at or before `t_prev` are skipped). When no slot falls in the
     /// pair, the real frame is shown at the first slot so the pair is never dropped. Other modes,
     /// passthrough and invalid input fall back to `plan_interval(t_curr - t_prev)` at `next_deadline`.
+    /// So does a second pair in a row below the base rate threshold; a single one is only a pause.
     pub fn plan_anchored(&mut self, t_prev: f64, t_curr: f64, next_deadline: f64, latency: f64) -> (Vec<ScheduledStep>, f64) {
         let dt = t_curr - t_prev;
         let target_fps = match self.mode {
             InterpolationMode::Adaptive { target_fps } => target_fps,
             InterpolationMode::Fixed { .. } => return (self.plan_interval(dt), next_deadline),
         };
+        let slow = 1.0 / dt < self.base_framerate_threshold;
+        let was_slow = std::mem::replace(&mut self.slow_pair, slow);
         if self.passthrough
             || !(dt.is_finite() && dt > 0.0 && next_deadline.is_finite() && latency.is_finite())
             || !target_fps.is_finite()
-            || 1.0 / dt < self.base_framerate_threshold
+            || slow && was_slow
             || target_fps <= 1.005 / dt
         {
             return (self.plan_interval(dt), next_deadline);
@@ -648,6 +654,8 @@ pub struct OutputTimeline {
     latency: Option<f64>,
     /// Latency removed by forward clock jumps and not given back yet.
     jump_taken: f64,
+    /// Pairs in a row that ran dry and showed only their end.
+    cut_pairs: u8,
 }
 
 /// How a source's first output is pinned to the output grid.
@@ -678,6 +686,7 @@ impl OutputTimeline {
         self.last_source = None;
         self.latency = None;
         self.jump_taken = 0.0;
+        self.cut_pairs = 0;
     }
 
     pub fn record_submission(&mut self, submitted_at: f64) {
@@ -727,13 +736,18 @@ impl OutputTimeline {
     /// Adaptive pair setup on the visual clock (`visual time = deadline - latency`). Returns step 0's
     /// slot and the latency for `plan_anchored`. When step 0 would not be GPU-ready (`ready`) 0.5 ms
     /// before its slot, latency rises and the grid shifts by the same shortfall: one longer display
-    /// interval, no visual jump. An expired grid (stall) reseeds at `ready` without raising latency.
+    /// interval, no visual jump. An expired grid (stall) reseeds at `ready` without raising latency: only the
+    /// end of that pair is shown. Three such pairs in a row mean a slower source, which needs more latency;
+    /// with the old one every further pair would run dry too.
     /// The grid itself only moves when step 0 is admitted (`schedule_locked` with `Step0Anchor::Planned`).
     pub fn anchor_pair(&mut self, t_prev: f64, now: f64, ready: f64, out_dt: f64, source_dt: f64, cap_age: f64) -> (f64, f64) {
         let live = self.last_phase.filter(|last| last + 2.0 * out_dt > now);
+        let cut = live.is_none() && self.latency.is_some_and(|lat| ready + 0.0005 - lat > t_prev + out_dt);
+        self.cut_pairs = if cut { self.cut_pairs.saturating_add(1) } else { 0 };
         // Source time step 0 shows if the grid and latency stay as they are.
         let vis0 = match (self.latency, live) {
             (Some(lat), Some(last)) => last + out_dt - lat,
+            (Some(_), None) if self.cut_pairs >= 3 => t_prev + out_dt,
             (Some(lat), None) => ready + 0.0005 - lat,
             (None, _) => t_prev,
         };
@@ -1884,6 +1898,8 @@ mod tests {
         latency: Vec<(usize, f64)>,
         /// Longest wait of a finished picture whose display skipped a slot.
         held: f64,
+        /// Display times after the warm-up.
+        flips: Vec<f64>,
     }
 
     /// Deterministic uniform noise in [-1, 1].
@@ -1981,7 +1997,7 @@ mod tests {
         let kept: Vec<(f64, f64)> = outputs.into_iter().filter(|(flip, _)| *flip >= warm).collect();
         let flips: Vec<f64> = kept.iter().map(|o| o.0).collect();
         let vis: Vec<f64> = kept.iter().map(|o| o.1).collect();
-        WobbleRun { vis_saw_p90: saw_p90(&vis), disp_saw_p90: saw_p90(&flips), drops, alphas, latency, held }
+        WobbleRun { vis_saw_p90: saw_p90(&vis), disp_saw_p90: saw_p90(&flips), drops, alphas, latency, held, flips }
     }
 
     fn report(name: &str, run: &WobbleRun) {
@@ -2019,6 +2035,44 @@ mod tests {
         let run = simulate(TO_144, &jittered(&contents, 0.0));
         report("64->144 resyncing", &run);
         assert!(run.held < 0.001, "a slot was skipped although the picture was ready {:.1} ms early", run.held * 1e3);
+    }
+
+    #[test]
+    fn a_slower_source_gets_the_full_output_rate_back() {
+        for (from, to) in [(64.0, 30.0), (64.0, 20.0), (144.0, 45.0), (144.0, 30.0)] {
+            let mut contents = uniform(from, (3.0 * from) as usize);
+            let start = contents[contents.len() - 1];
+            contents.extend((1..=(3.0 * to) as usize).map(|k| start + k as f64 / to));
+            let run = simulate(TO_144, &jittered(&contents, 0.0));
+            let end = run.flips[run.flips.len() - 1];
+            let shown = run.flips.iter().filter(|flip| **flip > end - 1.0).count();
+            println!("{from}->{to} FPS: {shown} pictures in the last second");
+            assert!(shown >= 142, "{from}->{to} FPS: only {shown} pictures in the last second");
+        }
+    }
+
+    #[test]
+    fn two_pauses_in_a_row_do_not_add_delay() {
+        let mut contents = uniform(64.0, 300);
+        for gap in [0.04, 0.06].into_iter().chain([1.0 / 64.0; 200]) {
+            contents.push(contents[contents.len() - 1] + gap);
+        }
+        let run = simulate(TO_144, &jittered(&contents, 0.0));
+        let lat_at = |k: usize| run.latency.iter().find(|(i, _)| *i >= k).unwrap().1;
+        assert!(lat_at(330) < lat_at(299) + 0.004, "{:.1} -> {:.1} ms", lat_at(299) * 1e3, lat_at(330) * 1e3);
+    }
+
+    #[test]
+    fn one_long_pair_is_a_pause_not_a_low_frame_rate() {
+        let mut sched = InterpolationScheduler::new(TO_144, 10.0, 0.005);
+        // 125 ms is below the 10 FPS threshold; 20 ms of delay shows the end of the pair.
+        let (steps, _) = sched.plan_anchored(1.0, 1.125, 1.1255, 0.02);
+        assert!(steps.len() >= 2 && steps[0].alpha > 0.8, "{steps:?}");
+        for k in 1..4 {
+            let t = 1.0 + 0.125 * f64::from(k);
+            let (steps, _) = sched.plan_anchored(t, t + 0.125, t + 0.1255, 0.02);
+            assert!(steps.len() == 1 && !steps[0].is_interpolated, "a lasting 8 FPS stays real: {steps:?}");
+        }
     }
 
     #[test]

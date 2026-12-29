@@ -562,6 +562,8 @@ pub struct DxgiDuplicationCapture {
     probe_reference: Option<ID3D11Texture2D>,
     frame_diff: Option<FrameDiff>,
     diff_pending: bool,
+    /// When the sampled rows last changed from one picture to the next.
+    probe_moved: Option<Instant>,
     pending_probe: Option<(CapturedFrame, DXGI_OUTDUPL_FRAME_INFO)>,
     /// Cursor hotspot (output pixels) while showing, from the OS each frame: DXGI reports the pointer
     /// only when the mouse moves, but software/animated cursors are composited into the desktop image
@@ -611,6 +613,7 @@ impl DxgiDuplicationCapture {
             probe_reference: None,
             frame_diff: None,
             diff_pending: false,
+            probe_moved: None,
             pending_probe: None,
             pointer: None,
             output_origin: None,
@@ -642,6 +645,7 @@ impl DxgiDuplicationCapture {
     fn reset_probe(&mut self) {
         self.probe_prev.clear();
         self.probe_reference = None;
+        self.probe_moved = None;
         self.pending_probe = None;
         self.diff_pending = false;
     }
@@ -701,12 +705,17 @@ impl DxgiDuplicationCapture {
             let sampled = (0..rows)
                 .map(|i| unsafe { std::slice::from_raw_parts(data.add(i * pitch), row_bytes) });
             let (height, skip) = (frame.height, self.probe_skip);
+            let first = self.probe_prev.is_empty();
             let changed = probe_rows_changed(&mut self.probe_prev, sampled, row_bytes, |i| {
                 let y = (2 * i as u32 + 1) * height / (2 * rows as u32);
                 skip.filter(|&(_, _, y0, y1)| (y0..y1).contains(&y)).map(|(x0, x1, _, _)| x0 as usize * 4..x1 as usize * 4)
             });
             unsafe { self.context.Unmap(probe, 0) };
-            if changed { return Ok(true); }
+            if changed {
+                self.probe_moved = (!first).then(Instant::now);
+                return Ok(true);
+            }
+            if self.probe_moved.is_some_and(|at| at.elapsed() < MOVING_PICTURE) { return Ok(false); }
             let Some(reference) = &self.probe_reference else { return Ok(true) };
             let error = |e: flowscale_gpu::GpuError| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string());
             if self.frame_diff.is_none() {
@@ -923,6 +932,10 @@ const PROBE_ROWS: u32 = 32;
 
 /// Bound each acquire call while waiting for a probe behind FG/upscale work on the shared context.
 const PROBE_READBACK_BUDGET: Duration = Duration::from_millis(12);
+/// A frame whose sampled rows are unchanged this soon after a change is an extra desktop update between two
+/// game frames: comparing it in full would delay the next real frame, or show an overlay's update as one.
+/// A game presents again at once, so its next frame brings a small change made meanwhile.
+const MOVING_PICTURE: Duration = Duration::from_millis(50);
 
 fn poll_probe_readback(deadline: Instant, mut read: impl FnMut() -> WinResult<bool>) -> WinResult<Option<bool>> {
     loop {
@@ -2541,6 +2554,19 @@ mod tests {
         assert_ne!(tex, reference);
         assert!(!probe_pixels(&mut c, tex, Some((900, 20))).is_duplicate);
         assert_eq!(c.alloc_probe_texture(1920, 1080).unwrap(), reference);
+    }
+
+    #[test]
+    fn dxgi_probe_leaves_small_changes_to_the_next_frame_while_the_picture_moves() {
+        let Some(mut c) = probe_capture() else { eprintln!("requires D3D11 hardware and an output"); return };
+        // Row 16 is sampled, row 20 is not.
+        for (pixel, duplicate) in [(None, false), (Some((900, 16)), false), (None, false), (Some((900, 20)), true)] {
+            let tex = c.alloc_probe_texture(1920, 1080).unwrap();
+            assert_eq!(probe_pixels(&mut c, tex, pixel).is_duplicate, duplicate, "{pixel:?}");
+        }
+        thread::sleep(MOVING_PICTURE);
+        let tex = c.alloc_probe_texture(1920, 1080).unwrap();
+        assert!(!probe_pixels(&mut c, tex, Some((900, 20))).is_duplicate, "lost after the motion stopped");
     }
 
     #[test]

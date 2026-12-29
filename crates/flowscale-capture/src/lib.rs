@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use flowscale_abi::CaptureApi;
+use flowscale_gpu::FrameDiff;
 use windows::core::{IInspectable, Interface, Result as WinResult};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
@@ -315,11 +316,17 @@ impl FrameRingQueue {
 
     /// Returns a reusable texture from the free pool if available.
     pub fn take_free_texture(&self) -> Option<ID3D11Texture2D> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .free_pool
-            .pop_front()
+        self.take_free_texture_except(None)
+    }
+
+    fn take_free_texture_except(&self, reference: Option<&ID3D11Texture2D>) -> Option<ID3D11Texture2D> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Leave the last accepted copy in the pool until a newer frame replaces it.
+        if reference.is_some() && guard.free_pool.front() == reference {
+            guard.free_pool.remove(1)
+        } else {
+            guard.free_pool.pop_front()
+        }
     }
 
     /// Returns a consumed texture back to the free pool (up to `capacity`).
@@ -480,17 +487,17 @@ fn alloc_bgra_copy_texture(
     width: u32,
     height: u32,
 ) -> Result<ID3D11Texture2D, CaptureError> {
-    alloc_capture_copy_texture(device, queue, width, height, DXGI_FORMAT_B8G8R8A8_UNORM)
+    alloc_capture_copy_texture(device, queue.take_free_texture(), width, height, DXGI_FORMAT_B8G8R8A8_UNORM)
 }
 
 fn alloc_capture_copy_texture(
     device: &ID3D11Device,
-    queue: &FrameRingQueue,
+    free: Option<ID3D11Texture2D>,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
 ) -> Result<ID3D11Texture2D, CaptureError> {
-    if let Some(tex) = queue.take_free_texture() {
+    if let Some(tex) = free {
         let desc = texture_desc(&tex);
         if desc.Width == width && desc.Height == height && desc.Format == format {
             return Ok(tex);
@@ -550,7 +557,11 @@ pub struct DxgiDuplicationCapture {
     accumulated_frames: AtomicU64,
     /// Staging copy of sampled rows plus the previous frame's rows, to drop pixel-identical frames.
     probe: Option<ID3D11Texture2D>,
+    probe_size: (u32, u32),
     probe_prev: Vec<u8>,
+    probe_reference: Option<ID3D11Texture2D>,
+    frame_diff: Option<FrameDiff>,
+    diff_pending: bool,
     pending_probe: Option<(CapturedFrame, DXGI_OUTDUPL_FRAME_INFO)>,
     /// Cursor hotspot (output pixels) while showing, from the OS each frame: DXGI reports the pointer
     /// only when the mouse moves, but software/animated cursors are composited into the desktop image
@@ -595,7 +606,11 @@ impl DxgiDuplicationCapture {
             last_timestamp_qpc: AtomicI64::new(0),
             accumulated_frames: AtomicU64::new(0),
             probe: None,
+            probe_size: (0, 0),
             probe_prev: Vec::new(),
+            probe_reference: None,
+            frame_diff: None,
+            diff_pending: false,
             pending_probe: None,
             pointer: None,
             output_origin: None,
@@ -619,15 +634,27 @@ impl DxgiDuplicationCapture {
         })
     }
 
+    fn alloc_probe_texture(&self, width: u32, height: u32) -> Result<ID3D11Texture2D, CaptureError> {
+        let free = self.queue.take_free_texture_except(self.probe_reference.as_ref());
+        alloc_capture_copy_texture(&self.device, free, width, height, DXGI_FORMAT_B8G8R8A8_UNORM)
+    }
+
+    fn reset_probe(&mut self) {
+        self.probe_prev.clear();
+        self.probe_reference = None;
+        self.pending_probe = None;
+        self.diff_pending = false;
+    }
+
     fn queue_probe(&mut self, frame: CapturedFrame, info: DXGI_OUTDUPL_FRAME_INFO) -> Result<(), CaptureError> {
         let tex = frame.texture.as_ref().expect("probe needs a capture texture");
         let (width, height) = (frame.width, frame.height);
         let rows = PROBE_ROWS.min(height);
-        let reusable = self.probe.as_ref().is_some_and(|p| {
-            let d = texture_desc(p);
-            d.Width == width && d.Height == rows
-        });
-        if !reusable {
+        if self.last_mouse_update_time != 0 && !self.cursor_embedded {
+            self.probe_skip = None;
+        }
+        if self.probe_size != (width, height) {
+            self.reset_probe();
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: width,
                 Height: rows,
@@ -643,7 +670,7 @@ impl DxgiDuplicationCapture {
             unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut probe)) }
                 .map_err(|e| CaptureError::DeviceError(e.to_string()))?;
             self.probe = probe;
-            self.probe_prev.clear();
+            self.probe_size = (width, height);
         }
         let probe = self.probe.as_ref().expect("created probe texture");
         for i in 0..rows {
@@ -660,6 +687,9 @@ impl DxgiDuplicationCapture {
         let (frame, info) = self.pending_probe.as_ref().expect("pending pixel probe");
         let probe = self.probe.as_ref().expect("pending probe texture");
         let readback = poll_probe_readback(Instant::now() + PROBE_READBACK_BUDGET, || {
+            if self.diff_pending {
+                return self.frame_diff.as_ref().expect("pending frame diff").try_read(&self.context);
+            }
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             unsafe {
                 self.context.Map(probe, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped))?;
@@ -676,7 +706,16 @@ impl DxgiDuplicationCapture {
                 skip.filter(|&(_, _, y0, y1)| (y0..y1).contains(&y)).map(|(x0, x1, _, _)| x0 as usize * 4..x1 as usize * 4)
             });
             unsafe { self.context.Unmap(probe, 0) };
-            Ok(changed)
+            if changed { return Ok(true); }
+            let Some(reference) = &self.probe_reference else { return Ok(true) };
+            let error = |e: flowscale_gpu::GpuError| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string());
+            if self.frame_diff.is_none() {
+                self.frame_diff = Some(FrameDiff::new(&self.device).map_err(error)?);
+            }
+            let diff = self.frame_diff.as_ref().expect("created frame diff");
+            diff.queue(&self.context, frame.texture.as_ref().expect("probed capture texture"), reference, self.probe_size, skip).map_err(error)?;
+            self.diff_pending = true;
+            diff.try_read(&self.context)
         });
         if let Some(trace) = &mut self.probe_trace {
             let outcome = match &readback {
@@ -693,11 +732,13 @@ impl DxgiDuplicationCapture {
             return Ok(None);
         }
         let (mut frame, _) = self.pending_probe.take().expect("finished pixel probe");
+        self.diff_pending = false;
         if readback.map_err(|e| CaptureError::DeviceError(e.to_string()))? == Some(false) {
             self.queue.recycle_texture(frame.texture.take().expect("probed capture texture"));
             frame.is_duplicate = true;
             frame.probe_confirmed_duplicate = true;
         } else if let Some(tex) = &frame.texture {
+            self.probe_reference = Some(tex.clone());
             self.maybe_dump_frame(tex, frame.width, frame.height);
         }
         Ok(Some(frame))
@@ -994,6 +1035,7 @@ impl CaptureBackend for DxgiDuplicationCapture {
     }
 
     fn start(&mut self) -> Result<(), CaptureError> {
+        self.reset_probe();
         let duplication = self
             .create_duplication()
             .map_err(|e| CaptureError::DxgiInit(e.to_string()))?;
@@ -1006,8 +1048,6 @@ impl CaptureBackend for DxgiDuplicationCapture {
         self.discontinuity_pending = false;
         self.last_timestamp_qpc.store(0, Ordering::Relaxed);
         self.accumulated_frames.store(0, Ordering::Relaxed);
-        self.probe_prev.clear();
-        self.pending_probe = None;
         Ok(())
     }
 
@@ -1034,6 +1074,7 @@ impl CaptureBackend for DxgiDuplicationCapture {
                 match self.create_duplication() {
                     Ok(duplication) => {
                         self.ensure_upright(&duplication)?;
+                        self.reset_probe();
                         self.duplication = Some(duplication);
                         self.cursor_embedded = false;
                         self.last_mouse_update_time = 0;
@@ -1106,7 +1147,7 @@ impl CaptureBackend for DxgiDuplicationCapture {
                         true,
                     )));
                 }
-                let dst_tex = alloc_bgra_copy_texture(&self.device, &self.queue, width, height)?;
+                let dst_tex = self.alloc_probe_texture(width, height)?;
                 let src_box = D3D11_BOX {
                     left,
                     top,
@@ -1193,7 +1234,7 @@ impl CaptureBackend for DxgiDuplicationCapture {
     fn stop(&mut self) {
         self.duplication = None;
         self.started = false;
-        self.pending_probe = None;
+        self.reset_probe();
         self.discontinuity_pending = false;
         self.last_timestamp_qpc.store(0, Ordering::Relaxed);
         self.queue.clear();
@@ -1677,7 +1718,7 @@ impl CaptureBackend for WgcCapture {
                                             let height = src_box.bottom - src_box.top;
                                             let dst_tex = alloc_capture_copy_texture(
                                                 &device,
-                                                &queue_clone,
+                                                queue_clone.take_free_texture(),
                                                 width,
                                                 height,
                                                 copy_format,
@@ -2418,6 +2459,101 @@ impl Drop for GdiCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn probe_capture() -> Option<DxgiDuplicationCapture> {
+        let ctx = flowscale_gpu::D3d11Context::new(0).ok()?;
+        let output = unsafe { ctx.adapter.EnumOutputs(0) }.ok()?;
+        let mt: ID3D11Multithread = ctx.context.cast().unwrap();
+        assert!(unsafe { mt.GetMultithreadProtected() }.as_bool());
+        let region = CaptureRegion { left: 0, top: 0, width: 1920, height: 1080 };
+        Some(DxgiDuplicationCapture::new(ctx.device, ctx.context, output.cast().ok()?, region, 2).unwrap())
+    }
+
+    fn probe_pixels(capture: &mut DxgiDuplicationCapture, tex: ID3D11Texture2D, pixel: Option<(u32, u32)>) -> CapturedFrame {
+        let desc = texture_desc(&tex);
+        let (w, h) = (desc.Width, desc.Height);
+        let mut pixels = vec![0u32; (w * h) as usize];
+        if let Some((x, y)) = pixel { pixels[(y * w + x) as usize] = 1; }
+        unsafe { capture.context.UpdateSubresource(&tex, 0, None, pixels.as_ptr().cast(), w * 4, 0) };
+        let mut frame = CapturedFrame::metadata_only(w, h, 42, false);
+        frame.texture = Some(tex);
+        capture.queue_probe(frame, Default::default()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(frame) = capture.finish_probe().unwrap() {
+                assert_eq!(frame.timestamp_qpc, 42);
+                assert_eq!(frame.is_duplicate, frame.probe_confirmed_duplicate);
+                assert_eq!(frame.is_duplicate, frame.texture.is_none());
+                return frame;
+            }
+            assert!(Instant::now() < deadline, "probe never completed");
+        }
+    }
+
+    #[test]
+    fn dxgi_probe_shows_one_pixel_and_change_back() {
+        let Some(mut c) = probe_capture() else { eprintln!("requires D3D11 hardware and an output"); return };
+        for (w, h, pixel) in [(1920, 1080, (900, 20)), (1921, 1081, (1920, 1080))] {
+            for change in [None, Some(pixel), None] {
+                let tex = alloc_bgra_copy_texture(&c.device, &c.queue, w, h).unwrap();
+                assert!(!probe_pixels(&mut c, tex, change).is_duplicate, "lost {change:?} at {w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn dxgi_probe_only_masks_embedded_or_unknown_pointer() {
+        let Some(mut c) = probe_capture() else { eprintln!("requires D3D11 hardware and an output"); return };
+        for (time, embedded, pixel, duplicate) in [(0, false, None, false), (0, false, Some((100, 20)), true),
+            (1, true, Some((100, 20)), true), (2, false, Some((100, 20)), false), (2, false, Some((100, 16)), false)] {
+            c.last_mouse_update_time = time;
+            c.cursor_embedded = embedded;
+            c.probe_skip = pointer_probe_box(36, 0, 0, 0, 1920, 1080);
+            let tex = alloc_bgra_copy_texture(&c.device, &c.queue, 1920, 1080).unwrap();
+            assert_eq!(probe_pixels(&mut c, tex, pixel).is_duplicate, duplicate, "time={time}, pixel={pixel:?}");
+        }
+    }
+
+    #[test]
+    fn dxgi_probe_sampled_change_under_separate_pointer_stays_on_fast_path() {
+        let Some(mut c) = probe_capture() else { eprintln!("requires D3D11 hardware and an output"); return };
+        c.last_mouse_update_time = 1;
+        for pixel in [None, Some((100, 16)), None] {
+            c.probe_skip = pointer_probe_box(36, 0, 0, 0, 1920, 1080);
+            let tex = c.alloc_probe_texture(1920, 1080).unwrap();
+            assert!(!probe_pixels(&mut c, tex, pixel).is_duplicate);
+            assert!(c.frame_diff.is_none());
+        }
+    }
+
+    #[test]
+    fn dxgi_probe_keeps_pooled_reference_through_120_duplicates() {
+        let Some(mut c) = probe_capture() else { eprintln!("requires D3D11 hardware and an output"); return };
+        let tex = c.alloc_probe_texture(1920, 1080).unwrap();
+        let reference = probe_pixels(&mut c, tex, None).texture.unwrap();
+        c.recycle_frame_texture(reference.clone());
+        for i in 0..120 {
+            let tex = c.alloc_probe_texture(1920, 1080).unwrap();
+            assert_ne!(tex, reference, "overwrote reference on frame {i}");
+            assert!(probe_pixels(&mut c, tex, None).is_duplicate);
+        }
+        let tex = c.alloc_probe_texture(1920, 1080).unwrap();
+        assert_ne!(tex, reference);
+        assert!(!probe_pixels(&mut c, tex, Some((900, 20))).is_duplicate);
+        assert_eq!(c.alloc_probe_texture(1920, 1080).unwrap(), reference);
+    }
+
+    #[test]
+    fn dxgi_probe_resets_on_height_change_and_stop() {
+        let Some(mut c) = probe_capture() else { eprintln!("requires D3D11 hardware and an output"); return };
+        for h in [1080, 1081] {
+            let tex = alloc_bgra_copy_texture(&c.device, &c.queue, 1921, h).unwrap();
+            assert!(!probe_pixels(&mut c, tex, None).is_duplicate, "lost resize to 1921x{h}");
+        }
+        c.stop();
+        let tex = alloc_bgra_copy_texture(&c.device, &c.queue, 1921, 1081).unwrap();
+        assert!(!probe_pixels(&mut c, tex, None).is_duplicate);
+    }
 
     #[test]
     fn probe_rows_flag_only_real_pixel_changes() {

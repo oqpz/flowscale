@@ -24,6 +24,7 @@ const SHADERS: &[&str] = &[
     "outline_classify.hlsl",
     "outline_reach.hlsl",
     "frame_interp.hlsl",
+    "frame_diff.hlsl",
     "overlay_blend.hlsl",
     "sdr_to_scrgb.hlsl",
 ];

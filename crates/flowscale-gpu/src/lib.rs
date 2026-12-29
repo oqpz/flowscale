@@ -485,6 +485,91 @@ fn update_constant_buffer_on<T: Copy>(
     Ok(())
 }
 
+/// Exact RGB check for BGRA capture copies whose sampled rows matched.
+pub struct FrameDiff {
+    device: ID3D11Device,
+    deferred: ID3D11DeviceContext,
+    shader: ID3D11ComputeShader,
+    params: ID3D11Buffer,
+    result: ID3D11Texture2D,
+    uav: ID3D11UnorderedAccessView,
+    staging: ID3D11Texture2D,
+}
+
+impl FrameDiff {
+    pub fn new(device: &ID3D11Device) -> Result<Self, GpuError> {
+        use windows::Win32::Graphics::Direct3D11::{D3D11_CPU_ACCESS_READ, D3D11_USAGE_STAGING};
+        let (mut deferred, mut shader, mut result, mut staging) = (None, None, None, None);
+        let mut desc = D3D11_TEXTURE2D_DESC {
+            Width: 1, Height: 1, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+            ..Default::default()
+        };
+        let error = |e: windows::core::Error| GpuError::D3d11(e.to_string());
+        unsafe {
+            device.CreateDeferredContext(0, Some(&mut deferred)).map_err(error)?;
+            device.CreateComputeShader(cso!("frame_diff")[0], None, Some(&mut shader)).map_err(error)?;
+            device.CreateTexture2D(&desc, None, Some(&mut result)).map_err(error)?;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            device.CreateTexture2D(&desc, None, Some(&mut staging)).map_err(error)?;
+        }
+        let (Some(deferred), Some(shader), Some(result), Some(staging)) = (deferred, shader, result, staging) else {
+            return Err(GpuError::D3d11("missing frame diff resources".into()));
+        };
+        let uav = create_uav_on(device, &result, DXGI_FORMAT_R32_UINT)?;
+        let params = create_constant_buffer_on::<[u32; 8]>(device)?;
+        Ok(Self { device: device.clone(), deferred, shader, params, result, uav, staging })
+    }
+
+    fn record(&self, current: &ID3D11Texture2D, previous: &ID3D11Texture2D, (w, h): (u32, u32),
+        skip: Option<(u32, u32, u32, u32)>) -> Result<windows::Win32::Graphics::Direct3D11::ID3D11CommandList, GpuError> {
+        let srvs = [
+            Some(create_srv_on(&self.device, current, DXGI_FORMAT_B8G8R8A8_UNORM)?),
+            Some(create_srv_on(&self.device, previous, DXGI_FORMAT_B8G8R8A8_UNORM)?),
+        ];
+        let (x0, x1, y0, y1) = skip.unwrap_or_default();
+        let ctx = &self.deferred;
+        update_constant_buffer_on(ctx, &self.params, &[w, h, 0, 0, x0, x1, y0, y1])?;
+        let mut list = None;
+        unsafe {
+            ctx.ClearUnorderedAccessViewUint(&self.uav, &[0; 4]);
+            ctx.CSSetShader(&self.shader, None);
+            ctx.CSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
+            ctx.CSSetShaderResources(0, Some(&srvs));
+            ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(self.uav.clone())), None);
+            ctx.Dispatch(w.div_ceil(16), h.div_ceil(16), 1);
+            ctx.CopyResource(&self.staging, &self.result);
+            ctx.FinishCommandList(false, Some(&mut list)).map_err(|e| GpuError::D3d11(e.to_string()))?;
+        }
+        list.ok_or_else(|| GpuError::D3d11("missing frame diff command list".into()))
+    }
+
+    pub fn queue(&self, context: &ID3D11DeviceContext, current: &ID3D11Texture2D, previous: &ID3D11Texture2D,
+        size: (u32, u32), skip: Option<(u32, u32, u32, u32)>) -> Result<(), GpuError> {
+        let list = self.record(current, previous, size, skip)?;
+        // The render thread can be between setting its compute bindings and dispatching.
+        unsafe {
+            context.ExecuteCommandList(&list, true);
+            context.Flush();
+        }
+        Ok(())
+    }
+
+    pub fn try_read(&self, context: &ID3D11DeviceContext) -> windows::core::Result<bool> {
+        use windows::Win32::Graphics::Direct3D11::{D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ};
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            context.Map(&self.staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped))?;
+            let changed = *mapped.pData.cast::<u32>() != 0;
+            context.Unmap(&self.staging, 0);
+            Ok(changed)
+        }
+    }
+}
+
 fn create_linear_clamp_sampler_on(device: &ID3D11Device) -> Result<ID3D11SamplerState, GpuError> {
     let desc = D3D11_SAMPLER_DESC {
         Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -4572,6 +4657,64 @@ mod tests {
         if h == 1080 && flow_scale == 50 && preset == "Balanced" {
             assert!(median <= 1.80, "Balanced 50% motion + interpolation exceeds 1.80 ms budget");
         }
+    }
+
+    #[test]
+    fn frame_diff_preserves_immediate_compute_state() {
+        let Ok(ctx) = D3d11Context::new(0) else { eprintln!("requires D3D11 hardware"); return };
+        let diff = FrameDiff::new(&ctx.device).unwrap();
+        let (a, _, _) = ctx.create_rw_texture(64, 64, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        let (b, _, _) = ctx.create_rw_texture(64, 64, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        let shader = ctx.create_compute_shader(NEAREST_DXBC).unwrap();
+        let (_, srv, _) = ctx.create_rw_texture(64, 64, DXGI_FORMAT_R32_FLOAT).unwrap();
+        let (_, _, uav) = ctx.create_rw_texture(64, 64, DXGI_FORMAT_R32_UINT).unwrap();
+        let cb = ctx.create_constant_buffer::<[u32; 4]>().unwrap();
+        let (mut cs, mut t, mut u, mut b0) = (None, [None], [None], [None]);
+        unsafe {
+            ctx.context.CSSetShader(&shader, None);
+            ctx.context.CSSetShaderResources(0, Some(&[Some(srv.clone())]));
+            ctx.context.CSSetUnorderedAccessViews(0, 1, Some(&Some(uav.clone())), None);
+            ctx.context.CSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+            diff.queue(&ctx.context, &a, &b, (64, 64), None).unwrap();
+            ctx.context.CSGetShader(&mut cs, None, None);
+            ctx.context.CSGetShaderResources(0, Some(&mut t));
+            ctx.context.CSGetUnorderedAccessViews(0, Some(&mut u));
+            ctx.context.CSGetConstantBuffers(0, Some(&mut b0));
+        }
+        assert_eq!(cs, Some(shader));
+        assert_eq!(t, [Some(srv)]);
+        assert_eq!(u, [Some(uav)]);
+        assert_eq!(b0, [Some(cb)]);
+    }
+
+    #[test]
+    #[ignore]
+    fn frame_diff_1080p_gpu_time() {
+        let Ok(ctx) = D3d11Context::new(0) else { eprintln!("requires D3D11 hardware"); return };
+        let diff = FrameDiff::new(&ctx.device).unwrap();
+        let (a, _, _) = ctx.create_rw_texture(1920, 1080, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        let (b, _, _) = ctx.create_rw_texture(1920, 1080, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        let list = diff.record(&a, &b, (1920, 1080), None).unwrap();
+        let mut timer = GpuTimerRing::new(&ctx.device).unwrap();
+        unsafe {
+            ctx.context.CopyResource(&b, &a);
+            ctx.context.ExecuteCommandList(&list, true);
+            assert!(timer.ensure_active(&ctx.context));
+            let slot = &mut timer.slots[timer.write_idx];
+            slot.motion_recorded = true;
+            ctx.context.End(&slot.motion_start);
+            ctx.context.ExecuteCommandList(&list, true);
+            ctx.context.End(&slot.motion_end);
+            timer.finish_frame_and_poll(&ctx.context);
+            ctx.context.Flush();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while timer.last_timings.is_none() && std::time::Instant::now() < deadline {
+            timer.finish_frame_and_poll(&ctx.context);
+            std::thread::yield_now();
+        }
+        let ms = timer.last_timings.and_then(|sample| sample.motion_ms).expect("no valid GPU timestamps");
+        println!("FrameDiff 1920x1080 identical: {ms:.4} ms GPU ({})", ctx.caps.adapter_name);
     }
 
     #[test]

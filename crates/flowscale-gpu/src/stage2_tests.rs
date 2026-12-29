@@ -1767,3 +1767,86 @@ fn a_row_leaving_the_header_uses_the_list_side() {
         assert!(wrong <= 2, "scroll search found {found} px: {wrong} of 96 row pixels under the header are wrong");
     }
 }
+
+/// A turn too fast for the local search (w=3): the world follows the turn, and everything that does not
+/// (text, panels, crosshair, a swaying weapon) is drawn once, at its place.
+#[test]
+fn fast_turn_moves_the_world_and_draws_hud_and_weapon_once() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (960u32, 540u32);
+    let yaw = 0.30_f32;
+    // Noise in patches of 150, 40 and 10 px: unlike a regular pattern, it looks the same nowhere else.
+    let hash = |x: i32, y: i32, seed: u32| {
+        let mut n = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77) ^ seed;
+        n = (n ^ (n >> 15)).wrapping_mul(0x2C1B_3C6D);
+        ((n ^ (n >> 12)) & 1023) as f32 / 1023.0
+    };
+    let grain = |x: f32, y: f32| ([(150.0, 0.5), (40.0, 0.3), (10.0, 0.2)].iter().enumerate().map(|(i, (size, part))| {
+        let (gx, gy) = (x / size, y / size);
+        let (ix, iy) = (gx.floor() as i32, gy.floor() as i32);
+        let (fx, fy) = (gx.fract().rem_euclid(1.0), gy.fract().rem_euclid(1.0));
+        let row = |dy: i32| hash(ix, iy + dy, i as u32) * (1.0 - fx) + hash(ix + 1, iy + dy, i as u32) * fx;
+        part * (row(0) * (1.0 - fy) + row(1) * fy)
+    }).sum::<f32>() * 2.4 - 0.7).clamp(0.0, 1.0);
+    let glyph = |x: u32, y: u32| x % 12 < 2 || (y % 14 < 2 && x % 12 < 8);
+    // The picture `t` of the way through the turn, and what each pixel shows.
+    const NAMES: [&str; 7] = ["world", "text", "panel text", "panel", "see-through panel", "crosshair", "weapon"];
+    let frame = |t: f32| -> (Vec<u32>, Vec<usize>) {
+        let turn = (yaw.atan() * t).tan();
+        (0..w * h).map(|i| {
+            let (px, py) = (i % w, i / w);
+            let (u, v) = (2.0 * (px as f32 + 0.5) / w as f32 - 1.0, 2.0 * (py as f32 + 0.5) / h as f32 - 1.0);
+            let x = (u - turn) / (1.0 + turn * u);
+            let y = v * (1.0 - turn * x) / (1.0 + turn * turn).sqrt();
+            let (x, y) = ((x + 1.0) * w as f32 * 0.5, (y + 1.0) * h as f32 * 0.5);
+            let world = if y < 110.0 { 0.62 } else { 0.05 + 0.85 * grain(x, y) };
+            let (gx, gy) = (px as f32 - 5.0 * t, py as f32 - 3.0 * t);
+            let (cx, cy) = (px.abs_diff(480), py.abs_diff(270));
+            let text = glyph(px, py);
+            let (kind, luma) = if (cx < 1 && (4..12).contains(&cy)) || (cy < 1 && (4..12).contains(&cx)) {
+                (5, 1.0)
+            } else if text && (40..68).contains(&py) && (400..560).contains(&px)
+                || text && (440..468).contains(&py) && (120..300).contains(&px) {
+                (1, 0.97)
+            } else if (640..900).contains(&px) && (40..130).contains(&py) {
+                if text && (70..98).contains(&py) && (660..880).contains(&px) { (2, 0.97) } else { (3, 0.08) }
+            } else if (60..260).contains(&px) && (60..200).contains(&py) {
+                (4, 0.03 + 0.4 * world)
+            } else if gy > 250.0 && gx > 960.0 - 1.3 * (gy - 150.0) {
+                (6, 0.05 + 0.5 * grain(gx + 5000.0, gy))
+            } else {
+                (0, world)
+            };
+            (0xff00_0000 | ((luma * 255.0).round() as u32 * 0x0001_0101), kind)
+        }).unzip()
+    };
+    let ((previous, _), (current, _)) = (frame(0.0), frame(1.0));
+    let (a, b) = (upload(&ctx, w, h, &previous), upload(&ctx, w, h, &current));
+    let (out, _, uav) = ctx.create_rw_texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    let mut wrong = Vec::new();
+    for (scale, size) in [(60, FrameGenerationSize::Performance), (100, FrameGenerationSize::Balanced)] {
+        let pipe = ComputePipeline::new_with_flow_scale(&ctx, w, h, scale).unwrap();
+        let radius = search_radius_for_fg_size(size);
+        for _ in 0..8 {
+            pipe.dispatch_motion_est_ex(&ctx, &a, &a, w, h, radius, PlaneMode::Disabled).unwrap();
+        }
+        pipe.dispatch_motion_est_ex(&ctx, &a, &b, w, h, radius, PlaneMode::Disabled).unwrap();
+        let model: ID3D11Texture2D = unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
+        let state = read::<[f32; 4]>(&ctx, &model);
+        assert!(state[0][3] == 3.0 && state[5][3] < 0.72, "the scene must be a rough fast turn: {state:?}");
+        for alpha in [0.25, 0.5, 0.75] {
+            pipe.dispatch_frame_interp_with_options(&ctx, &a, &b, &uav, w, h, alpha, 0.5, true).unwrap();
+            let (shown, (truth, kinds)) = (read::<u32>(&ctx, &out), frame(alpha));
+            let (mut bad, mut all) = ([0usize; 7], [0usize; 7]);
+            for (i, &kind) in kinds.iter().enumerate() {
+                all[kind] += 1;
+                bad[kind] += usize::from((shown[i] & 255).abs_diff(truth[i] & 255) > 32);
+            }
+            for (kind, limit) in [(0, 0.08), (1, 0.03), (2, 0.02), (3, 0.03), (4, 0.15), (5, 0.02), (6, 0.02)] {
+                let share = bad[kind] as f32 / all[kind] as f32;
+                if share > limit { wrong.push(format!("flow {scale}% alpha {alpha}: {} {:.1}%", NAMES[kind], 100.0 * share)); }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong pixels: {wrong:#?}");
+}

@@ -3173,6 +3173,7 @@ impl ComputePipeline {
                     Some(self.raw_occlusion_srv.clone()),
                     Some(prev_srv.clone()),
                     Some(curr_srv.clone()),
+                    Some(self.global_motion.model_srv.clone()),
                 ]),
             );
             let (size, motion, confidence) = guide.map_or(
@@ -3187,7 +3188,7 @@ impl ComputePipeline {
             self.dispatch_fg(ctx, size[0].div_ceil(8), size[1].div_ceil(8));
 
             ctx.context
-                .CSSetShaderResources(0, Some(&[None, None, None, None]));
+                .CSSetShaderResources(0, Some(&[None, None, None, None, None]));
             let null_uavs = [None, None];
             ctx.context
                 .CSSetUnorderedAccessViews(0, 2, Some(null_uavs.as_ptr()), None);

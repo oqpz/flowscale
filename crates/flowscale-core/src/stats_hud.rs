@@ -26,12 +26,17 @@ const MIB: f64 = 1024.0 * 1024.0;
 struct Sampler {
     at: Option<Instant>,
     cpu_100ns: u64,
+    drops_at_start: u64,
     device_ptr: usize,
     adapter: Option<IDXGIAdapter3>,
     snap: StatsHudSnapshot,
 }
 
 thread_local! { static SAMPLER: RefCell<Sampler> = RefCell::new(Sampler::default()); }
+
+pub fn begin_session(drops_at_start: u64) {
+    SAMPLER.with_borrow_mut(|s| *s = Sampler { drops_at_start, ..Default::default() });
+}
 
 fn ft(f: FILETIME) -> u64 {
     (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)
@@ -87,7 +92,7 @@ pub fn snapshot(device: &ID3D11Device, telemetry: &Arc<Mutex<EngineTelemetry>>, 
             vram_mb,
             ram_mb: ram_mb(),
             cpu_percent,
-            dropped_outputs: t.dropped_outputs,
+            dropped_outputs: t.dropped_outputs.saturating_sub(s.drops_at_start),
         };
         s.snap
     })

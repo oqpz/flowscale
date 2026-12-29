@@ -903,6 +903,13 @@ fn virtual_screen_rect() -> RECT {
     }
 }
 
+fn refresh_output_settings(hwnd: HWND, rect: RECT, white: &mut f32) -> f32 {
+    *white = flowscale_gpu::sdr_white_scale_for_window(hwnd).unwrap_or_else(|reason| {
+        eprintln!("SDR white-level query unavailable ({reason}); using scRGB reference white 80 nits"); 1.0
+    });
+    get_refresh_rate_for_rect(rect.left, rect.top, rect.right, rect.bottom)
+}
+
 fn resolve_output_rect(hwnd: HWND, profile: &ScalingProfile) -> Option<RECT> {
     let monitor_rect = resolve_monitor_rect(hwnd);
     let selected_display = if profile.display_id >= 0 {
@@ -983,6 +990,10 @@ fn try_start_wgc(
     Some(Box::new(wgc))
 }
 
+fn dxgi_start_region(client: RECT, desktop: RECT, region: CaptureRegion) -> Option<CaptureRegion> {
+    dxgi_crop(client, desktop, region).filter(|crop| crop.width == region.width && crop.height == region.height)
+}
+
 fn try_start_dxgi(
     ctx: &D3d11Context,
     hwnd: HWND,
@@ -992,8 +1003,10 @@ fn try_start_dxgi(
     cap_capacity: usize,
 ) -> Option<Box<dyn CaptureBackend>> {
     let output1 = resolve_dxgi_output(&ctx.adapter, hwnd)?;
-    let desktop = unsafe { output1.GetDesc() }.ok()?.DesktopCoordinates;
-    let dxgi_region = dxgi_crop(client, desktop, region)?;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270};
+    let desc = unsafe { output1.GetDesc() }.ok()?;
+    if matches!(desc.Rotation, DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE180 | DXGI_MODE_ROTATION_ROTATE270) { return None; }
+    let dxgi_region = dxgi_start_region(client, desc.DesktopCoordinates, region)?;
     let mut dxgi = DxgiDuplicationCapture::new(
         ctx.device.clone(),
         ctx.context.clone(),
@@ -1056,6 +1069,11 @@ fn create_capture_backend(
         CaptureApi::Wgc => wgc().or_else(dxgi).or_else(gdi),
         CaptureApi::Dxgi => dxgi().or_else(wgc).or_else(gdi),
     }
+}
+
+fn interrupt_output_batch(state: flowscale_overlay::WatchedWindowState, geometry_dirty: &mut bool) -> bool {
+    *geometry_dirty |= state.location_dirty;
+    *geometry_dirty || state.destroyed || !state.focused || state.minimized
 }
 
 fn native_pointer_may_duplicate(cursor_embedded: bool) -> bool {
@@ -1186,6 +1204,15 @@ fn redraws_held_frame(back_buffer_needs_frame: bool, resume_at: Option<f64>, now
     back_buffer_needs_frame && resume_at.is_none_or(|resume_at| now - resume_at >= RESUME_REDRAW_WAIT_SEC)
 }
 
+/// Longer than the usual hitch between two captures, so moving pictures are never redrawn.
+const SETTLE_WAIT_SEC: f64 = 0.1;
+
+/// Once per capture: whether to draw it as it is, because a generated picture (or an older one) is still on screen
+/// and nothing newer came. A still menu would keep showing the blend otherwise.
+fn settles(unsettled_since: &mut Option<f64>, now: f64) -> bool {
+    unsettled_since.take_if(|since| now - *since >= SETTLE_WAIT_SEC).is_some()
+}
+
 fn cpu_pacer_target(
     last_present: Option<f64>,
     now: f64,
@@ -1247,6 +1274,11 @@ fn wait_for_present(
 
 const DXGI_RETRY_DELAY: Duration = Duration::from_secs(2);
 
+fn dxgi_retry_after_start(profile: &ScalingProfile, active: CaptureApi, allow_dxgi: bool) -> Option<Instant> {
+    (allow_dxgi && !profile.hdr_support && profile.capture_api == CaptureApi::Dxgi && active != CaptureApi::Dxgi)
+        .then(|| Instant::now() + DXGI_RETRY_DELAY)
+}
+
 /// Whether a session that fell back from a requested DXGI capture after a runtime error should retry it.
 fn dxgi_retry_due(
     requested: CaptureApi,
@@ -1261,6 +1293,24 @@ fn dxgi_retry_due(
         && allow_dxgi
         && !pointer_blocked
         && retry_at.is_some_and(|at| now >= at)
+}
+
+/// Longest game pause whose end is still interpolated.
+const MAX_BRIDGED_PAUSE: f64 = 0.25;
+
+/// Whether the pair across a game pause is interpolated after all. Adaptive shows only its last ~20 ms of game time;
+/// shown at once, the first picture after the pause would stand still until the next pair is ready (~26 ms more).
+fn bridges_pause(mode: InterpolationMode, superseded_count: u32, prev_captured_at: Option<f64>, captured_at: f64) -> bool {
+    matches!(mode, InterpolationMode::Adaptive { .. })
+        && superseded_count == 0
+        && prev_captured_at.is_some_and(|prev| (0.0005..=MAX_BRIDGED_PAUSE).contains(&(captured_at - prev)))
+}
+
+/// Whether a pair is interpolated; `steady`: in step with the source rate. Of a pause only the end is shown. Finding
+/// it takes a learned latency: without one the pair would play from its start, all of the pause late.
+fn interpolates_pair(steady: bool, sched: &InterpolationScheduler, latency: Option<f64>, mode: InterpolationMode, superseded_count: u32, prev_captured_at: Option<f64>, captured_at: f64) -> bool {
+    steady && !prev_captured_at.is_some_and(|prev| sched.is_pause(captured_at - prev))
+        || latency.is_some() && bridges_pause(mode, superseded_count, prev_captured_at, captured_at)
 }
 
 fn should_skip_fg_for_gap(
@@ -1722,6 +1772,7 @@ fn run_scaling_session_with_live(
 ) {
     let _finished_guard = SessionFinishedGuard { finished, reporter: &reporter, hwnd: hwnd_raw, restored_rect };
     let _dpi = PhysicalWindowCoordinates::enter();
+    stats_hud::begin_session(reporter.telemetry.lock().unwrap().dropped_outputs);
     let result = loop {
         let result = render_loop(
             hwnd_raw,
@@ -1930,6 +1981,9 @@ impl CaptureMailbox {
 
     /// Captures queued before an interruption must not be interpolated with those after it.
     fn drop_queued(guard: &mut CaptureMailboxState) {
+        if guard.discontinuity {
+            guard.recycle_bin.extend(guard.latest.take().and_then(|s| s.frame.texture));
+        }
         let stale = std::mem::take(&mut guard.queued);
         guard.recycle_bin.extend(stale.into_iter().filter_map(|s| s.frame.texture));
     }
@@ -1940,6 +1994,8 @@ impl CaptureMailbox {
         let cursor_emb = guard.cursor_embedded;
         let superseded = std::mem::take(&mut guard.superseded_count);
         if let Some(err) = guard.last_error.take() {
+            // The producer has exited; a focus change may defer replacement until the next poll.
+            if matches!(err, CaptureError::DxgiRecoveryFailed(_)) { guard.last_error = Some(err.clone()); }
             return (CapturePoll::Error(err), disc, qlen, cursor_emb, superseded);
         }
         if let Some(slot) = guard.queued.pop_front().or_else(|| guard.latest.take()) {
@@ -2023,6 +2079,7 @@ impl CaptureProducer {
                                     guard.superseded_count.saturating_add(backend_superseded);
                                 if disc || paused_bg.load(Ordering::Acquire) {
                                     CaptureMailbox::drop_queued(&mut guard);
+                                    mailbox_bg.has_latest.store(guard.latest.is_some(), Ordering::Release);
                                     guard.duplicate_source = DuplicateSource::default();
                                 } else if api == CaptureApi::Dxgi
                                     && (!frame.is_duplicate || frame.probe_confirmed_duplicate)
@@ -2073,6 +2130,7 @@ impl CaptureProducer {
                                 guard.superseded_count.saturating_add(backend_superseded);
                             if disc {
                                 CaptureMailbox::drop_queued(&mut guard);
+                                mailbox_bg.has_latest.store(false, Ordering::Release);
                                 guard.duplicate_source = DuplicateSource::default();
                             }
                             if api == CaptureApi::Gdi {
@@ -2305,7 +2363,7 @@ impl PendingCapture {
                 {
                     thread::sleep(Duration::from_millis(1));
                 }
-                Some(next)
+                (next.has_fresh_frame() && !cancelled.load(Ordering::Acquire)).then_some(next)
             })
             .expect("spawn flowscale-capture-switch");
         Self { cancel, handle: Some(handle) }
@@ -2315,7 +2373,10 @@ impl PendingCapture {
     fn take_ready(slot: &mut Option<Self>) -> Option<Option<CaptureProducer>> {
         let ready = slot.as_ref()?.handle.as_ref().is_some_and(JoinHandle::is_finished);
         let handle = if ready { slot.take()?.handle.take()? } else { return None };
-        Some(handle.join().ok().flatten())
+        Some(handle.join().ok().flatten().filter(|next| {
+            let state = next.mailbox.state.lock().unwrap();
+            state.latest.is_some() && state.last_error.is_none()
+        }))
     }
 }
 
@@ -2598,9 +2659,6 @@ fn render_loop(
             .unwrap_or(p.frame_generation_flow_scale)
             .clamp(25, 100)
     };
-    let sdr_white_scale = flowscale_gpu::sdr_white_scale_for_window(overlay.hwnd()).unwrap_or_else(|reason| {
-        eprintln!("SDR white-level query unavailable ({reason}); using scRGB reference white 80 nits"); 1.0
-    });
     let mut flow_scale_pct = resolve_flow_pct(&profile, &config);
     let mut fps_overlay = FpsOverlay::from_config(&config.fps_counter).ok();
     if profile.hide_cursor { eprintln!("hide_cursor suppresses software/capture pointers; the target's native OS pointer is controlled by that application"); }
@@ -2616,10 +2674,9 @@ fn render_loop(
         Ok(()) => true,
         Err(error) => { eprintln!("DXGI disabled: overlay capture exclusion failed: {error}"); false }
     };
-    // Runtime DXGI errors (e.g. a loading-screen mode switch) only suspend DXGI until this retry time.
-    let mut dxgi_retry_at: Option<Instant> = None;
     // DXGI suspended because the visible pointer would be duplicated: retry only once the game hides it.
     let mut dxgi_pointer_paused = false;
+    let mut pointer_retry_at = None;
     let initial_capture =
         match create_capture_backend(&ctx, hwnd, client, region, &profile, &config, allow_dxgi) {
             Some(cap) => cap,
@@ -2628,15 +2685,12 @@ fn render_loop(
                 return Err("no capture backend could start".into());
             }
         };
+    let mut dxgi_retry_at = dxgi_retry_after_start(&profile, initial_capture.api(), allow_dxgi);
     let mut producer = CaptureProducer::spawn(initial_capture, pacer.qpc_seconds(1));
     let mut pending_capture: Option<PendingCapture> = None;
 
-    let mut refresh_hz = get_refresh_rate_for_rect(
-        output_rect.left,
-        output_rect.top,
-        output_rect.right,
-        output_rect.bottom,
-    );
+    let mut sdr_white_scale = 1.0;
+    let mut refresh_hz = refresh_output_settings(overlay.hwnd(), output_rect, &mut sdr_white_scale);
     let mut tracker = FrametimeTracker::new(
         config.capture.frametime_buffer_size,
         config.capture.frametime_buffer_reset_multiplier,
@@ -2698,6 +2752,7 @@ fn render_loop(
     let mut crop_was_invalid = false;
     let mut back_buffer_needs_frame = true;
     let mut resume_at = None;
+    let mut unsettled_since = None;
     // Inspect the latest snapshot even if settings changed while resources were starting.
     let mut seen_settings_gen = None;
     let mut last_fg_hwnd = 0isize;
@@ -2879,6 +2934,7 @@ fn render_loop(
                     &ctx, hwnd, new_client, new_region, &profile, &config, dxgi_ok,
                 )
                 .ok_or("capture backend could not restart for the new target bounds")?;
+                if dxgi_ok { dxgi_retry_at = dxgi_retry_after_start(&profile, next_cap.api(), allow_dxgi); }
                 producer = CaptureProducer::spawn(next_cap, pacer.qpc_seconds(1));
 
                 region = new_region;
@@ -2904,12 +2960,8 @@ fn render_loop(
                 }
                 overlay.set_bounds(new_output).map_err(|e| e.to_string())?;
                 output_rect = new_output;
-                refresh_hz = get_refresh_rate_for_rect(
-                    output_rect.left,
-                    output_rect.top,
-                    output_rect.right,
-                    output_rect.bottom,
-                );
+                refresh_hz = refresh_output_settings(overlay.hwnd(), output_rect, &mut sdr_white_scale);
+                back_buffer_needs_frame |= hdr;
                 (interp_mode, sched) = build_interp_scheduler(&profile, &config, refresh_hz);
             }
 
@@ -2948,23 +3000,25 @@ fn render_loop(
         if let Some(next) = PendingCapture::take_ready(&mut pending_capture) {
             let from_dxgi = producer.api() == CaptureApi::Dxgi;
             if let Some(next) = next {
+                recovered_frame = None;
                 let old = std::mem::replace(&mut producer, next);
                 // Stopping waits for the old capture's current frame.
                 thread::spawn(move || old.stop());
                 dxgi_pointer_paused = from_dxgi;
+                pointer_retry_at = None;
                 previous = None;
                 tracker.break_capture_sequence();
                 profiler.break_sequence();
                 timeline.reset();
             } else if from_dxgi {
-                return Err("DXGI may embed the visible pointer and cursor-free capture could not start".into());
+                pointer_retry_at = Some(Instant::now() + DXGI_RETRY_DELAY);
             }
             dxgi_retry_at = (producer.api() != CaptureApi::Dxgi).then(|| Instant::now() + DXGI_RETRY_DELAY);
         } else if pending_capture.is_none()
             && dxgi_retry_due(
                 profile.capture_api,
                 producer.api(),
-                allow_dxgi,
+                allow_dxgi && !profile.hdr_support,
                 dxgi_retry_at,
                 Instant::now(),
                 dxgi_pointer_paused && cursor_showing(),
@@ -2984,6 +3038,7 @@ fn render_loop(
                 cursor_signature = Some(next);
             }
         }
+        back_buffer_needs_frame |= settles(&mut unsettled_since, pacer.now_sec());
         let capture_wait = tracker.average_frametime_sec() * 1_000.0;
         let timeout_ms = if capture_wait > 0.0 {
             capture_wait.ceil().clamp(4.0, 16.0) as u32
@@ -3000,19 +3055,8 @@ fn render_loop(
         producer.set_paused(false);
 
         let (poll, disc, queue_depth, mut cursor_embedded, superseded_count) =
-            if let Some(frame) = recovered_frame.take() {
-                let (_, disc, qlen, cursor_emb, superseded) = producer.poll_latest();
-                (
-                    CapturePoll::Frame(CapturedSlot {
-                        frame,
-                        cursor_embedded: cursor_emb,
-                        arrived_at: pacer.now_sec(),
-                    }),
-                    disc,
-                    qlen,
-                    cursor_emb,
-                    superseded,
-                )
+            if let Some(recovered) = recovered_frame.take() {
+                recovered
             } else {
                 producer.poll_or_wait_latest(
                     !redraws_held_frame(back_buffer_needs_frame, resume_at, pacer.now_sec()),
@@ -3027,7 +3071,7 @@ fn render_loop(
                 frame_arrived_at = slot.arrived_at;
                 if std::mem::take(&mut desktop_unavailable) {
                     geometry_dirty = true;
-                    recovered_frame = Some(slot.frame);
+                    recovered_frame = Some((CapturePoll::Frame(slot), disc, queue_depth, cursor_embedded, superseded_count));
                     continue;
                 }
                 Some(slot.frame)
@@ -3087,6 +3131,7 @@ fn render_loop(
             }
             CapturePoll::Error(error) => {
                 let current = watcher.snapshot();
+                geometry_dirty |= current.location_dirty;
                 if current.destroyed {
                     continue;
                 }
@@ -3159,7 +3204,8 @@ fn render_loop(
             fresh_capture(frame.as_ref()).map(|_| cursor_embedded),
             previous.as_ref().map(|(_, _, embedded)| *embedded),
         );
-        if pending_capture.is_none() && producer.api() == CaptureApi::Dxgi && native_pointer_may_duplicate(source_embedded) {
+        if pending_capture.is_none() && producer.api() == CaptureApi::Dxgi && native_pointer_may_duplicate(source_embedded)
+            && pointer_retry_at.is_none_or(|at| Instant::now() >= at) {
             let (ctx, profile, config) = (Arc::clone(&ctx), profile.clone(), config.clone());
             pending_capture = Some(PendingCapture::spawn(pacer.qpc_seconds(1), move || {
                 create_capture_backend(&ctx, HWND(hwnd_raw as *mut _), client, region, &profile, &config, false)
@@ -3218,8 +3264,7 @@ fn render_loop(
                 captured_at,
                 tracked_dt,
             );
-            generate = cadence_ok
-                && !multi_frame_gap
+            generate = interpolates_pair(cadence_ok && !multi_frame_gap, &sched, timeline.latency_sec(), interp_mode, superseded_count, prev_captured_at, captured_at)
                 && fg_requested
                 && previous
                     .as_ref()
@@ -3314,6 +3359,7 @@ fn render_loop(
             };
 
         let mut submitted = false;
+        let mut shows_capture = false;
         if generate {
             let ring = interpolation.as_ref().unwrap();
             let (prev, _, _) = previous.as_ref().unwrap();
@@ -3337,6 +3383,7 @@ fn render_loop(
             let (steps, step0_anchor) = match (interp_mode, tracker.previous_locked_timestamp_sec()) {
                 (InterpolationMode::Adaptive { target_fps }, Some(t_prev)) if locked_curr > t_prev && !passthrough => {
                     let cap_age = (arrival - locked_curr).max(0.0) + QUEUE_LATENCY_ROOM * queued_captures as f64 * dt;
+                    timeline.follow_clock_jump(tracker.lock_jump_sec());
                     let (next_d, lat) = timeline.anchor_pair(t_prev, pacer.now_sec(), step0_ready, 1.0 / target_fps, dt, cap_age);
                     let (steps, d0) = sched.plan_anchored(t_prev, locked_curr, next_d, lat);
                     (steps, Some(Step0Anchor::Planned(d0)))
@@ -3354,7 +3401,7 @@ fn render_loop(
             if let Some(first) = steps.first() {
                 let reason = if adaptive.enabled {
                     let prev_level = adaptive.level();
-                    (adaptive.update(pacer.now_sec(), pipeline.last_gpu_timing_sample()) != prev_level)
+                    (adaptive.update(pacer.now_sec(), pipeline.last_generated_timing_sample()) != prev_level)
                         .then(|| adaptive.reason())
                 } else {
                     let prev_level = budget.level();
@@ -3391,7 +3438,7 @@ fn render_loop(
                 }
                 pump_window_messages();
                 let mid_state = watcher.snapshot();
-                if mid_state.destroyed || !mid_state.focused || mid_state.minimized {
+                if interrupt_output_batch(mid_state, &mut geometry_dirty) {
                     break;
                 }
                 let source_time = tracker.last_timestamp_sec().unwrap_or(0.0);
@@ -3459,6 +3506,7 @@ fn render_loop(
                     output_trace.as_mut(),
                 )? else { continue; };
                 submitted = true;
+                shows_capture = !step.is_interpolated;
                 timeline.record_submission(presented_at - f64::from(present_ms) / 1000.0);
                 let gpu_ms = pipeline
                     .last_gpu_timings()
@@ -3502,6 +3550,7 @@ fn render_loop(
             ).map_err(|e| e.to_string())?.ok();
             if let Some((presented_at, present_ms)) = ticket.map(|ticket|present(src,presented_fps,ticket,output_trace.as_mut())).transpose()?.flatten() {
             submitted = true;
+            shows_capture = true;
             if fg_requested {
                 timeline.record_submission(presented_at - f64::from(present_ms) / 1000.0);
             }
@@ -3539,6 +3588,9 @@ fn render_loop(
             previous.is_none(),
             submitted,
         );
+        if !holding {
+            unsettled_since = (!shows_capture).then(|| pacer.now_sec());
+        }
         if let Some((srv, tex)) = current {
             previous_source_id = source_id;
             if let Some(old_tex) =
@@ -3998,6 +4050,26 @@ mod tests {
     /// Every 30th pair's step-0 GPU work spikes to 8 ms. Latency and expiry run from true arrival.
     /// Returns (admission drops, output fps, disp_saw p90, vis_saw p90).
     fn simulate_live_capture(fps: f64, cap_age: f64) -> (u64, f64, f64, f64) {
+        let contents: Vec<f64> = (0..(fps * 10.0) as usize).map(|k| k as f64 / fps).collect();
+        let (drops, outputs) = simulate_live_outputs(&contents, cap_age);
+        // Skip the first second (lock + latency warm-up).
+        let kept: Vec<(f64, f64)> = outputs.into_iter().filter(|o| o.0 >= 2.0).collect();
+        let saw_p90 = |xs: Vec<f64>| {
+            let dts: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
+            let mean = dts.iter().sum::<f64>() / dts.len() as f64;
+            let mut saw: Vec<f64> = dts.windows(2).map(|w| (w[1] - w[0]).abs() / mean).collect();
+            saw.sort_by(f64::total_cmp);
+            saw[saw.len() * 9 / 10]
+        };
+        let span = kept.last().unwrap().0 - kept[0].0;
+        let out_fps = (kept.len() - 1) as f64 / span;
+        let disp = saw_p90(kept.iter().map(|o| o.0).collect());
+        let vis = saw_p90(kept.iter().map(|o| o.1).collect());
+        (drops, out_fps, disp, vis)
+    }
+
+    /// `simulate_live_capture` for these content times: admission drops and (display time, content time) per output.
+    fn simulate_live_outputs(contents: &[f64], cap_age: f64) -> (u64, Vec<(f64, f64)>) {
         const OUT_DT: f64 = 1.0 / 144.0;
         const STEP_GPU: f64 = 0.0011;
         const SPIKE_GPU: f64 = 0.008;
@@ -4007,16 +4079,17 @@ mod tests {
             ((seed >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
         };
         // (content time, capture timestamp, arrived-in-mailbox time); +-1.5 ms timestamp jitter.
-        let frames: Vec<(f64, f64, f64)> = (0..(fps * 10.0) as usize)
-            .map(|k| {
-                let c = k as f64 / fps;
+        let frames: Vec<(f64, f64, f64)> = contents
+            .iter()
+            .map(|&c| {
                 let ts = 1.0 + c + 0.0015 * noise();
                 (c, ts, ts + cap_age)
             })
             .collect();
         let step0_gpu = |pair: usize| if pair.is_multiple_of(30) { SPIKE_GPU } else { 0.0029 };
         let mut tracker = FrametimeTracker::new(15, 6.0);
-        let mut sched = InterpolationScheduler::new(InterpolationMode::Adaptive { target_fps: 144.0 }, 10.0, 0.005);
+        let mode = InterpolationMode::Adaptive { target_fps: 144.0 };
+        let mut sched = InterpolationScheduler::new(mode, 10.0, 0.005);
         let mut timeline = OutputTimeline::default();
         let (mut cpu_free, mut gpu_free, mut fg_est, mut drops) = (0.0f64, 0.0f64, 0.0029f64, 0u64);
         let mut outputs = Vec::new();
@@ -4038,10 +4111,12 @@ mod tests {
             let p = tracker.pacing_frametime_sec();
             let dt = if p > 0.0 { p } else { 1.0 / 60.0 };
             let t_curr = tracker.locked_timestamp_sec().unwrap();
-            let generate = cadence_ok && !should_skip_fg_for_gap(superseded, prev_captured_at, source_time, tracked_dt);
+            let steady = cadence_ok && !should_skip_fg_for_gap(superseded, prev_captured_at, source_time, tracked_dt);
+            let generate = interpolates_pair(steady, &sched, timeline.latency_sec(), mode, superseded, prev_captured_at, source_time);
             let (steps, anchor) = match tracker.previous_locked_timestamp_sec() {
                 Some(t_prev) if generate && t_curr > t_prev => {
                     let cap_age = (source_arrived_at - t_curr).max(0.0);
+                    timeline.follow_clock_jump(tracker.lock_jump_sec());
                     let (next_d, lat) = timeline.anchor_pair(t_prev, now, source_arrived_at + fg_est, OUT_DT, dt, cap_age);
                     let (steps, d0) = sched.plan_anchored(t_prev, t_curr, next_d, lat);
                     (steps, Some(Step0Anchor::Planned(d0)))
@@ -4082,20 +4157,7 @@ mod tests {
             }
             cpu_free = cpu;
         }
-        // Skip the first second (lock + latency warm-up).
-        let kept: Vec<(f64, f64)> = outputs.into_iter().filter(|o| o.0 >= 2.0).collect();
-        let saw_p90 = |xs: Vec<f64>| {
-            let dts: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
-            let mean = dts.iter().sum::<f64>() / dts.len() as f64;
-            let mut saw: Vec<f64> = dts.windows(2).map(|w| (w[1] - w[0]).abs() / mean).collect();
-            saw.sort_by(f64::total_cmp);
-            saw[saw.len() * 9 / 10]
-        };
-        let span = kept.last().unwrap().0 - kept[0].0;
-        let out_fps = (kept.len() - 1) as f64 / span;
-        let disp = saw_p90(kept.iter().map(|o| o.0).collect());
-        let vis = saw_p90(kept.iter().map(|o| o.1).collect());
-        (drops, out_fps, disp, vis)
+        (drops, outputs)
     }
 
     #[test]
@@ -4109,6 +4171,68 @@ mod tests {
         for (fps, cap_age, vis_max, (drops, out_fps, disp, vis)) in runs {
             assert_eq!(drops, 0, "{fps} FPS, cap_age {cap_age}");
             assert!(out_fps >= 143.0 && disp < 0.01 && vis < vis_max, "{fps} FPS, cap_age {cap_age}: fps={out_fps} disp={disp} vis={vis}");
+        }
+    }
+
+    #[test]
+    fn a_game_pause_freezes_the_picture_only_once() {
+        for pause in [0.045, 0.06, 0.09, 0.14, 0.2] {
+            let mut contents: Vec<f64> = (0..200).map(|k| f64::from(k) / 64.0).collect();
+            let resumed = contents[199] + pause;
+            contents.extend((0..200).map(|k| resumed + f64::from(k) / 64.0));
+            let (drops, outputs) = simulate_live_outputs(&contents, 0.0015);
+            let gaps: Vec<f64> = outputs.windows(2).filter(|w| w[0].0 > 2.0).map(|w| w[1].0 - w[0].0).filter(|g| *g > 0.013).collect();
+            println!("{:.0} ms pause: {:.1?} ms, drops={drops}", pause * 1e3, gaps.iter().map(|g| g * 1e3).collect::<Vec<_>>());
+            assert_eq!(gaps.len(), 1, "{pause} s pause: the picture stood still more than once: {gaps:?}");
+            assert!(gaps[0] < pause, "{pause} s pause froze the picture for {:.3} s", gaps[0]);
+        }
+    }
+
+    #[test]
+    fn a_pause_never_plays_from_its_start() {
+        // A cold start 200 ms apart, and 300 ms pictures: too long to bridge.
+        for start in [vec![0.0, 0.2], vec![0.0, 0.3, 0.6], vec![0.0, 0.3, 0.6, 0.9]] {
+            let resumed = *start.last().unwrap();
+            let mut contents = start.clone();
+            contents.extend((1..100).map(|k| resumed + f64::from(k) / 64.0));
+            let (_, outputs) = simulate_live_outputs(&contents, 0.0015);
+            for w in start.windows(2) {
+                let inside: Vec<f64> = outputs.iter().map(|o| o.1).filter(|c| *c > w[0] + 1e-6 && *c < w[1] - 0.03).collect();
+                assert!(inside.is_empty(), "{start:?}: old motion replayed between {:?}: {inside:.3?}", w);
+            }
+        }
+    }
+
+    #[test]
+    fn only_adaptive_bridges_a_pause_and_only_a_short_one() {
+        let adaptive = InterpolationMode::Adaptive { target_fps: 144.0 };
+        for (mode, superseded, prev, at, bridged) in [
+            (adaptive, 0, Some(1.0), 1.06, true),
+            (adaptive, 0, Some(1.0), 1.25, true),
+            (adaptive, 0, Some(1.0), 1.26, false),
+            (adaptive, 0, Some(1.0), 1.0001, false),
+            (adaptive, 0, None, 1.06, false),
+            // Frames in between were never seen.
+            (adaptive, 1, Some(1.0), 1.06, false),
+            (InterpolationMode::Fixed { multiplier: 2.0 }, 0, Some(1.0), 1.06, false),
+        ] {
+            assert_eq!(bridges_pause(mode, superseded, prev, at), bridged, "{mode:?} {superseded} {prev:?} {at}");
+        }
+    }
+
+    #[test]
+    fn discontinuity_discards_unread_latest() {
+        for target in [1, 2] {
+            let mailbox = CaptureMailbox::new(false);
+            mailbox.queue_target.store(target, Ordering::Relaxed);
+            let mut guard = mailbox.state.lock().unwrap();
+            let slot = |qpc| CapturedSlot { frame: CapturedFrame::metadata_only(16, 16, qpc, false), cursor_embedded: false, arrived_at: 0.0 };
+            mailbox.store(&mut guard, slot(1));
+            guard.discontinuity = true;
+            CaptureMailbox::drop_queued(&mut guard);
+            mailbox.store(&mut guard, slot(2));
+            let (CapturePoll::Frame(s), true, ..) = mailbox.take_poll(&mut guard) else { panic!("no recovery frame") };
+            assert_eq!(s.frame.timestamp_qpc, 2);
         }
     }
 
@@ -4326,6 +4450,20 @@ mod tests {
     }
 
     #[test]
+    fn hud_drops_start_at_session_boundary_not_first_draw() {
+        let Ok(ctx) = D3d11Context::new(0) else { return };
+        let telemetry = Arc::new(Mutex::new(EngineTelemetry { dropped_outputs: 17, ..Default::default() }));
+        let settings = Arc::new(Mutex::new((0, ScalingProfile::default(), EngineConfig::default())));
+        let region = CaptureRegion { left: 0, top: 0, width: 64, height: 64 };
+        run_scaling_session_with_live(0, region, RECT::default(), ScalingProfile::default(), EngineConfig::default(),
+            settings, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)),
+            SessionReporter { callback: None, telemetry: telemetry.clone() }, None, None);
+        telemetry.lock().unwrap().dropped_outputs += 3;
+        assert_eq!(stats_hud::snapshot(&ctx.device, &telemetry, 60, 120).dropped_outputs, 3);
+        assert_eq!(telemetry.lock().unwrap().dropped_outputs, 20);
+    }
+
+    #[test]
     fn failed_render_session_publishes_error_and_finishes() {
         let telemetry = Arc::new(Mutex::new(EngineTelemetry {
             status: StatusCode::Active as i32,
@@ -4454,6 +4592,15 @@ mod tests {
     }
 
     #[test]
+    fn a_still_picture_is_drawn_once_as_captured() {
+        let mut unsettled = Some(2.0);
+        assert!(!settles(&mut unsettled, 2.09), "the next capture may still come");
+        assert!(settles(&mut unsettled, 2.11), "a generated picture must not stay on screen");
+        assert!(!settles(&mut unsettled, 3.0), "once is enough");
+        assert!(!settles(&mut None, 3.0), "the capture itself was shown");
+    }
+
+    #[test]
     fn cursor_fallback_uses_the_frame_being_presented() {
         assert!(source_has_embedded_cursor(None, Some(true)));
         assert!(!source_has_embedded_cursor(Some(false), Some(true)));
@@ -4546,10 +4693,48 @@ mod tests {
     }
 
     #[test]
+    fn move_during_generation_ends_batch_and_preserves_resize() {
+        let mut state = flowscale_overlay::WatchedWindowState { focused: true, minimized: false, destroyed: false, location_dirty: false, foreground_hwnd: 1 };
+        let mut dirty = false;
+        assert!(!interrupt_output_batch(state, &mut dirty));
+        state.location_dirty = true;
+        let interrupted = interrupt_output_batch(state, &mut dirty);
+        assert_eq!((interrupted, dirty), (true, true));
+        state.location_dirty = false;
+        assert!(interrupt_output_batch(state, &mut dirty) && dirty);
+    }
+
+    #[test]
     fn pointer_change_blends_only_while_the_capture_is_switched() {
         assert!(pointer_allows_blend(false, true, true), "the pointer's first frame must not stall the output");
         assert!(!pointer_allows_blend(false, true, false) && !pointer_allows_blend(true, false, false));
         assert!(pointer_allows_blend(true, true, false) && pointer_allows_blend(false, false, false));
+    }
+
+    #[test]
+    fn replacement_capture_rejects_failure_and_silence() {
+        struct Backend(bool);
+        impl CaptureBackend for Backend {
+            fn api(&self) -> CaptureApi { CaptureApi::Wgc }
+            fn start(&mut self) -> Result<(), CaptureError> { Ok(()) }
+            fn acquire_frame(&mut self, _: u32) -> Result<Option<CapturedFrame>, CaptureError> {
+                if self.0 { return Err(CaptureError::WgcItemClosed); }
+                thread::sleep(Duration::from_millis(2));
+                Ok(None)
+            }
+            fn ready_len(&self) -> usize { 0 }
+            fn stop(&mut self) {}
+        }
+        let accepted = [true, false].map(|fail| {
+            let mut pending = Some(PendingCapture::spawn(0.0, move || Some(Box::new(Backend(fail)))));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(next) = PendingCapture::take_ready(&mut pending) { break next.is_some(); }
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        assert_eq!(accepted, [false, false]);
     }
 
     #[test]
@@ -4631,6 +4816,17 @@ mod tests {
                 .map(|(_, texture)| ctx.create_srv(texture, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap());
             assert!(current.is_none());
             assert_eq!(current.as_ref().or(previous.as_ref()), previous.as_ref());
+        }
+    }
+
+    #[test]
+    fn dxgi_start_rejects_clipped_capture_regions() {
+        let desktop = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let region = CaptureRegion { left: 10, top: 10, width: 640, height: 480 };
+        let start = |left, top| dxgi_start_region(RECT { left, top, right: left + 660, bottom: top + 500 }, desktop, region);
+        assert!(start(-10, -10).is_some());
+        for (x, y) in [(-11, 0), (0, -11), (1271, 0), (0, 591)] {
+            assert_eq!(start(x, y), None, "clipped capture at {x},{y}");
         }
     }
 
@@ -4811,6 +5007,15 @@ mod tests {
         let back: EngineTelemetry =
             serde_json::from_str(&json).expect("deserialize EngineTelemetry");
         assert_eq!(snap, back);
+    }
+
+    #[test]
+    fn output_change_refreshes_sdr_white() {
+        let hwnd = HWND::default();
+        let expected = flowscale_gpu::sdr_white_scale_for_window(hwnd).unwrap_or(1.0);
+        let mut white = expected + 1.0;
+        refresh_output_settings(hwnd, RECT { left: 0, top: 0, right: 64, bottom: 64 }, &mut white);
+        assert_eq!(white, expected);
     }
 
     #[test]
@@ -5320,6 +5525,20 @@ mod tests {
     }
 
     #[test]
+    fn dxgi_terminal_error_survives_focus_loss() {
+        let mailbox = CaptureMailbox::new(false);
+        let mut guard = mailbox.state.lock().unwrap();
+        guard.last_error = Some(CaptureError::DxgiRecoveryFailed("lost".into()));
+        for phase in ["focus lost", "refocused"] {
+            assert!(matches!(mailbox.take_poll(&mut guard).0, CapturePoll::Error(CaptureError::DxgiRecoveryFailed(_))),
+                "dead producer looked idle when {phase}");
+        }
+        guard.last_error = Some(CaptureError::DxgiDesktopUnavailable);
+        assert!(matches!(mailbox.take_poll(&mut guard).0, CapturePoll::Error(CaptureError::DxgiDesktopUnavailable)));
+        assert!(matches!(mailbox.take_poll(&mut guard).0, CapturePoll::Empty));
+    }
+
+    #[test]
     fn capture_producer_survives_dxgi_desktop_unavailable_and_resumes() {
         use std::sync::atomic::{AtomicBool, AtomicU32};
         let Ok(ctx) = D3d11Context::new(0) else {
@@ -5498,6 +5717,21 @@ mod tests {
         assert!(!should_skip_fg_for_gap(0, Some(1.0), 1.039, dt60));
         assert!(should_skip_fg_for_gap(0, Some(1.0), 1.048, dt60));
         assert!(should_skip_fg_for_gap(0, Some(1.0), 1.053, dt60));
+    }
+
+    #[test]
+    fn dxgi_initial_fallback_arms_delayed_retry() {
+        let mut profile = ScalingProfile { capture_api: CaptureApi::Dxgi, ..Default::default() };
+        let now = Instant::now();
+        for api in [CaptureApi::Wgc, CaptureApi::Gdi] {
+            let at = dxgi_retry_after_start(&profile, api, true);
+            assert!(!dxgi_retry_due(profile.capture_api, api, true, at, now, false));
+            assert!(dxgi_retry_due(profile.capture_api, api, true, at, Instant::now() + DXGI_RETRY_DELAY, false), "{api:?} never retries");
+            assert!(dxgi_retry_after_start(&profile, api, false).is_none());
+        }
+        assert!(dxgi_retry_after_start(&profile, CaptureApi::Dxgi, true).is_none());
+        profile.hdr_support = true;
+        assert!(dxgi_retry_after_start(&profile, CaptureApi::Wgc, true).is_none());
     }
 
     #[test]

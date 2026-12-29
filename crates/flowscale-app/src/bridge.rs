@@ -33,6 +33,8 @@ pub struct UiHotkeyBinding {
     pub ctrl: bool,
     pub alt: bool,
     pub shift: bool,
+    #[serde(default)]
+    pub win: bool,
     pub key: String,
     pub display: String,
 }
@@ -342,8 +344,14 @@ pub enum HostEvent {
     Toast(ToastPayload),
 }
 
-pub fn format_hotkey_display(ctrl: bool, alt: bool, shift: bool, key: &str) -> String {
-    let mut parts = Vec::with_capacity(4);
+pub fn format_hotkey_display(
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+    key: &str,
+) -> String {
+    let mut parts = Vec::with_capacity(5);
     if ctrl {
         parts.push("Ctrl");
     }
@@ -352,6 +360,9 @@ pub fn format_hotkey_display(ctrl: bool, alt: bool, shift: bool, key: &str) -> S
     }
     if shift {
         parts.push("Shift");
+    }
+    if win {
+        parts.push("Win");
     }
     let upper = key.trim().to_ascii_uppercase();
     if upper.is_empty() {
@@ -373,11 +384,12 @@ pub fn hotkey_to_ui(h: &HotkeyConfig) -> UiHotkeyBinding {
     } else {
         h.key.trim().to_owned()
     };
-    let display = format_hotkey_display(h.ctrl, h.alt, h.shift, &key);
+    let display = format_hotkey_display(h.ctrl, h.alt, h.shift, h.win, &key);
     UiHotkeyBinding {
         ctrl: h.ctrl,
         alt: h.alt,
         shift: h.shift,
+        win: h.win,
         key,
         display,
     }
@@ -397,7 +409,7 @@ pub fn ui_to_hotkey(ui: &UiHotkeyBinding) -> Result<HotkeyConfig, String> {
         ctrl: ui.ctrl,
         alt: ui.alt,
         shift: ui.shift,
-        win: false,
+        win: ui.win,
     })
 }
 
@@ -936,7 +948,7 @@ pub fn ui_to_engine_config(ui: &UiEngineConfig, prev: &EngineConfig) -> EngineCo
         ui.capture.frametime_buffer_reset_multiplier.max(1.1);
     cfg.capture.queue_draining_momentum = ui.capture.queue_draining_momentum.clamp(0.0, 1.0);
     cfg.capture.dedup = ui.capture.dedup;
-    cfg.lsfg.ui_detection_rate = ui.lsfg.ui_detection_rate.round().clamp(1.0, 60.0) as u32;
+    cfg.lsfg.ui_detection_rate = ui.lsfg.ui_detection_rate.round().clamp(0.0, 60.0) as u32;
     cfg.lsfg.ui_detection_threshold = ui.lsfg.ui_detection_threshold.clamp(0.0, 1.0);
     cfg.lsfg.real_timestamp_tolerance = ui.lsfg.real_timestamp_tolerance.max(0.0);
     cfg.lsfg.base_framerate_threshold = ui.lsfg.base_framerate_threshold.max(0.0);
@@ -1276,14 +1288,10 @@ impl AutoScaleTracker {
             self.retry_after = None;
         }
 
-        let Some(matched) = settings.find_matching_profile(exe_path, window_title) else {
+        let Some(matched) = settings.find_matching_auto_scale_profile(exe_path, window_title) else {
             self.reset();
             return AutoScaleAction::None;
         };
-        if !matched.auto_scale {
-            self.reset();
-            return AutoScaleAction::None;
-        }
 
         let delay = Duration::from_secs(matched.auto_scale_delay.clamp(0, 60) as u64);
         if self.pending_hwnd != fg_hwnd || self.pending_profile_id != matched.id {
@@ -1804,5 +1812,75 @@ mod tests {
             ),
             AutoScaleAction::None
         );
+    }
+
+    #[test]
+    fn ui_detection_rate_zero_is_preserved_through_bridge() {
+        let mut ui = engine_config_to_ui(&EngineConfig::default());
+        ui.lsfg.ui_detection_rate = 0.0;
+        let saved = ui_to_engine_config(&ui, &EngineConfig::default());
+        assert_eq!(saved.lsfg.ui_detection_rate, 0);
+
+        ui.lsfg.ui_detection_rate = -5.0;
+        assert_eq!(ui_to_engine_config(&ui, &EngineConfig::default()).lsfg.ui_detection_rate, 0);
+        ui.lsfg.ui_detection_rate = 120.0;
+        assert_eq!(ui_to_engine_config(&ui, &EngineConfig::default()).lsfg.ui_detection_rate, 60);
+    }
+
+    #[test]
+    fn hotkey_to_ui_includes_win_modifier_in_display() {
+        let hk = HotkeyConfig {
+            key: "S".to_owned(),
+            vk: 0x53,
+            ctrl: true,
+            alt: false,
+            shift: false,
+            win: true,
+        };
+        assert_eq!(hotkey_to_ui(&hk).display, "Ctrl + Win + S");
+
+        let win_only = HotkeyConfig {
+            key: "F10".to_owned(),
+            vk: 0x79,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: true,
+        };
+        assert_eq!(hotkey_to_ui(&win_only).display, "Win + F10");
+        assert_eq!(ui_to_hotkey(&hotkey_to_ui(&win_only)).unwrap(), win_only, "saving the shown hotkey changes nothing");
+    }
+
+    #[test]
+    fn auto_scale_picks_equally_specific_auto_profile_over_earlier_or_selected_non_auto() {
+        let mut settings = AppSettings::default();
+        settings.profiles.push(GameProfile {
+            id: "game-manual".to_owned(),
+            path: "game.exe".to_owned(),
+            auto_scale: false,
+            ..Default::default()
+        });
+        settings.profiles.push(GameProfile {
+            id: "game-auto".to_owned(),
+            path: "game.exe".to_owned(),
+            auto_scale: true,
+            auto_scale_delay: 0,
+            ..Default::default()
+        });
+        settings.selected_profile_id = "game-manual".to_owned();
+
+        let mut tracker = AutoScaleTracker::default();
+        match tracker.tick(
+            Instant::now(),
+            1001,
+            r"C:\Games\game.exe",
+            "Game",
+            false,
+            999,
+            &settings,
+        ) {
+            AutoScaleAction::Trigger(1001, p) => assert_eq!(p.id, "game-auto"),
+            other => panic!("expected Trigger for game-auto, got {other:?}"),
+        }
     }
 }

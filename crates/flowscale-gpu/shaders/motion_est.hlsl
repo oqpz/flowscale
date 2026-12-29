@@ -727,7 +727,7 @@ void Estimate(uint3 tid, uint3 groupId, uint3 groupThreadId, uint mode, bool all
             float2 seed = 0.0f;
             if (model.w == 1.0f && (mode & 16u) != 0u)
                 seed = model.x * PreviousMotion.Load(int3(tid.xy, 0)) + model.yz;
-            else if (model.w == 2.0f)
+            else if (model.w >= 2.0f)
             {
                 float2 halfSize = 0.5f * float2(FrameSize);
                 float2 p = (float2(center) + 0.5f) / halfSize - 1.0f;

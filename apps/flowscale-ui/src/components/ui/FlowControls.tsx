@@ -2,6 +2,7 @@ import {type CSSProperties, type ReactNode, useEffect, useId, useRef, useState} 
 import {createPortal} from 'react-dom';
 import {CheckIcon, ChevronDownIcon, XMarkIcon} from '@heroicons/react/24/outline';
 import {M3SwitchGlyph} from './M3Icons';
+import {numberFromDraft} from '../../numberDraft.js';
 
 export function FlowButton({
   label,
@@ -426,17 +427,41 @@ export function FlowNumber({
   disabledMessage?: string;
   onChange: (value: number) => void;
 }) {
-  const clamp = (n: number) => {
-    let next = n;
-    if (min !== undefined) next = Math.max(min, next);
-    if (max !== undefined) next = Math.min(max, next);
-    return Number(next.toFixed(3));
-  };
+  const [draft, setDraft] = useState<string | null>(null);
+  const isFocusedRef = useRef(false);
+  const lastEmittedRef = useRef<number | null>(null);
   // Alternating a/b restarts the M3 value pop keyframe on every step click; unset until the first click.
   const [bump, setBump] = useState(0);
-  const stepBy =(delta: number) => {
+
+  useEffect(() => {
+    if (isFocusedRef.current && lastEmittedRef.current !== null) {
+      lastEmittedRef.current = null;
+      return;
+    }
+    lastEmittedRef.current = null;
+    setDraft(null);
+  }, [value]);
+
+  const emitValue = (next: number) => {
+    if (next !== value) {
+      lastEmittedRef.current = next;
+      onChange(next);
+    }
+  };
+
+  const commitDraft = (raw: string) => {
+    const next = numberFromDraft(raw, min, max);
+    setDraft(null);
+    if (next !== null) emitValue(next);
+  };
+
+  const stepBy = (delta: number) => {
+    const base = draft !== null ? (numberFromDraft(draft, min, max) ?? value) : value;
+    const next = numberFromDraft((base + delta).toFixed(6), min, max); // 0.1 + 0.2
+    if (next === null) return;
+    setDraft(null);
     setBump((b) => b + 1);
-    onChange(clamp(value + delta));
+    emitValue(next);
   };
 
   return (
@@ -447,15 +472,33 @@ export function FlowNumber({
           type="number"
           className="fs-number-input"
           data-bump={bump === 0 ? undefined : bump % 2 ? 'a' : 'b'}
-          value={value}
+          value={draft ?? String(value)}
           min={min}
           max={max}
           step={step}
           disabled={disabled}
           aria-label={label}
+          onFocus={() => {
+            isFocusedRef.current = true;
+          }}
+          onBlur={(e) => {
+            isFocusedRef.current = false;
+            lastEmittedRef.current = null;
+            if (draft !== null) commitDraft(e.currentTarget.value);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && draft !== null) {
+              commitDraft(e.currentTarget.value);
+            }
+          }}
           onChange={(e) => {
-            const parsed = Number(e.target.value);
-            if (!Number.isNaN(parsed)) onChange(parsed);
+            const raw = e.target.value;
+            setDraft(raw);
+            const parsed = numberFromDraft(raw);
+            const clamped = numberFromDraft(raw, min, max);
+            if (parsed !== null && parsed === clamped) {
+              emitValue(parsed);
+            }
           }}
         />
         {units && <span className="fs-number-unit">{units}</span>}
@@ -587,14 +630,17 @@ export function FlowCrossfade({
   const settledRef = useRef<{key: string; node: ReactNode}>({key: activeKey, node: children});
 
   useEffect(() => {
-    if (settledRef.current.key !== activeKey) {
+    if (settledRef.current.key !== activeKey && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       setExiting(settledRef.current);
-      settledRef.current = {key: activeKey, node: children};
-      const t = window.setTimeout(() => setExiting(null), 160);
-      return () => window.clearTimeout(t);
     }
     settledRef.current = {key: activeKey, node: children};
   }, [activeKey, children]);
+
+  useEffect(() => {
+    if (!exiting) return;
+    const t = window.setTimeout(() => setExiting(null), 160);
+    return () => window.clearTimeout(t);
+  }, [exiting]);
 
   const enterClass =
     direction === 'right'
@@ -606,7 +652,7 @@ export function FlowCrossfade({
   return (
     <div className={`fs-crossfade-stage ${className}`.trim()}>
       {exiting && (
-        <div key={`exit-${exiting.key}`} className="fs-crossfade-exit" aria-hidden="true">
+        <div key={`exit-${exiting.key}`} className="fs-crossfade-exit" aria-hidden="true" inert>
           {exiting.node}
         </div>
       )}

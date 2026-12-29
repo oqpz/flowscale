@@ -50,7 +50,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_FORMAT,
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIAdapter3, IDXGIDevice3, IDXGIFactory1,
@@ -132,6 +132,8 @@ pub const MOTION_LUMA_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mo
 pub const MOTION_SMOOTH_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/motion_smooth.cso"));
 const OUTLINE_CLASSIFY_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/outline_classify.cso"));
 const OUTLINE_REACH_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/outline_reach.cso"));
+const HUD_PANEL_OUTLINE_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hud_panel_outline.cso"));
+const HUD_PANEL_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hud_panel.cso"));
 pub const FRAME_INTERP_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/frame_interp.cso"));
 const FRAME_INTERP_FALLBACK_DXBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/frame_interp_fallback.cso"));
 const FRAME_INTERP_PROJECT_FLOW_DXBC: &[u8] =
@@ -483,6 +485,91 @@ fn update_constant_buffer_on<T: Copy>(
         context.Unmap(buf, 0);
     }
     Ok(())
+}
+
+/// Exact RGB check for BGRA capture copies whose sampled rows matched.
+pub struct FrameDiff {
+    device: ID3D11Device,
+    deferred: ID3D11DeviceContext,
+    shader: ID3D11ComputeShader,
+    params: ID3D11Buffer,
+    result: ID3D11Texture2D,
+    uav: ID3D11UnorderedAccessView,
+    staging: ID3D11Texture2D,
+}
+
+impl FrameDiff {
+    pub fn new(device: &ID3D11Device) -> Result<Self, GpuError> {
+        use windows::Win32::Graphics::Direct3D11::{D3D11_CPU_ACCESS_READ, D3D11_USAGE_STAGING};
+        let (mut deferred, mut shader, mut result, mut staging) = (None, None, None, None);
+        let mut desc = D3D11_TEXTURE2D_DESC {
+            Width: 1, Height: 1, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+            ..Default::default()
+        };
+        let error = |e: windows::core::Error| GpuError::D3d11(e.to_string());
+        unsafe {
+            device.CreateDeferredContext(0, Some(&mut deferred)).map_err(error)?;
+            device.CreateComputeShader(cso!("frame_diff")[0], None, Some(&mut shader)).map_err(error)?;
+            device.CreateTexture2D(&desc, None, Some(&mut result)).map_err(error)?;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            device.CreateTexture2D(&desc, None, Some(&mut staging)).map_err(error)?;
+        }
+        let (Some(deferred), Some(shader), Some(result), Some(staging)) = (deferred, shader, result, staging) else {
+            return Err(GpuError::D3d11("missing frame diff resources".into()));
+        };
+        let uav = create_uav_on(device, &result, DXGI_FORMAT_R32_UINT)?;
+        let params = create_constant_buffer_on::<[u32; 8]>(device)?;
+        Ok(Self { device: device.clone(), deferred, shader, params, result, uav, staging })
+    }
+
+    fn record(&self, current: &ID3D11Texture2D, previous: &ID3D11Texture2D, (w, h): (u32, u32),
+        skip: Option<(u32, u32, u32, u32)>) -> Result<windows::Win32::Graphics::Direct3D11::ID3D11CommandList, GpuError> {
+        let srvs = [
+            Some(create_srv_on(&self.device, current, DXGI_FORMAT_B8G8R8A8_UNORM)?),
+            Some(create_srv_on(&self.device, previous, DXGI_FORMAT_B8G8R8A8_UNORM)?),
+        ];
+        let (x0, x1, y0, y1) = skip.unwrap_or_default();
+        let ctx = &self.deferred;
+        update_constant_buffer_on(ctx, &self.params, &[w, h, 0, 0, x0, x1, y0, y1])?;
+        let mut list = None;
+        unsafe {
+            ctx.ClearUnorderedAccessViewUint(&self.uav, &[0; 4]);
+            ctx.CSSetShader(&self.shader, None);
+            ctx.CSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
+            ctx.CSSetShaderResources(0, Some(&srvs));
+            ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(self.uav.clone())), None);
+            ctx.Dispatch(w.div_ceil(16), h.div_ceil(16), 1);
+            ctx.CopyResource(&self.staging, &self.result);
+            ctx.FinishCommandList(false, Some(&mut list)).map_err(|e| GpuError::D3d11(e.to_string()))?;
+        }
+        list.ok_or_else(|| GpuError::D3d11("missing frame diff command list".into()))
+    }
+
+    pub fn queue(&self, context: &ID3D11DeviceContext, current: &ID3D11Texture2D, previous: &ID3D11Texture2D,
+        size: (u32, u32), skip: Option<(u32, u32, u32, u32)>) -> Result<(), GpuError> {
+        let list = self.record(current, previous, size, skip)?;
+        // The render thread can be between setting its compute bindings and dispatching.
+        unsafe {
+            context.ExecuteCommandList(&list, true);
+            context.Flush();
+        }
+        Ok(())
+    }
+
+    pub fn try_read(&self, context: &ID3D11DeviceContext) -> windows::core::Result<bool> {
+        use windows::Win32::Graphics::Direct3D11::{D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ};
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            context.Map(&self.staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped))?;
+            let changed = *mapped.pData.cast::<u32>() != 0;
+            context.Unmap(&self.staging, 0);
+            Ok(changed)
+        }
+    }
 }
 
 fn create_linear_clamp_sampler_on(device: &ID3D11Device) -> Result<ID3D11SamplerState, GpuError> {
@@ -1879,6 +1966,13 @@ struct InterpParams {
 const _: () = assert!(size_of::<InterpParams>() == 32 && std::mem::offset_of!(InterpParams, use_outline_mask) == 20);
 const _: () = assert!(std::mem::offset_of!(InterpParams, smooth_fast_turns) == 24);
 
+/// Cells of the hud_panel.hlsl grid: `Rows` in the shader, and as many columns as keep them square.
+const HUD_PANEL_ROWS: u32 = 135;
+fn hud_panel_cells(width: u32, height: u32) -> u32 {
+    // shortcut: a strip wider than 121:1 gets a grid too narrow for it; no game window is.
+    (width * HUD_PANEL_ROWS).div_ceil(height.max(1)).min(16384)
+}
+
 fn outline_input_matches(srv: &ID3D11ShaderResourceView, size: [u32; 2]) -> bool {
     let mut view = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
     unsafe { srv.GetDesc(&mut view) };
@@ -2002,6 +2096,7 @@ struct GpuTimerRing {
     slots: [GpuTimerSlot; GPU_TIMER_RING_LEN],
     write_idx: usize,
     last_timings: Option<GpuTimingSample>,
+    last_generated: Option<GpuTimingSample>,
     generation: u64,
 }
 
@@ -2015,6 +2110,7 @@ impl GpuTimerRing {
             ],
             write_idx: 0,
             last_timings: None,
+            last_generated: None,
             generation: 0,
         })
     }
@@ -2094,8 +2190,12 @@ impl GpuTimerRing {
             let upscale_ms = read_pair(&s.upscale_start, &s.upscale_end, s.upscale_recorded);
             if (s.motion_recorded && motion_ms.is_none()) || (s.interp_recorded && interp_ms.is_none()) || (s.upscale_recorded && upscale_ms.is_none()) { continue; }
             s.pending = false;
+            let sample = GpuTimingSample { generation: s.generation, motion_ms, interpolation_ms: interp_ms, upscale_ms };
+            if interp_ms.is_some() && self.last_generated.is_none_or(|last| s.generation > last.generation) {
+                self.last_generated = Some(sample);
+            }
             if self.last_timings.is_none_or(|last| s.generation > last.generation) {
-                self.last_timings = Some(GpuTimingSample { generation: s.generation, motion_ms, interpolation_ms: interp_ms, upscale_ms });
+                self.last_timings = Some(sample);
             }
         }
     }
@@ -2151,6 +2251,14 @@ pub struct ComputePipeline {
     outline_flags_uav: ID3D11UnorderedAccessView,
     outline_mask_srv: ID3D11ShaderResourceView,
     outline_mask_uav: ID3D11UnorderedAccessView,
+    /// See-through HUD panels, learned over the last pairs (hud_panel.hlsl).
+    cs_hud_panel_outline: ID3D11ComputeShader,
+    cs_hud_panel: ID3D11ComputeShader,
+    hud_outlasted_uav: ID3D11UnorderedAccessView,
+    hud_outline_srv: ID3D11ShaderResourceView,
+    hud_outline_uav: ID3D11UnorderedAccessView,
+    hud_panel_srv: ID3D11ShaderResourceView,
+    hud_panel_uav: ID3D11UnorderedAccessView,
     /// Bumped per motion pass; with the input SRVs it keys the cached outline mask.
     motion_pair_generation: std::sync::atomic::AtomicU64,
     outline_cache: Mutex<Option<OutlineCacheKey>>,
@@ -2387,6 +2495,14 @@ impl ComputePipeline {
         let tiles_y = (height.min(4096) + 2).div_ceil(16);
         let (_, outline_flags_srv, outline_flags_uav) = ctx.create_rw_texture(tiles_x * 32, tiles_y, DXGI_FORMAT_R32G32_UINT)?;
         let (_, outline_mask_srv, outline_mask_uav) = ctx.create_rw_texture(tiles_x * 32, tiles_y, DXGI_FORMAT_R32G32B32A32_UINT)?;
+        let (_, _, hud_outlasted_uav) = ctx.create_rw_texture(width.div_ceil(2), height.div_ceil(2), DXGI_FORMAT_R32_UINT)?;
+        let panel_cells = hud_panel_cells(width, height);
+        let (_, hud_outline_srv, hud_outline_uav) = ctx.create_rw_texture(panel_cells, HUD_PANEL_ROWS, DXGI_FORMAT_R8_UNORM)?;
+        let (_, hud_panel_srv, hud_panel_uav) = ctx.create_rw_texture(panel_cells, HUD_PANEL_ROWS, DXGI_FORMAT_R8_UNORM)?;
+        unsafe {
+            ctx.context.ClearUnorderedAccessViewUint(&hud_outlasted_uav, &[0; 4]);
+            ctx.context.ClearUnorderedAccessViewFloat(&hud_panel_uav, &[0.0; 4]);
+        }
 
         Ok(Self {
             cs_nearest: ctx.create_compute_shader(NEAREST_DXBC)?,
@@ -2420,6 +2536,13 @@ impl ComputePipeline {
             outline_flags_uav,
             outline_mask_srv,
             outline_mask_uav,
+            cs_hud_panel_outline: ctx.create_compute_shader(HUD_PANEL_OUTLINE_DXBC)?,
+            cs_hud_panel: ctx.create_compute_shader(HUD_PANEL_DXBC)?,
+            hud_outlasted_uav,
+            hud_outline_srv,
+            hud_outline_uav,
+            hud_panel_srv,
+            hud_panel_uav,
             motion_pair_generation: std::sync::atomic::AtomicU64::new(0),
             outline_cache: Mutex::new(None),
             projected_flow,
@@ -2480,6 +2603,11 @@ impl ComputePipeline {
     /// Returns the most recently resolved non-blocking GPU stage timings `(motion_ms, interp_ms, upscale_ms)`.
     pub fn last_gpu_timings(&self) -> Option<(f32, f32, f32)> {
         self.last_gpu_timing_sample().map(|sample| (sample.motion_ms.unwrap_or(0.0), sample.interpolation_ms.unwrap_or(0.0), sample.upscale_ms.unwrap_or(0.0)))
+    }
+
+    /// A later real output can resolve before the budget guard runs again.
+    pub fn last_generated_timing_sample(&self) -> Option<GpuTimingSample> {
+        self.timer_ring.lock().unwrap().last_generated
     }
 
     /// None stages were not dispatched in this generation, rather than unresolved zero timings.
@@ -3001,6 +3129,9 @@ impl ComputePipeline {
                 ctx.context.CSSetUnorderedAccessViews(0, 2, Some(null_uavs.as_ptr()), None);
             }
         }
+        if [w, h] == self.outline_frame_size {
+            self.find_hud_panels(ctx, prev_srv, curr_srv, &fine_params)?;
+        }
         *history = Some(MotionHistory {
             frame: curr_srv.clone(),
             size: [w, h],
@@ -3011,6 +3142,38 @@ impl ComputePipeline {
         {
             let ring = self.timer_ring.lock().unwrap();
             if ring.slots[ring.write_idx].active { unsafe { ctx.context.End(&ring.slots[ring.write_idx].motion_end) }; }
+        }
+        Ok(())
+    }
+
+    /// Learns from this pair where see-through HUD panels are (see hud_panel.hlsl). Once per pair: it counts.
+    fn find_hud_panels(
+        &self,
+        ctx: &D3d11Context,
+        prev_srv: &ID3D11ShaderResourceView,
+        curr_srv: &ID3D11ShaderResourceView,
+        params: &MotionParams,
+    ) -> Result<(), GpuError> {
+        let [w, h] = params.frame_size;
+        let params = MotionParams { flow_size: [self.flow_width, self.flow_height], ..*params };
+        ctx.update_constant_buffer(&self.motion_cb, &params)?;
+        unsafe {
+            ctx.context.ClearUnorderedAccessViewFloat(&self.hud_outline_uav, &[0.0; 4]);
+            ctx.context.CSSetShader(&self.cs_hud_panel_outline, None);
+            ctx.context.CSSetConstantBuffers(0, Some(&[Some(self.motion_cb.clone())]));
+            ctx.context.CSSetShaderResources(0, Some(&[Some(prev_srv.clone()), Some(curr_srv.clone()), Some(self.motion_srv.clone())]));
+            let uavs = [Some(self.hud_outlasted_uav.clone()), Some(self.hud_outline_uav.clone())];
+            ctx.context.CSSetUnorderedAccessViews(0, 2, Some(uavs.as_ptr()), None);
+            ctx.context.Dispatch(w.div_ceil(16), h.div_ceil(16), 1);
+
+            ctx.context.CSSetShader(&self.cs_hud_panel, None);
+            let uavs = [None, Some(self.hud_panel_uav.clone())];
+            ctx.context.CSSetUnorderedAccessViews(0, 2, Some(uavs.as_ptr()), None);
+            ctx.context.CSSetShaderResources(3, Some(&[Some(self.hud_outline_srv.clone())]));
+            self.dispatch_fg(ctx, hud_panel_cells(w, h).div_ceil(8), HUD_PANEL_ROWS.div_ceil(8));
+            ctx.context.CSSetShaderResources(0, Some(&[None, None, None, None]));
+            let null_uavs = [None, None];
+            ctx.context.CSSetUnorderedAccessViews(0, 2, Some(null_uavs.as_ptr()), None);
         }
         Ok(())
     }
@@ -3077,6 +3240,7 @@ impl ComputePipeline {
                     Some(self.raw_occlusion_srv.clone()),
                     Some(prev_srv.clone()),
                     Some(curr_srv.clone()),
+                    Some(self.global_motion.model_srv.clone()),
                 ]),
             );
             let (size, motion, confidence) = guide.map_or(
@@ -3091,7 +3255,7 @@ impl ComputePipeline {
             self.dispatch_fg(ctx, size[0].div_ceil(8), size[1].div_ceil(8));
 
             ctx.context
-                .CSSetShaderResources(0, Some(&[None, None, None, None]));
+                .CSSetShaderResources(0, Some(&[None, None, None, None, None]));
             let null_uavs = [None, None];
             ctx.context
                 .CSSetUnorderedAccessViews(0, 2, Some(null_uavs.as_ptr()), None);
@@ -3228,13 +3392,14 @@ impl ComputePipeline {
             ctx.context.CSSetShaderResources(5, Some(&[
                 Some(self.global_motion.model_srv.clone()),
                 use_outline_mask.then(|| self.outline_mask_srv.clone()),
+                ([w, h] == self.outline_frame_size).then(|| self.hud_panel_srv.clone()),
             ]));
             ctx.context
                 .CSSetUnorderedAccessViews(0, 1, Some(&Some(out_uav.clone())), None);
             self.dispatch_fg(ctx, w.div_ceil(8), h.div_ceil(8));
 
             ctx.context
-                .CSSetShaderResources(0, Some(&[None, None, None, None, None, None, None]));
+                .CSSetShaderResources(0, Some(&[None, None, None, None, None, None, None, None]));
             ctx.context
                 .CSSetUnorderedAccessViews(0, 1, Some(&None), None);
         }
@@ -3469,6 +3634,8 @@ mod tests {
             ("motion_coherence", MOTION_COHERENCE_DXBC),
             ("outline_classify", OUTLINE_CLASSIFY_DXBC),
             ("outline_reach", OUTLINE_REACH_DXBC),
+            ("hud_panel_outline", HUD_PANEL_OUTLINE_DXBC),
+            ("hud_panel", HUD_PANEL_DXBC),
             ("frame_interp", FRAME_INTERP_DXBC),
             ("frame_interp_fallback", FRAME_INTERP_FALLBACK_DXBC),
             ("frame_interp_project_flow", FRAME_INTERP_PROJECT_FLOW_DXBC),
@@ -4571,6 +4738,66 @@ mod tests {
         );
         if h == 1080 && flow_scale == 50 && preset == "Balanced" {
             assert!(median <= 1.80, "Balanced 50% motion + interpolation exceeds 1.80 ms budget");
+        }
+    }
+
+    #[test]
+    fn frame_diff_preserves_immediate_compute_state() {
+        let Ok(ctx) = D3d11Context::new(0) else { eprintln!("requires D3D11 hardware"); return };
+        let diff = FrameDiff::new(&ctx.device).unwrap();
+        let (a, _, _) = ctx.create_rw_texture(64, 64, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        let (b, _, _) = ctx.create_rw_texture(64, 64, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        let shader = ctx.create_compute_shader(NEAREST_DXBC).unwrap();
+        let (_, srv, _) = ctx.create_rw_texture(64, 64, DXGI_FORMAT_R32_FLOAT).unwrap();
+        let (_, _, uav) = ctx.create_rw_texture(64, 64, DXGI_FORMAT_R32_UINT).unwrap();
+        let cb = ctx.create_constant_buffer::<[u32; 4]>().unwrap();
+        let (mut cs, mut t, mut u, mut b0) = (None, [None], [None], [None]);
+        unsafe {
+            ctx.context.CSSetShader(&shader, None);
+            ctx.context.CSSetShaderResources(0, Some(&[Some(srv.clone())]));
+            ctx.context.CSSetUnorderedAccessViews(0, 1, Some(&Some(uav.clone())), None);
+            ctx.context.CSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+            diff.queue(&ctx.context, &a, &b, (64, 64), None).unwrap();
+            ctx.context.CSGetShader(&mut cs, None, None);
+            ctx.context.CSGetShaderResources(0, Some(&mut t));
+            ctx.context.CSGetUnorderedAccessViews(0, Some(&mut u));
+            ctx.context.CSGetConstantBuffers(0, Some(&mut b0));
+        }
+        assert_eq!(cs, Some(shader));
+        assert_eq!(t, [Some(srv)]);
+        assert_eq!(u, [Some(uav)]);
+        assert_eq!(b0, [Some(cb)]);
+    }
+
+    #[test]
+    fn fixed_2x_keeps_generated_timing_after_real_output() {
+        let Ok(ctx) = D3d11Context::new(0) else { return };
+        let pipeline = ComputePipeline::new_with_flow_scale(&ctx, 128, 128, 50).unwrap();
+        let texture = || ctx.create_rw_texture(128, 128, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        let (_, prev, _) = texture();
+        let (_, curr, _) = texture();
+        let (_, generated, target) = texture();
+        let (_, _, out) = texture();
+        for pair in 1..=2 {
+            pipeline.dispatch_motion_est(&ctx, &prev, &curr, 128, 128, 8).unwrap();
+            pipeline.dispatch_frame_interp_ex(&ctx, &prev, &curr, &target, 128, 128, 0.5, 0.15).unwrap();
+            for src in [&generated, &curr] {
+                pipeline.dispatch_upscale(&ctx, ScalingType::Nearest, src, &out, 128, 128, 128, 128, 0).unwrap();
+            }
+            unsafe { ctx.context.Flush() };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut ring = pipeline.timer_ring.lock().unwrap();
+            while ring.slots.iter().any(|slot| slot.pending) {
+                assert!(std::time::Instant::now() < deadline, "timings not resolved");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                ring.finish_frame_and_poll(&ctx.context);
+            }
+            drop(ring);
+            let real = pipeline.last_gpu_timing_sample().unwrap();
+            assert_eq!((real.generation, real.interpolation_ms), (2 * pair, None));
+            let fg = pipeline.last_generated_timing_sample().unwrap();
+            assert_eq!(fg.generation, 2 * pair - 1);
+            assert!(fg.interpolation_ms.is_some());
         }
     }
 

@@ -7,4 +7,5 @@ license.workspace = true
 [dependencies]
 flowscale-abi.workspace = true
 flowscale-config.workspace = true
+flowscale-gpu.workspace = true
 windows.workspace = true

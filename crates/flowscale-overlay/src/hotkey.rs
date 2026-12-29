@@ -88,6 +88,11 @@ pub fn key_name_to_vk(name: &str) -> Option<u32> {
         "DOWN" => Some(0x28),
         "PAUSE" => Some(0x13),
         "CAPSLOCK" => Some(0x14),
+        "NUMPADMULTIPLY" => Some(0x6A),
+        "NUMPADADD" => Some(0x6B),
+        "NUMPADSUBTRACT" => Some(0x6D),
+        "NUMPADDECIMAL" => Some(0x6E),
+        "NUMPADDIVIDE" => Some(0x6F),
         _ => None,
     };
     if named.is_some() {
@@ -113,6 +118,11 @@ pub fn vk_to_key_name(vk: u32) -> String {
         0x30..=0x39 | 0x41..=0x5A => String::from(vk as u8 as char),
         0x70..=0x87 => format!("F{}", vk - 0x6F),
         0x60..=0x69 => format!("Numpad{}", vk - 0x60),
+        0x6A => "NumpadMultiply".to_owned(),
+        0x6B => "NumpadAdd".to_owned(),
+        0x6D => "NumpadSubtract".to_owned(),
+        0x6E => "NumpadDecimal".to_owned(),
+        0x6F => "NumpadDivide".to_owned(),
         0x20 => "Space".to_owned(),
         0x09 => "Tab".to_owned(),
         0x0D => "Enter".to_owned(),
@@ -307,6 +317,8 @@ struct HookEntry {
     id: u64,
     binding: Mutex<HotkeyBinding>,
     key_held: AtomicBool,
+    /// Last key-down of the bound key, in the hook events' clock (ms).
+    last_down: AtomicU32,
     thread_id: AtomicU32,
     callback: Arc<dyn Fn() + Send + Sync>,
 }
@@ -318,6 +330,53 @@ fn hook_entries() -> &'static Mutex<Vec<Arc<HookEntry>>> {
 
 fn is_vk_down(vk: u16) -> bool {
     (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0
+}
+
+fn is_vk_down_u32(vk: u32) -> bool {
+    u16::try_from(vk).ok().is_some_and(is_vk_down)
+}
+
+fn initial_key_held(binding: HotkeyBinding, is_down: impl Fn(u32) -> bool) -> bool {
+    is_down(binding.vk)
+}
+
+/// Windows repeats a held key at most a second apart (its longest repeat delay).
+const MAX_REPEAT_GAP_MS: u32 = 1_100;
+
+/// Whether the bound key has stayed down since its last key-down. A program that swallows the key keeps it
+/// "up" for Windows while it repeats, so a short gap counts as held too.
+fn key_still_held(physically_down: bool, now_ms: u32, last_down_ms: u32) -> bool {
+    physically_down || now_ms.wrapping_sub(last_down_ms) <= MAX_REPEAT_GAP_MS
+}
+
+/// Advances `key_held` for one hook event and returns `(next_held, should_trigger)`.
+/// `binding_key_physically_down` is `key_still_held`, read before Windows applies this event.
+fn step_hotkey_event(
+    binding: HotkeyBinding,
+    key_held: bool,
+    is_down: bool,
+    vk: u32,
+    mods: (bool, bool, bool, bool),
+    binding_key_physically_down: bool,
+) -> (bool, bool) {
+    // A lost key-up leaves `key_held` stuck true; clear it once the key is physically up.
+    let held = key_held && binding_key_physically_down;
+    if is_down {
+        let (ctrl, alt, shift, win) = mods;
+        if vk == binding.vk
+            && ctrl == binding.ctrl
+            && alt == binding.alt
+            && shift == binding.shift
+            && win == binding.win
+        {
+            return (true, !held);
+        }
+        (held, false)
+    } else if vk == binding.vk || modifier_used_in_binding(&binding, vk) {
+        (false, false)
+    } else {
+        (held, false)
+    }
 }
 
 fn modifier_used_in_binding(b: &HotkeyBinding, vk: u32) -> bool {
@@ -343,22 +402,39 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
-        let snapshot: Vec<Arc<HookEntry>> = { hook_entries().lock().unwrap().clone() };
-        if is_down {
-            let ctrl = is_vk_down(VK_CONTROL.0);
-            let alt = is_vk_down(VK_MENU.0);
-            let shift = is_vk_down(VK_SHIFT.0);
-            let win = is_vk_down(VK_LWIN.0) || is_vk_down(VK_RWIN.0);
+        if is_down || is_up {
+            let snapshot: Vec<Arc<HookEntry>> = { hook_entries().lock().unwrap().clone() };
+            let mods = if is_down {
+                (
+                    is_vk_down(VK_CONTROL.0),
+                    is_vk_down(VK_MENU.0),
+                    is_vk_down(VK_SHIFT.0),
+                    is_vk_down(VK_LWIN.0) || is_vk_down(VK_RWIN.0),
+                )
+            } else {
+                (false, false, false, false)
+            };
 
             for entry in &snapshot {
-                let b = *entry.binding.lock().unwrap();
-                if kb.vkCode == b.vk
-                    && ctrl == b.ctrl
-                    && alt == b.alt
-                    && shift == b.shift
-                    && win == b.win
-                    && !entry.key_held.swap(true, Ordering::SeqCst)
-                {
+                let trigger = {
+                    let guard = entry.binding.lock().unwrap();
+                    let b = *guard;
+                    let held = entry.key_held.load(Ordering::SeqCst);
+                    let physically_down = held
+                        && key_still_held(
+                            is_vk_down_u32(b.vk),
+                            kb.time,
+                            entry.last_down.load(Ordering::SeqCst),
+                        );
+                    let (next_held, trigger) =
+                        step_hotkey_event(b, held, is_down, kb.vkCode, mods, physically_down);
+                    entry.key_held.store(next_held, Ordering::SeqCst);
+                    if is_down && kb.vkCode == b.vk {
+                        entry.last_down.store(kb.time, Ordering::SeqCst);
+                    }
+                    trigger
+                };
+                if trigger {
                     let tid = entry.thread_id.load(Ordering::Acquire);
                     if tid != 0 {
                         let _ = PostThreadMessageW(
@@ -368,13 +444,6 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                             LPARAM(0),
                         );
                     }
-                }
-            }
-        } else if is_up {
-            for entry in &snapshot {
-                let b = *entry.binding.lock().unwrap();
-                if kb.vkCode == b.vk || modifier_used_in_binding(&b, kb.vkCode) {
-                    entry.key_held.store(false, Ordering::SeqCst);
                 }
             }
         }
@@ -438,7 +507,8 @@ impl GlobalHotkeyHook {
         let entry = Arc::new(HookEntry {
             id,
             binding: Mutex::new(binding),
-            key_held: AtomicBool::new(false),
+            key_held: AtomicBool::new(initial_key_held(binding, is_vk_down_u32)),
+            last_down: AtomicU32::new(0),
             thread_id: AtomicU32::new(0),
             callback: Arc::new(on_trigger),
         });
@@ -532,8 +602,11 @@ impl GlobalHotkeyHook {
 
     /// Dynamically updates the active hotkey binding without reinstalling the Win32 hook.
     pub fn update_hotkey(&self, binding: HotkeyBinding) {
-        *self.entry.binding.lock().unwrap() = binding;
-        self.entry.key_held.store(false, Ordering::SeqCst);
+        let mut guard = self.entry.binding.lock().unwrap();
+        *guard = binding;
+        self.entry
+            .key_held
+            .store(initial_key_held(binding, is_vk_down_u32), Ordering::SeqCst);
     }
 
     pub fn binding(&self) -> HotkeyBinding {
@@ -628,5 +701,88 @@ mod tests {
             .unwrap()
             .vk
             != binding.vk));
+    }
+
+    #[test]
+    fn numpad_operator_keys_roundtrip_vk_and_name() {
+        let cases = [
+            ("NumpadMultiply", 0x6Au32),
+            ("NumpadAdd", 0x6B),
+            ("NumpadSubtract", 0x6D),
+            ("NumpadDecimal", 0x6E),
+            ("NumpadDivide", 0x6F),
+        ];
+        for (name, vk) in cases {
+            assert_eq!(key_name_to_vk(name), Some(vk), "{name}");
+            assert_eq!(key_name_to_vk(&name.to_ascii_lowercase()), Some(vk));
+            assert_eq!(vk_to_key_name(vk), name);
+        }
+    }
+
+    #[test]
+    fn lost_key_up_recovers_while_autorepeat_stays_suppressed() {
+        let binding = HotkeyBinding::default();
+        let mods = (true, true, false, false);
+
+        // Initial press: GetAsyncKeyState still reports the key up inside WH_KEYBOARD_LL.
+        let (held, trigger) = step_hotkey_event(binding, false, true, binding.vk, mods, false);
+        assert_eq!((held, trigger), (true, true));
+
+        // Auto-repeat while physically held must not re-fire.
+        let (held, trigger) = step_hotkey_event(binding, held, true, binding.vk, mods, true);
+        assert_eq!((held, trigger), (true, false));
+
+        // Lost key-up (e.g. UAC/Win+L): next fresh press sees the key physically up and fires.
+        let (held, trigger) = step_hotkey_event(binding, held, true, binding.vk, mods, false);
+        assert_eq!((held, trigger), (true, true));
+
+        // Subsequent auto-repeat stays suppressed, and normal key-up clears held state.
+        let (held, trigger) = step_hotkey_event(binding, held, true, binding.vk, mods, true);
+        assert_eq!((held, trigger), (true, false));
+        let (held, trigger) = step_hotkey_event(binding, held, false, binding.vk, mods, true);
+        assert_eq!((held, trigger), (false, false));
+    }
+
+    #[test]
+    fn rebind_while_new_key_is_held_suppresses_immediate_autorepeat() {
+        let binding = HotkeyBinding {
+            vk: 0x79,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: false,
+        };
+        let mods = (false, false, false, false);
+
+        let held = initial_key_held(binding, |vk| vk == 0x79);
+        assert!(held);
+        // Auto-repeat right after rebinding must not trigger immediately.
+        let (held, trigger) = step_hotkey_event(binding, held, true, binding.vk, mods, true);
+        assert_eq!((held, trigger), (true, false));
+        // After releasing and pressing again, the new binding fires.
+        let (held, trigger) = step_hotkey_event(binding, held, false, binding.vk, mods, true);
+        assert_eq!((held, trigger), (false, false));
+        let (held, trigger) = step_hotkey_event(binding, held, true, binding.vk, mods, false);
+        assert_eq!((held, trigger), (true, true));
+
+        assert!(!initial_key_held(binding, |_| false));
+    }
+
+    #[test]
+    fn a_hotkey_swallowed_by_another_program_fires_once_per_press() {
+        let binding = HotkeyBinding::default();
+        let mods = (true, true, false, false);
+        let (mut held, mut last_down, mut fired) = (false, 0, Vec::new());
+        // Held from 10.0 s (first repeat after the longest delay), pressed again at 20.0 s.
+        for now in [10_000, 11_000, 11_033, 11_066, 20_000] {
+            let still_held = held && key_still_held(false, now, last_down);
+            let (next, trigger) =
+                step_hotkey_event(binding, held, true, binding.vk, mods, still_held);
+            (held, last_down) = (next, now);
+            if trigger {
+                fired.push(now);
+            }
+        }
+        assert_eq!(fired, [10_000, 20_000]);
     }
 }

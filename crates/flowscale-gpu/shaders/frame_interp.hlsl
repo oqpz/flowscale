@@ -16,6 +16,7 @@ Texture2D<float> OcclusionMask : register(t3);
 Texture2D<uint> ProjectedFlow : register(t4);
 Texture2D<float4> GlobalModel : register(t5); // texel 0 stores camera, texel 1 scroll, texel 5.w the w=3 fit ratio
 Texture2D<uint4> OutlineMask : register(t6); // StaticOutline's axial walks, exact (outline_classify/reach)
+Texture2D<float> HudPanel : register(t7); // 1 inside a see-through HUD panel (hud_panel)
 RWTexture2D<uint> Projection : register(u1);
 RWTexture2D<float4> OutputFrame : register(u0);
 SamplerState LinearClamp : register(s0);
@@ -420,112 +421,87 @@ void project_flow(uint3 tid : SV_DispatchThreadID)
     ProjectFlow(tid.xy, flowSize);
 }
 
-float4 SmoothFastTurnSample(uint2 pixel, float3 turn)
+// Where a turn (roll, yaw, vertical shift, see wide_yaw.hlsl) takes a point of Prev, both in -1..1.
+float2 Turned(float2 p, float3 turn)
 {
-    float2 frame = float2(FrameSize);
-    float2 invFrame = 1.0f / frame;
-    float2 uv = (float2(pixel) + 0.5f) / frame;
-    float aspect = frame.x / frame.y;
-    float partialYaw = tan(Alpha * atan(turn.y));
+    float2 q = float2(p.x + turn.y, p.y * sqrt(1.0f + turn.y * turn.y)) / max(1.0f - turn.y * p.x, 0.1f);
+    float rollSin, rollCos;
+    sincos(turn.x, rollSin, rollCos);
+    float aspect = float(FrameSize.x) / float(FrameSize.y);
+    return float2(rollCos * q.x + rollSin * q.y / aspect, -rollSin * q.x * aspect + rollCos * q.y + turn.z);
+}
 
-    // Invert the partial turn: undo vertical shift, roll, then yaw.
+// The cell moves with the turn, not with a layer on top of the world.
+bool Turns(int2 cell, float3 turn, uint2 flowSize)
+{
+    float2 p = 2.0f * (float2(cell) + 0.5f) / float2(flowSize) - 1.0f;
+    float2 off = MotionVectors.Load(int3(cell, 0)) - 0.5f * (Turned(p, turn) - p) * float2(FrameSize);
+    return dot(off, off) < 144.0f;
+}
+
+// The same shape at the same place in both frames of a fast turn: HUD.
+bool FixedOnScreen(float2 uv)
+{
+    float2 texel = 1.0f / float2(FrameSize);
+    float2 shape = InPlaceStructureError(uv, texel);
+    // Inside a thick stroke (an icon) there is no shape, but both sides of it differ in both frames.
+    float3 p = PrevFrame.SampleLevel(LinearClamp, uv, 0).rgb;
+    float3 c = CurrFrame.SampleLevel(LinearClamp, uv, 0).rgb;
+    const float2 sides[4] = { float2(10, 0), float2(-10, 0), float2(0, 10), float2(0, -10) };
+    bool4 apart;
+    [unroll] for (int i = 0; i < 4; ++i)
+    {
+        float2 at = uv + sides[i] * texel;
+        apart[i] = min(length(PrevFrame.SampleLevel(LinearClamp, at, 0).rgb - p),
+            length(CurrFrame.SampleLevel(LinearClamp, at, 0).rgb - c)) > 0.15f;
+    }
+    return (shape.y > 0.04f && shape.x < 0.3f * shape.y)
+        || (length(p - c) < 0.08f && ((apart.x && apart.y) || (apart.z && apart.w)));
+}
+
+// In a fast turn the field bends too much to be read cell by cell: the world is drawn by the exact turn.
+// False where a layer lies on top (a weapon, the HUD) or neither frame shows the world.
+bool TurningWorld(float2 uv, float3 turn, uint2 flowSize, out float4 color)
+{
+    int2 maxFlow = int2(flowSize) - 1;
+    uint top = ProjectedFlow.Load(int3(int2(uv * float2(flowSize)), 0));
+    bool covered = (top != 0xffffffffu && !Turns(int2(top & 0xfffu, (top >> 12) & 0xfffu), turn, flowSize)) || FixedOnScreen(uv);
+    // Undo the part of the turn done by now: vertical shift, roll, yaw.
+    float aspect = float(FrameSize.x) / float(FrameSize.y);
+    float yaw = tan(Alpha * atan(turn.y));
     float2 p = 2.0f * uv - 1.0f;
     p.y -= Alpha * turn.z;
     float rollSin, rollCos;
     sincos(-Alpha * turn.x, rollSin, rollCos);
-    float2 q = float2(rollCos * p.x + rollSin * p.y / aspect, -rollSin * p.x * aspect + rollCos * p.y);
-    float prevDenom = 1.0f + partialYaw * q.x;
-    float2 pPrev = float2(q.x - partialYaw, sqrt(1.0f + partialYaw * partialYaw) * q.y) / max(prevDenom, 0.1f);
+    p = float2(rollCos * p.x + rollSin * p.y / aspect, -rollSin * p.x * aspect + rollCos * p.y);
+    p = float2(p.x - yaw, sqrt(1.0f + yaw * yaw) * p.y) / max(1.0f + yaw * p.x, 0.1f);
+    float2 before = 0.5f * p + 0.5f;
+    float2 after = 0.5f * Turned(p, turn) + 0.5f;
 
-    // Map that same point forward through the full turn. The divisor floors keep invalid taps finite.
-    float currDenom = 1.0f - turn.y * pPrev.x;
-    q = float2(pPrev.x + turn.y, sqrt(1.0f + turn.y * turn.y) * pPrev.y) / max(currDenom, 0.1f);
-    sincos(turn.x, rollSin, rollCos);
-    float2 pCurr = float2(rollCos * q.x + rollSin * q.y / aspect, -rollSin * q.x * aspect + rollCos * q.y + turn.z);
-    float2 uvPrev = 0.5f * pPrev + 0.5f;
-    float2 uvCurr = 0.5f * pCurr + 0.5f;
-    float2 border = 0.5f * invFrame;
-    bool prevDenomOk = prevDenom > 0.1f;
-    bool currDenomOk = prevDenomOk && currDenom > 0.1f;
-    bool prevValid = prevDenomOk && all(uvPrev >= border) && all(uvPrev <= 1.0f - border);
-    bool currValid = currDenomOk && all(uvCurr >= border) && all(uvCurr <= 1.0f - border);
-    float4 prevSample = PrevFrame.SampleLevel(LinearClamp, saturate(uvPrev), 0);
-    float4 currSample = CurrFrame.SampleLevel(LinearClamp, saturate(uvCurr), 0);
-    float diff = length(prevSample.rgb - currSample.rgb);
-    float4 warped = prevValid && currValid ? lerp(prevSample, currSample, Alpha)
-        : (prevValid || (!currValid && Alpha < 0.5f) ? prevSample : currSample);
-    [branch] if (UiThreshold > 0.0f)
+    float2 border = 0.5f / float2(FrameSize);
+    bool seenBefore = all(before >= border) && all(before <= 1.0f - border);
+    bool seenAfter = all(after >= border) && all(after <= 1.0f - border);
+    bool matched = !seenBefore; // a turning cell of Prev landed here and looks the same, or Prev did not reach this far
+    [unroll] for (int i = 0; i < 4; ++i)
     {
-        float4 linearPrev = PrevFrame.Load(int3(pixel, 0));
-        float4 linearCurr = CurrFrame.Load(int3(pixel, 0));
-        float4 hudTarget = lerp(linearPrev, linearCurr, Alpha);
-        float staticDiff = length(linearPrev.rgb - linearCurr.rgb);
-        float uiGate = min(UiThreshold * 0.45f, 0.22f);
-        float staticMask = 0.0f;
-        [branch] if (staticDiff < uiGate)
-            staticMask = StationaryHudMask(uv, invFrame, linearPrev.rgb, linearCurr.rgb,
-                staticDiff, diff, uiGate, false, true);
-
-        [branch] if (!prevValid || !currValid || diff > 0.22f)
+        int2 corner = int2(i & 1, i >> 1);
+        seenBefore = seenBefore && Turns(clamp(int2(floor(before * float2(flowSize) - 0.5f)) + corner, int2(0, 0), maxFlow), turn, flowSize);
+        int2 cell = clamp(int2(floor(after * float2(flowSize) - 0.5f)) + corner, int2(0, 0), maxFlow);
+        uint landed = ProjectedFlow.Load(int3(cell + int2(0, flowSize.y), 0));
+        if (landed != 0xffffffffu)
         {
-            bool blockPrev = false;
-            bool blockCurr = false;
-            float prevContrast = min(length(prevSample.rgb - linearPrev.rgb), length(prevSample.rgb - linearCurr.rgb));
-            float currContrast = min(length(currSample.rgb - linearPrev.rgb), length(currSample.rgb - linearCurr.rgb));
-            [branch] if (prevValid && prevContrast > 0.22f)
-            {
-                float2 prevShape = InPlaceStructureError(uvPrev, invFrame);
-                blockPrev = prevShape.y > 0.04f && prevShape.x < 0.03f
-                    && length(prevSample.rgb - CurrFrame.SampleLevel(LinearClamp, uvPrev, 0).rgb) < 0.25f * prevContrast;
-            }
-            [branch] if (currValid && currContrast > 0.22f)
-            {
-                float2 currShape = InPlaceStructureError(uvCurr, invFrame);
-                blockCurr = currShape.y > 0.04f && currShape.x < 0.03f
-                    && length(currSample.rgb - PrevFrame.SampleLevel(LinearClamp, uvCurr, 0).rgb) < 0.25f * currContrast;
-            }
-            if (blockPrev || blockCurr)
-                warped = prevValid && !blockPrev ? prevSample : currValid && !blockCurr ? currSample : hudTarget;
+            bool turns = Turns(int2(landed & 0xfffu, (landed >> 12) & 0xfffu), turn, flowSize);
+            bool fits = float(landed >> 24) < 0.15f * 254.0f;
+            matched = matched || (turns && fits);
+            seenAfter = seenAfter && (turns || !fits);
         }
-
-        float insideOutline = 0.0f;
-        [branch] if (staticDiff > 0.02f || staticDiff < 0.004f)
-        {
-#ifdef OUTLINE_AXIAL_FALLBACK
-            float axial = 1.0f;
-#else
-            float axial = AxialEnclosure(pixel);
-#endif
-            [branch] if (axial != 0.0f)
-                insideOutline = StaticOutline(uv, invFrame, false, (uvPrev - uv) * frame, (uvCurr - uv) * frame, axial);
-        }
-        float3 prevChroma = Chroma(linearPrev.rgb);
-        float3 currChroma = Chroma(linearCurr.rgb);
-        float3 warpedChroma = Chroma(warped.rgb);
-        float changedHue = smoothstep(0.045f, 0.15f, length(warpedChroma - currChroma));
-        float colorAnchor = StationaryChroma(prevChroma, currChroma) * changedHue;
-        [branch] if (colorAnchor > 0.0f)
-        {
-            const float2 dirs[4] = { float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1) };
-            bool nearBoundary = false;
-            [unroll] for (int d = 0; d < 4; ++d)
-            {
-                [unroll] for (int step = 1; step <= 2; ++step)
-                {
-                    float2 at = saturate(uv + dirs[d] * (4.0f * float(step)) * invFrame);
-                    float3 pN = PrevFrame.SampleLevel(LinearClamp, at, 0).rgb;
-                    float3 qN = CurrFrame.SampleLevel(LinearClamp, at, 0).rgb;
-                    if (length(pN - linearPrev.rgb) > 0.12f && length(qN - linearCurr.rgb) > 0.12f)
-                        nearBoundary = true;
-                }
-            }
-            if (!nearBoundary)
-                colorAnchor = 0.0f;
-        }
-        staticMask = max(staticMask, colorAnchor);
-        warped = lerp(warped, hudTarget, max(staticMask, insideOutline));
     }
-    return warped;
+    seenBefore = seenBefore && !FixedOnScreen(before);
+    seenAfter = seenAfter && matched && !FixedOnScreen(after);
+    float4 a = PrevFrame.SampleLevel(LinearClamp, before, 0);
+    float4 b = CurrFrame.SampleLevel(LinearClamp, after, 0);
+    color = seenBefore && seenAfter ? lerp(a, b, Alpha) : seenBefore ? a : b;
+    return !covered && (seenBefore || seenAfter);
 }
 
 [numthreads(8, 8, 1)]
@@ -541,16 +517,9 @@ void main(uint3 tid : SV_DispatchThreadID)
     }
 
     float4 camera = GlobalModel.Load(int3(0, 0, 0));
-    [branch] if (camera.w == 3.0f)
+    // A roughly measured turn: the motion field follows it when it fits well enough, else show a real frame.
+    [branch] if (camera.w == 3.0f && (SmoothFastTurns == 0u || GlobalModel.Load(int3(5, 0, 0)).w >= 0.72f))
     {
-        [branch] if (SmoothFastTurns != 0u)
-        {
-            [branch] if (GlobalModel.Load(int3(5, 0, 0)).w < 0.72f)
-            {
-                OutputFrame[tid.xy] = SmoothFastTurnSample(tid.xy, camera.xyz);
-                return;
-            }
-        }
         OutputFrame[tid.xy] = Alpha < 0.5f ? PrevFrame.Load(int3(tid.xy, 0)) : CurrFrame.Load(int3(tid.xy, 0));
         return;
     }
@@ -558,6 +527,29 @@ void main(uint3 tid : SV_DispatchThreadID)
     uint2 flowSize;
     MotionVectors.GetDimensions(flowSize.x, flowSize.y);
     float2 uv = (float2(tid.xy) + 0.5f) / float2(FrameSize);
+    uint2 projectedSize;
+    ProjectedFlow.GetDimensions(projectedSize.x, projectedSize.y);
+    float panel = UiThreshold > 0.0f ? HudPanel.SampleLevel(LinearClamp, uv, 0) : 0.0f;
+    [branch] if (camera.w == 3.0f && projectedSize.x > 0)
+    {
+        float4 world;
+        [branch] if (TurningWorld(uv, camera.xyz, flowSize, world))
+        {
+            [branch] if (UiThreshold > 0.0f)
+            {
+                float4 before = PrevFrame.Load(int3(tid.xy, 0)), after = CurrFrame.Load(int3(tid.xy, 0));
+                float still = length(before.rgb - after.rgb);
+                float gate = min(UiThreshold * 0.45f, 0.22f);
+                float hold = panel;
+                [branch] if (still < gate)
+                    hold = max(hold, StationaryHudMask(uv, 1.0f / float2(FrameSize),
+                        before.rgb, after.rgb, still, length(world.rgb - before.rgb), gate, false, true));
+                world = lerp(world, lerp(before, after, Alpha), hold);
+            }
+            OutputFrame[tid.xy] = world;
+            return;
+        }
+    }
     // Edge-preserving 4-tap bilateral MV + occlusion upsampling removes 8x8 block stepping without blurring motion edges.
     // The sign-flipped MAD keeps FXC from carrying this cell into the late silhouette branch.
     float2 fc = -mad(-uv, float2(flowSize), 0.5f);
@@ -667,8 +659,6 @@ void main(uint3 tid : SV_DispatchThreadID)
 
     float2 alternateMotion = 0.0f;
     float alternateScore = 1.0f;
-    uint2 projectedSize;
-    ProjectedFlow.GetDimensions(projectedSize.x, projectedSize.y);
     [branch] if (projectedSize.x > 0 && diff > 0.025f && (diff > 0.12f || supportError > 2.0f
         || (diff > 0.05f && gridVariation > 4.0f)))
     {
@@ -869,20 +859,21 @@ void main(uint3 tid : SV_DispatchThreadID)
             diff = length(prevSample.rgb - currSample.rgb);
             supportError = 0.0f;
             occConf = 1.0f;
-            // A list tap on still chrome (the row enters or leaves under a bar): use the list side only.
-            [branch] if (bodyLock)
-            {
-                bool pStill = PairError(uvPrev, uvPrev, invFrame) < 0.04f;
-                bool qStill = PairError(uvCurr, uvCurr, invFrame) < 0.04f;
-                // The copied tap must itself be on screen (a clamped tap is not the list).
-                bool qOn = all(uvCurr >= 0.0f) && all(uvCurr <= 1.0f);
-                bool pOn = all(uvPrev >= 0.0f) && all(uvPrev <= 1.0f);
-                if (pStill && !qStill && qOn) { prevSample = currSample; diff = 0.0f; }
-                else if (qStill && !pStill && pOn) { currSample = prevSample; diff = 0.0f; }
-            }
         }
         else if (min(movingErr, stillErr) >= 0.04f && oneSided && !bodyLock)
             layerTap = gone < came ? 1 : 0;
+        // A list tap on still chrome (the row enters or leaves under a bar): use the list side only.
+        [branch] if (bodyLock)
+        {
+            bool pStill = PairError(uvPrev, uvPrev, invFrame) < 0.04f;
+            bool qStill = PairError(uvCurr, uvCurr, invFrame) < 0.04f;
+            // The copied tap must itself be on screen (a clamped tap is not the list).
+            float2 from = uv - mv * Alpha, to = uv + mv * (1.0f - Alpha); // uvPrev and uvCurr may be clamped already
+            bool qOn = all(to >= 0.0f) && all(to <= 1.0f);
+            bool pOn = all(from >= 0.0f) && all(from <= 1.0f);
+            if (pStill && !qStill && qOn) { prevSample = currSample; diff = 0.0f; }
+            else if (qStill && !pStill && pOn) { currSample = prevSample; diff = 0.0f; }
+        }
     }
     if (layerTap >= 0)
     {
@@ -989,6 +980,13 @@ void main(uint3 tid : SV_DispatchThreadID)
     float badPhoto = smoothstep(0.06f, 0.22f, warpResidual);
     float badFlow = (1.0f - occConf) * smoothstep(0.045f, 0.16f, warpResidual);
     float bad = max(badPhoto, badFlow);
+    // An off-screen tap is no evidence against the visible one, as long as the motion there agrees.
+    [branch] if (prevValid + currValid == 1.0f)
+    {
+        float2 seen = prevValid > 0.0f ? uvPrev : uvCurr;
+        float2 change = MotionVectors.Load(int3(int2(seen * float2(flowSize)), 0)) - mvPx;
+        if (dot(change, change) <= 4.0f) bad = 0.0f;
+    }
     float4 unwarped = lerp(linearPrev, linearCurr, Alpha);
     // Translucent HUD pixels show moving scenery through the overlay: the crossfade keeps it on the
     // midpoint in time (Curr showed it a half frame late: 18.6 vs 22.3 dB on fg_quality hud_panel).
@@ -1170,7 +1168,7 @@ void main(uint3 tid : SV_DispatchThreadID)
     {
         // Estimate the common screen-space layer from paired samples at each warp tap.
         // Transport only the endpoint's deviation from that layer across a stationary edge.
-        [branch] if (mvLen2 > 0.25f && prevValid * currValid > 0.0f)
+        [branch] if (mvLen2 > 0.25f && prevValid * currValid > 0.0f && !hudTapBlocked)
         {
             float3 prevOther = CurrFrame.SampleLevel(LinearClamp, uvPrev, 0).rgb;
             float3 currOther = PrevFrame.SampleLevel(LinearClamp, uvCurr, 0).rgb;
@@ -1407,6 +1405,16 @@ void main(uint3 tid : SV_DispatchThreadID)
 #endif
         [branch] if (axial != 0.0f)
             insideOutline = StaticOutline(uv, invFrame, incoherentField, -mvPx * Alpha, mvPx * (1.0f - Alpha), axial);
+    }
+
+    // The same for a panel too large for those walks, where the two warped samples disagree. What scrolls inside a
+    // frame moves coherently and stays in it.
+    [branch] if (panel > insideOutline && diff > 0.015f && (incoherentField
+        || HudPanel.SampleLevel(LinearClamp, uv - mvPx * Alpha * invFrame, 0) < 1.0f
+        || HudPanel.SampleLevel(LinearClamp, uv + mvPx * (1.0f - Alpha) * invFrame, 0) < 1.0f))
+    {
+        insideOutline = panel;
+        layerFront = false;
     }
 
     canResolveSilhouette = canResolveSilhouette && !foregroundRecovered && insideOutline == 0.0f;

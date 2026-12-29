@@ -22,7 +22,7 @@ const RIDGE_LINE = Array.from({length: 121}, (_, i) => {
 const STRIP_RIDGE = `M${RIDGE_LINE}`;
 const STRIP_PATH = `M0 18 L${RIDGE_LINE} L1200 18 Z`;
 
-export function ChristmasSnow({animated}: {animated: boolean}) {
+export function ChristmasSnow({animated, scaling}: {animated: boolean; scaling: boolean}) {
   const ref = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
@@ -85,7 +85,8 @@ export function ChristmasSnow({animated}: {animated: boolean}) {
     };
     const sync = () => {
       stop();
-      if (reduced.matches || document.hidden) {
+      // While a game is being scaled, every bit of GPU time belongs to it.
+      if (reduced.matches || document.hidden || scaling) {
         if (reduced.matches) draw();
         return;
       }
@@ -107,7 +108,7 @@ export function ChristmasSnow({animated}: {animated: boolean}) {
       document.removeEventListener('visibilitychange', sync);
       reduced.removeEventListener('change', sync);
     };
-  }, [animated]);
+  }, [animated, scaling]);
 
   return (
     <>

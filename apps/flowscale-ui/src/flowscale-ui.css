@@ -38,7 +38,7 @@
   --fs-accent-soft: rgba(29, 78, 216, 0.11);
   --fs-accent-border: rgba(29, 78, 216, 0.36);
   --fs-success: #15803d;
-  --fs-danger: #dc2626;
+  --fs-danger: #b91c1c;
   --fs-danger-soft: rgba(220, 38, 38, 0.10);
   --fs-ascii-color: rgba(24, 24, 27, 0.44);
   --fs-scrollbar-thumb: rgba(0, 0, 0, 0.18);
@@ -185,16 +185,7 @@ html.flowscale-theme-switching *::after {
 
 .fs-header > .fs-nav-pills {
   justify-self: center;
-}
-
-@media (max-width: 1080px) {
-  .fs-header {
-    grid-template-columns: minmax(0, 1fr) auto;
-  }
-  .fs-header > .fs-nav-pills {
-    grid-column: 1 / -1;
-    grid-row: 2;
-  }
+  max-width: 100%;
 }
 
 .fs-brand-duck {
@@ -409,12 +400,14 @@ html.flowscale-theme-switching *::after {
   align-items: center;
   gap: 10px;
   min-width: 0;
+  max-width: 100%;
   justify-self: end;
 }
 
 /* Long active-session text truncates instead of pushing the nav off-center. */
 .fs-header-actions > .fs-status-chip {
   min-width: 0;
+  max-width: 100%;
 }
 
 .fs-header-actions > .fs-status-chip > span:last-child {
@@ -425,6 +418,44 @@ html.flowscale-theme-switching *::after {
 
 .fs-header-actions > :not(.fs-status-chip) {
   flex-shrink: 0;
+}
+
+@media (max-width: 1480px) {
+  .fs-header {
+    grid-template-columns: auto auto minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 1280px) {
+  .fs-header {
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: 10px;
+  }
+  .fs-header > .fs-nav-pills {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+}
+
+@media (max-width: 740px) {
+  .fs-header {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    padding: 10px 12px;
+  }
+  .fs-header > .fs-header-actions {
+    grid-row: 2;
+    justify-self: stretch;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+  .fs-header > .fs-nav-pills {
+    grid-column: 1;
+    grid-row: 3;
+  }
+  .fs-nav-pill {
+    padding: 8px 12px;
+  }
 }
 
 .fs-status-chip {
@@ -572,7 +603,7 @@ html.flowscale-theme-switching *::after {
   position: absolute;
   left: 16px;
   bottom: 16px;
-  z-index: 2;
+  z-index: 0;
   pointer-events: none;
   user-select: none;
   color: var(--fs-text-primary);
@@ -593,7 +624,7 @@ html.flowscale-theme-switching *::after {
   position: fixed;
   right: 18px;
   bottom: 14px;
-  z-index: 3;
+  z-index: 1;
   pointer-events: none;
   user-select: none;
   display: flex;
@@ -636,6 +667,7 @@ html.flowscale-theme-switching *::after {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  container-type: inline-size;
 }
 
 /* Calm Translucent Surface Cards (NO heavy blur over ASCII duck so ASCII lines stay crisp!) */
@@ -703,6 +735,12 @@ html.flowscale-theme-switching *::after {
   .fs-grid-3 {
     grid-template-columns: minmax(0, 1fr);
   }
+  .fs-grid-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (max-width: 720px) {
   .fs-grid-4 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -872,6 +910,7 @@ html.flowscale-theme-switching *::after {
 
 .fs-btn:focus-visible,
 .fs-input:focus-visible,
+.fs-number-box:focus-within,
 .fs-select-trigger:focus-visible,
 .fs-subtab:focus-visible,
 .fs-preset-pill:focus-visible,
@@ -1777,6 +1816,13 @@ html.flowscale-theme-switching *::after {
   font-variant-numeric: tabular-nums;
 }
 
+@media (max-width: 1320px) {
+  .fs-honk-corner,
+  .fs-snowman-corner {
+    display: none;
+  }
+}
+
 /* Narrow Responsive Shell (never slices profiles horizontally!) */
 @media (max-width: 780px) {
   .fs-main {
@@ -1836,10 +1882,12 @@ html.flowscale-theme-switching *::after {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .fs-crossfade-exit {
+    display: none;
+  }
   .fs-view-enter,
   .fs-view-enter-right,
   .fs-view-enter-left,
-  .fs-crossfade-exit,
   .fs-stagger-row,
   .fs-pulse-success,
   .fs-shake-error,

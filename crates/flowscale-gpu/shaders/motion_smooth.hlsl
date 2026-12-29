@@ -13,6 +13,7 @@ Texture2D<float2> RawMotion : register(t0);
 Texture2D<float> RawOcclusion : register(t1);
 Texture2D<float4> PrevFrame : register(t2);
 Texture2D<float4> CurrFrame : register(t3);
+Texture2D<float4> GlobalModel : register(t4); // texel 0: a turn (roll, yaw, vertical shift); w 3 when the local search cannot follow it
 RWTexture2D<float2> OutMotion : register(u0);
 RWTexture2D<float> OutOcclusion : register(u1);
 SamplerState LinearClamp : register(s0);
@@ -63,6 +64,109 @@ bool PatchAgrees(float2 uv, float2 motion, float2 texel)
     return dotPP > 0.00005f && dotQQ > 0.00005f && dotPQ > 0.0f
         && dotPQ * dotPQ > 0.90f * dotPP * dotQQ
         && max(dotPP, dotQQ) <= 9.0f * min(dotPP, dotQQ);
+}
+
+// The turn's motion of a cell in pixels (roll, yaw, vertical shift, see wide_yaw.hlsl).
+float2 TurnMotion(int2 cell, float3 turn)
+{
+    float2 p = 2.0f * (float2(cell) + 0.5f) / float2(FlowSize) - 1.0f;
+    float2 q = float2(p.x + turn.y, p.y * sqrt(1.0f + turn.y * turn.y)) / max(1.0f - turn.y * p.x, 0.1f);
+    float rollSin, rollCos;
+    sincos(turn.x, rollSin, rollCos);
+    float aspect = float(FrameSize.x) / float(FrameSize.y);
+    q = float2(rollCos * q.x + rollSin * q.y / aspect, -rollSin * q.x * aspect + rollCos * q.y + turn.z);
+    return 0.5f * (q - p) * float2(FrameSize);
+}
+
+static const float2 Ring[16] = { // cells at 135 rows: 24 and 56 px at 1080p
+    float2(3, 0), float2(-3, 0), float2(0, 3), float2(0, -3), float2(2, 2), float2(-2, 2), float2(2, -2), float2(-2, -2),
+    float2(7, 0), float2(-7, 0), float2(0, 7), float2(0, -7), float2(5, 5), float2(-5, 5), float2(5, -5), float2(-5, -5)
+};
+
+int2 RingCell(int2 cell, int i)
+{
+    return cell + int2(round(Ring[i] * float(FlowSize.y) / 135.0f));
+}
+
+bool Inside(int2 cell)
+{
+    return all(cell >= 0) && all(cell < int2(FlowSize));
+}
+
+// How many cells of the ring hold this motion too: what the search found by chance does not repeat.
+uint Votes(int2 cell, float2 motion)
+{
+    uint votes = 0u;
+    [unroll] for (int i = 0; i < 16; ++i)
+    {
+        int2 p = RingCell(cell, i);
+        float2 d = RawMotion.Load(int3(p, 0)) - motion;
+        votes += Inside(p) && dot(d, d) < 9.0f ? 1u : 0u;
+    }
+    return votes;
+}
+
+// The same shape at the same place in both frames whatever shines through: HUD, also translucent.
+bool ShapeStays(float2 uv, float2 texel)
+{
+    float2 mean = 0.0f;
+    float3 square = 0.0f;
+    [unroll] for (int i = 0; i < 9; ++i)
+    {
+        float2 at = uv + 3.0f * float2(i % 3 - 1, i / 3 - 1) * texel;
+        float2 v = float2(Luma(PrevFrame.SampleLevel(LinearClamp, at, 0).rgb), Luma(CurrFrame.SampleLevel(LinearClamp, at, 0).rgb));
+        mean += v / 9.0f;
+        square += float3(v.x * v.x, v.y * v.y, v.x * v.y) / 9.0f;
+    }
+    float3 spread = square - float3(mean.x * mean.x, mean.y * mean.y, mean.x * mean.y);
+    return min(spread.x, spread.y) > 0.0004f && spread.z > 0.0f && spread.z * spread.z > 0.81f * spread.x * spread.y;
+}
+
+// Fast turn, and the search found nothing here that repeats around: the cell belongs to a tracked layer beside it
+// (a weapon), stands still (HUD) or turns with the world.
+float2 LayerOrTurn(int2 cell, float2 own, float2 world, float3 turn, bool leaves)
+{
+    float2 around[16];
+    bool layer[16];
+    uint turning = 0u;
+    [unroll] for (int i = 0; i < 16; ++i)
+    {
+        int2 p = RingCell(cell, i);
+        around[i] = RawMotion.Load(int3(p, 0));
+        bool turns = length(around[i] - TurnMotion(p, turn)) < 10.0f;
+        layer[i] = Inside(p) && !turns;
+        turning += Inside(p) && turns ? 1u : 0u;
+    }
+    uint most = 0u;
+    float2 other = own;
+    [unroll] for (int j = 0; j < 16; ++j)
+    {
+        uint votes = 0u;
+        [unroll] for (int k = 0; k < 16; ++k)
+        {
+            float2 d = around[k] - around[j];
+            votes += layer[k] && dot(d, d) < 9.0f ? 1u : 0u;
+        }
+        if (layer[j] && votes > most) { most = votes; other = around[j]; }
+    }
+    float2 invFrame = 1.0f / float2(FrameSize);
+    float2 uv = (float2(cell) + 0.5f) / float2(FlowSize);
+    float ownSad = ForwardSad5(uv, own, invFrame);
+    float otherSad = ForwardSad5(uv, other, invFrame);
+    float worldSad = leaves ? 1e3f : ForwardSad5(uv, world, invFrame);
+    if (most >= 4u && otherSad <= min(2.0f * ownSad + 0.06f, ownSad + 0.14f)
+        && (most > turning ? leaves || otherSad < worldSad : !leaves && otherSad < 0.7f * worldSad))
+        return other;
+    float stillSad = ForwardSad5(uv, 0.0f, invFrame);
+    if (stillSad < worldSad && (ShapeStays(uv, invFrame) || (stillSad < 0.05f && worldSad > 0.4f && !leaves)))
+        return 0.0f;
+    // The turn carries it behind a tracked layer: nothing there to compare with.
+    int2 there = int2((uv + world * invFrame) * float2(FlowSize));
+    float2 cover = RawMotion.Load(int3(there, 0));
+    if (leaves || (length(cover - TurnMotion(there, turn)) >= 10.0f && Votes(there, cover) >= 4u))
+        return world;
+    // A blade or a panel: the turn shows something else there.
+    return worldSad > ownSad + 0.7f ? own : world;
 }
 
 [numthreads(8, 8, 1)]
@@ -167,6 +271,20 @@ void main(uint3 tid : SV_DispatchThreadID)
             }
         }
     }
+#ifndef __spirv__ // flowscale-vulkan compiles this too and has no camera model to bind
+    float4 turn = GlobalModel.Load(int3(0, 0, 0));
+    [branch] if (turn.w == 3.0f)
+    {
+        float2 world = TurnMotion(int2(tid.xy), turn.xyz);
+        float2 target = (float2(tid.xy) + 0.5f) / float2(FlowSize) + world / float2(FrameSize);
+        bool leaves = any(target < 0.0f) || any(target > 1.0f);
+        [branch] if ((leaves || length(chosenMv - world) >= 10.0f) && Votes(int2(tid.xy), RawMotion.Load(int3(tid.xy, 0))) < 4u)
+        {
+            chosenMv = LayerOrTurn(int2(tid.xy), chosenMv, world, turn.xyz, leaves);
+            coherence = 1.0f;
+        }
+    }
+#endif
     OutMotion[tid.xy] = chosenMv;
     OutOcclusion[tid.xy] = saturate(RawOcclusion.Load(int3(tid.xy, 0))) * lerp(0.88f, 1.0f, coherence);
 }

@@ -1671,3 +1671,294 @@ fn fast_wide_yaw_rescues_static_overlay_turn_and_keeps_unaligned_repeat() {
     assert_eq!(fast[0][3], 3.0, "an unaligned turn must keep the sharp source: {fast:?}");
     assert!(mid == current, "w=3 must repeat the current frame exactly at alpha 0.5");
 }
+
+/// One generated frame of grey `value(x, y, current)` from a uniform motion field with full confidence.
+/// `scroll` is the frame-wide scroll fit (model texel 1).
+fn grey_interp(ctx: &D3d11Context, (w, h): (u32, u32), value: impl Fn(u32, u32, bool) -> u32, mv: [f32; 2],
+    scroll: Option<[f32; 4]>, alpha: f32) -> Vec<i32> {
+    let frame = |current| {
+        let pixels: Vec<u32> = (0..w * h).map(|i| 0xff00_0000 | (value(i % w, i / w, current) * 0x0001_0101)).collect();
+        upload(ctx, w, h, &pixels)
+    };
+    let (prev, curr) = (frame(false), frame(true));
+    let pipe = ComputePipeline::new_with_flow_scale(ctx, w, h, 100).unwrap();
+    let (out, _, uav) = ctx.create_rw_texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    if let Some(scroll) = scroll {
+        pipe.dispatch_motion_est(ctx, &prev, &curr, w, h, 5).unwrap();
+        let model_tex: ID3D11Texture2D = unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
+        let mut model = [[0.0f32; 4]; GLOBAL_MODEL_TEXELS];
+        model[1] = scroll;
+        unsafe { ctx.context.UpdateSubresource(&model_tex, 0, None, model.as_ptr().cast(), size_of_val(&model) as u32, 0) };
+    }
+    let flow = vec![mv; (pipe.flow_width * pipe.flow_height) as usize];
+    let confidence = vec![1.0f32; flow.len()];
+    unsafe {
+        ctx.context.UpdateSubresource(&pipe.motion_tex, 0, None, flow.as_ptr().cast(), pipe.flow_width * 8, 0);
+        ctx.context.UpdateSubresource(&pipe.occlusion_tex, 0, None, confidence.as_ptr().cast(), pipe.flow_width * 4, 0);
+    }
+    pipe.dispatch_frame_interp_ex(ctx, &prev, &curr, &uav, w, h, alpha, 0.5).unwrap();
+    read::<u32>(ctx, &out).iter().map(|&p| (p & 255) as i32).collect()
+}
+
+/// The world moves 16 px and a bright glyph hides one warp tap: the pixel takes the other tap, and the
+/// layer separation after that must not mix the glyph back in.
+#[test]
+fn a_rejected_hud_tap_stays_rejected() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (128u32, 64u32);
+    // Eight-pixel bands around x = 64: (left tap, the pixel itself, right tap) as (previous, current) greys.
+    for (name, bands) in [
+        ("glyph on the previous tap", [(252, 247), (179, 26), (38, 38)]),
+        ("glyph on the current tap", [(38, 38), (26, 179), (247, 252)]),
+    ] {
+        let value = |x: u32, _: u32, current: bool| {
+            let (prev, curr) = if (52..76).contains(&x) { bands[(x as usize - 52) / 8] } else { (38, 38) };
+            if current { curr } else { prev }
+        };
+        let out = grey_interp(&ctx, (w, h), value, [16.0, 0.0], None, 0.5);
+        for x in 62..66 {
+            let got = out[(32 * w + x) as usize];
+            assert!((got - 38).abs() <= 2, "{name}: column {x} is {got}, the clear tap shows 38");
+        }
+    }
+}
+
+/// A warp tap beyond the frame reads the border pixel. Whatever is there, the pixel follows the visible tap.
+#[test]
+fn an_off_screen_tap_does_not_change_the_pixel() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (128u32, 96u32);
+    for (mv, vertical) in [([16.0, 0.0], false), ([0.0, 16.0], true)] {
+        for alpha in [0.25f32, 0.5, 0.75] {
+            for border in [26u32, 153, 255] {
+                let last = if vertical { h - 1 } else { w - 1 };
+                // The picture enters at the near border (only Curr has it) and leaves at the far one (only Prev).
+                let value = |x: u32, y: u32, current: bool| {
+                    let at = if vertical { y } else { x };
+                    if at == if current { last } else { 0 } { border } else if current { 26 } else { 153 }
+                };
+                let out = grey_interp(&ctx, (w, h), value, mv, None, alpha);
+                let at = |a: u32| if vertical { out[(a * w + w / 2) as usize] } else { out[(h / 2 * w + a) as usize] };
+                for a in 1..(16.0 * alpha) as u32 {
+                    let got = at(a);
+                    assert!((got - 26).abs() <= 2, "alpha {alpha}, border {border}, {a} px from the near edge: {got}, the visible tap shows 26");
+                }
+                for a in 1..(16.0 * (1.0 - alpha)) as u32 {
+                    let got = at(last - a);
+                    assert!((got - 153).abs() <= 2, "alpha {alpha}, border {border}, {a} px from the far edge: {got}, the visible tap shows 153");
+                }
+            }
+        }
+    }
+}
+
+/// A list row comes out from under a fixed header: one tap lands on the header. The row shows whether the
+/// motion search found the exact scroll or the scroll fit corrected it.
+#[test]
+fn a_row_leaving_the_header_uses_the_list_side() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (128u32, 128u32);
+    let row = |x: u32, line: u32| 38 + ((line * 7 + x * 3) % 32) * 115 / 31;
+    let value = |x: u32, y: u32, current: bool| if y < 48 { 230 } else { row(x, if current { y - 24 } else { y }) };
+    for found in [23.5f32, 24.0] {
+        let out = grey_interp(&ctx, (w, h), value, [0.0, found], Some([1.4, 0.0, 24.0, 1.4]), 0.5);
+        let wrong = (16..112).filter(|&x| (out[(56 * w + x) as usize] - row(x, 56 - 12) as i32).abs() > 8).count();
+        eprintln!("scroll search found {found} px: {wrong} of 96 row pixels wrong");
+        assert!(wrong <= 2, "scroll search found {found} px: {wrong} of 96 row pixels under the header are wrong");
+    }
+}
+
+/// Noise in patches of 150, 40 and 10 px: unlike a regular pattern, it looks the same nowhere else.
+fn grain(x: f32, y: f32) -> f32 {
+    let hash = |x: i32, y: i32, seed: u32| {
+        let mut n = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77) ^ seed;
+        n = (n ^ (n >> 15)).wrapping_mul(0x2C1B_3C6D);
+        ((n ^ (n >> 12)) & 1023) as f32 / 1023.0
+    };
+    ([(150.0, 0.5), (40.0, 0.3), (10.0, 0.2)].iter().enumerate().map(|(i, (size, part))| {
+        let (gx, gy) = (x / size, y / size);
+        let (ix, iy) = (gx.floor() as i32, gy.floor() as i32);
+        let (fx, fy) = (gx.fract().rem_euclid(1.0), gy.fract().rem_euclid(1.0));
+        let row = |dy: i32| hash(ix, iy + dy, i as u32) * (1.0 - fx) + hash(ix + 1, iy + dy, i as u32) * fx;
+        part * (row(0) * (1.0 - fy) + row(1) * fy)
+    }).sum::<f32>() * 2.4 - 0.7).clamp(0.0, 1.0)
+}
+
+/// A turn too fast for the local search (w=3): the world follows the turn, and everything that does not
+/// (text, panels, crosshair, a swaying weapon) is drawn once, at its place.
+#[test]
+fn fast_turn_moves_the_world_and_draws_hud_and_weapon_once() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (960u32, 540u32);
+    let yaw = 0.30_f32;
+    let glyph = |x: u32, y: u32| x % 12 < 2 || (y % 14 < 2 && x % 12 < 8);
+    // The picture `t` of the way through the turn, and what each pixel shows.
+    const NAMES: [&str; 7] = ["world", "text", "panel text", "panel", "see-through panel", "crosshair", "weapon"];
+    let frame = |t: f32| -> (Vec<u32>, Vec<usize>) {
+        let turn = (yaw.atan() * t).tan();
+        (0..w * h).map(|i| {
+            let (px, py) = (i % w, i / w);
+            let (u, v) = (2.0 * (px as f32 + 0.5) / w as f32 - 1.0, 2.0 * (py as f32 + 0.5) / h as f32 - 1.0);
+            let x = (u - turn) / (1.0 + turn * u);
+            let y = v * (1.0 - turn * x) / (1.0 + turn * turn).sqrt();
+            let (x, y) = ((x + 1.0) * w as f32 * 0.5, (y + 1.0) * h as f32 * 0.5);
+            let world = if y < 110.0 { 0.62 } else { 0.05 + 0.85 * grain(x, y) };
+            let (gx, gy) = (px as f32 - 5.0 * t, py as f32 - 3.0 * t);
+            let (cx, cy) = (px.abs_diff(480), py.abs_diff(270));
+            let text = glyph(px, py);
+            let (kind, luma) = if (cx < 1 && (4..12).contains(&cy)) || (cy < 1 && (4..12).contains(&cx)) {
+                (5, 1.0)
+            } else if text && (40..68).contains(&py) && (400..560).contains(&px)
+                || text && (440..468).contains(&py) && (120..300).contains(&px) {
+                (1, 0.97)
+            } else if (640..900).contains(&px) && (40..130).contains(&py) {
+                if text && (70..98).contains(&py) && (660..880).contains(&px) { (2, 0.97) } else { (3, 0.08) }
+            } else if (60..260).contains(&px) && (60..200).contains(&py) {
+                (4, 0.03 + 0.4 * world)
+            } else if gy > 250.0 && gx > 960.0 - 1.3 * (gy - 150.0) {
+                (6, 0.05 + 0.5 * grain(gx + 5000.0, gy))
+            } else {
+                (0, world)
+            };
+            (0xff00_0000 | ((luma * 255.0).round() as u32 * 0x0001_0101), kind)
+        }).unzip()
+    };
+    let ((previous, _), (current, _)) = (frame(0.0), frame(1.0));
+    let (a, b) = (upload(&ctx, w, h, &previous), upload(&ctx, w, h, &current));
+    let (out, _, uav) = ctx.create_rw_texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    let mut wrong = Vec::new();
+    for (scale, size) in [(60, FrameGenerationSize::Performance), (100, FrameGenerationSize::Balanced)] {
+        let pipe = ComputePipeline::new_with_flow_scale(&ctx, w, h, scale).unwrap();
+        let radius = search_radius_for_fg_size(size);
+        for _ in 0..8 {
+            pipe.dispatch_motion_est_ex(&ctx, &a, &a, w, h, radius, PlaneMode::Disabled).unwrap();
+        }
+        pipe.dispatch_motion_est_ex(&ctx, &a, &b, w, h, radius, PlaneMode::Disabled).unwrap();
+        let model: ID3D11Texture2D = unsafe { pipe.global_motion.model_srv.GetResource().unwrap() }.cast().unwrap();
+        let state = read::<[f32; 4]>(&ctx, &model);
+        assert!(state[0][3] == 3.0 && state[5][3] < 0.72, "the scene must be a rough fast turn: {state:?}");
+        for alpha in [0.25, 0.5, 0.75] {
+            pipe.dispatch_frame_interp_with_options(&ctx, &a, &b, &uav, w, h, alpha, 0.5, true).unwrap();
+            let (shown, (truth, kinds)) = (read::<u32>(&ctx, &out), frame(alpha));
+            let (mut bad, mut all) = ([0usize; 7], [0usize; 7]);
+            for (i, &kind) in kinds.iter().enumerate() {
+                all[kind] += 1;
+                bad[kind] += usize::from((shown[i] & 255).abs_diff(truth[i] & 255) > 32);
+            }
+            for (kind, limit) in [(0, 0.08), (1, 0.03), (2, 0.02), (3, 0.03), (4, 0.15), (5, 0.02), (6, 0.02)] {
+                let share = bad[kind] as f32 / all[kind] as f32;
+                if share > limit { wrong.push(format!("flow {scale}% alpha {alpha}: {} {:.1}%", NAMES[kind], 100.0 * share)); }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong pixels: {wrong:#?}");
+}
+
+/// Plays `count` pictures of `scene` (luma of pixel x, y at time t) and generates the one between the last two.
+/// Returns that picture, and the two real ones around it.
+fn play(ctx: &D3d11Context, size: [u32; 2], count: u32, alpha: f32, scene: &dyn Fn(u32, u32, f32) -> f32) -> [Vec<u32>; 3] {
+    let [w, h] = size;
+    let frame = |t: f32| -> Vec<u32> {
+        (0..w * h).map(|i| 0xff00_0000 | ((scene(i % w, i / w, t) * 255.0).round() as u32 * 0x0001_0101)).collect()
+    };
+    let pipe = ComputePipeline::new_with_flow_scale(ctx, w, h, 100).unwrap();
+    let mut last = frame(0.0);
+    let mut last_srv = upload(ctx, w, h, &last);
+    for t in 1..count {
+        let next = frame(t as f32);
+        let next_srv = upload(ctx, w, h, &next);
+        pipe.dispatch_motion_est_ex(ctx, &last_srv, &next_srv, w, h, 8, PlaneMode::Disabled).unwrap();
+        if t + 1 == count {
+            let (out, _, uav) = ctx.create_rw_texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+            pipe.dispatch_frame_interp_with_options(ctx, &last_srv, &next_srv, &uav, w, h, alpha, 0.5, true).unwrap();
+            return [read::<u32>(ctx, &out), last, next];
+        }
+        (last, last_srv) = (next, next_srv);
+    }
+    unreachable!("two pictures at least");
+}
+
+/// A see-through radar shows a slowly moving map and, behind it, the world: no single motion fits, so its inside
+/// was put together from pieces of both. It is held in place; the world beside it and around the crosshair is not.
+#[test]
+fn a_see_through_radar_keeps_its_picture_while_the_world_turns() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (960u32, 540u32);
+    // Looking around in a circle, 22 px per picture: a line along the motion shows nothing.
+    let look = |t: f32| (55.0 * (0.4 * t).cos(), 55.0 * (0.4 * t).sin());
+    let radius = |x: u32, y: u32| ((x as f32 - 110.0) / 82.0).hypot((y as f32 - 80.0) / 62.0);
+    let crosshair = |x: u32, y: u32| (x.abs_diff(480) < 1 && (3..10).contains(&y.abs_diff(270))) || (y.abs_diff(270) < 1 && (3..10).contains(&x.abs_diff(480)));
+    let scene = |x: u32, y: u32, t: f32| -> f32 {
+        let (dx, dy) = look(t);
+        let world = 0.05 + 0.85 * grain(x as f32 + dx, y as f32 + dy);
+        let r = radius(x, y);
+        if crosshair(x, y) { return 1.0; }
+        if r > 1.0 { return world; }
+        if r > 0.965 { return 0.75; }
+        let map = grain(4.0 * x as f32 + 9000.0 + 4.0 * t, 4.0 * y as f32 + 3.0 * t) > 0.5;
+        0.05 + 0.4 * world + if map { 0.2 } else { 0.0 }
+    };
+    for alpha in [0.3, 0.7] {
+        let [shown, before, after] = play(&ctx, [w, h], 20, alpha, &scene);
+        let (mut torn, mut inside, mut moved, mut outside, mut near, mut around) = (0, 0, 0, 0, 0, 0);
+        for i in 0..w * h {
+            let (x, y) = (i % w, i / w);
+            let [s, a, b] = [&shown, &before, &after].map(|p| p[i as usize] & 255);
+            let wrong = s.abs_diff((scene(x, y, 18.0 + alpha) * 255.0).round() as u32) > 32;
+            let r = radius(x, y);
+            if r < 0.93 {
+                inside += 1;
+                torn += u32::from(s + 16 < a.min(b) || s > a.max(b) + 16);
+            } else if r > 1.15 && (40..w - 40).contains(&x) && (40..h - 40).contains(&y) {
+                outside += 1;
+                moved += u32::from(wrong);
+                if x.abs_diff(480) < 24 && y.abs_diff(270) < 24 && !crosshair(x, y) {
+                    around += 1;
+                    near += u32::from(wrong);
+                }
+            }
+        }
+        eprintln!("alpha {alpha}: radar torn {torn} of {inside}, world wrong {moved} of {outside}, around the crosshair {near} of {around}");
+        assert!(torn * 100 <= 3 * inside, "alpha {alpha}: {torn} of {inside} px inside the radar show what neither frame has there");
+        assert!(moved * 100 <= outside, "alpha {alpha}: {moved} of {outside} px of the world are wrong");
+        assert!(near * 50 <= around, "alpha {alpha}: {near} of {around} px around the crosshair are wrong");
+    }
+}
+
+/// A menu: text scrolls over a picture that stands still. What shows between the letters outlasts the motion as a HUD
+/// does, but most of the picture around it stays put too: no see-through panel, the text moves.
+#[test]
+fn a_menu_scrolling_over_a_still_picture_keeps_moving() {
+    let ctx = D3d11Context::new(0).expect("hardware GPU required");
+    let (w, h) = (960u32, 540u32);
+    // Letters of 2 px strokes, 12 px apart; no two lines read the same.
+    let ink = |x: u32, y: u32, line: u32| {
+        let letter = (x / 12).wrapping_mul(0x9E37_79B1) ^ line.wrapping_mul(0x85EB_CA77);
+        let strokes = (letter ^ (letter >> 13)).wrapping_mul(0x2C1B_3C6D) >> 20;
+        let x = x % 12;
+        y < 16 && x < 10 && !strokes.is_multiple_of(6) && (x < 2 || strokes & 1 != 0 && x >= 8
+            || strokes & 2 != 0 && y < 2 || strokes & 4 != 0 && y >= 14 || (7..9).contains(&y))
+    };
+    let list = |x: u32, y: u32| (180..780).contains(&x) && (70..470).contains(&y);
+    // Every row 72 px high, with a bright line of text and a dimmer one 24 px below it; it scrolls 24 px per picture.
+    let scene = |x: u32, y: u32, t: f32| -> f32 {
+        let behind = 0.05 + 0.85 * grain(x as f32, y as f32);
+        if !list(x, y) { return behind; }
+        let y = y + (24.0 * t).round() as u32;
+        let (row, y) = (y / 72, y % 72);
+        if !(200..600).contains(&x) { return 0.04 + 0.35 * behind; }
+        if y >= 14 && ink(x, y - 14, 2 * row) { return 0.94; }
+        if y >= 38 && ink(x, y - 38, 2 * row + 1) { 0.6 } else { 0.04 + 0.35 * behind }
+    };
+    let [shown, _, _] = play(&ctx, [w, h], 6, 0.5, &scene);
+    let (mut wrong, mut all) = (0, 0);
+    for i in 0..w * h {
+        let (x, y) = (i % w, i / w);
+        if (200..600).contains(&x) && (130..410).contains(&y) {
+            all += 1;
+            wrong += u32::from((shown[i as usize] & 255).abs_diff((scene(x, y, 4.5) * 255.0).round() as u32) > 48);
+        }
+    }
+    eprintln!("menu wrong {wrong} of {all}");
+    assert!(wrong * 100 <= 3 * all, "{wrong} of {all} px of the menu are wrong");
+}
